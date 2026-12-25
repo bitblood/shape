@@ -1,0 +1,119 @@
+namespace qa_third_party
+
+// Models that use `qa_stock` (stock_tests.blood) next to `shape_fixture_password` (custom_password_tests.blood).
+
+priv fn found(r: Result<(), shape.Error>) -> str {
+    let .Err(e) = r else { return "" }
+    let out: Vec<str> = []
+    for i in e.issues { out.push("${i.path} ${std.json.encode(i.code).replace("\"", "")}") }
+    std.text.join(out, ", ")
+}
+
+// Parsing, validating a decoded value and the runtime description must all report `want`.
+priv fn agree<T: std.Json + shape.Validate + shape.Describe>(
+    raw: str,
+    want: str,
+) needs { std.r#test.Asserts } fails { shape.Error, std.json.Bad } {
+    std.r#test.assert_eq("typed $raw", found(try { let _value = shape.parse<T>(raw)? }), want)
+    let value = std.json.decode<T>(raw)?
+    std.r#test.assert_eq("validated $raw", found(try { shape.validate_with(value, shape.Limits.default())? }), want)
+    let desc = shape.describe<T>()?
+    std.r#test.assert_eq("described $raw", found(try { let _json = desc.validate_json(raw)? }), want)
+}
+
+@deriver(expand_derives: [shape.Schema, shape_fixture_password.Password, qa_stock.Quantity])
+pub trait Record {}
+
+@derive(Record)
+pub struct Order {
+    pub free: qa_stock.QuantityI64
+    @qa_stock.Quantity(pack: .Dozen, at_most: 48, floor: -24)
+    pub crates: qa_stock.QuantityI64
+    @shape.Str(min_len: 2)
+    pub name: str
+    @shape_fixture_password.Password(min_len: 3)
+    pub code: shape_fixture_password.PasswordStr
+    @qa_stock.Quantity(pack: .Gross, at_most: 4294967295, floor: -9223372036854775808)
+    pub wide: qa_stock.QuantityI64
+    @shape_fixture_password.Password(min_len: 4)
+    pub other: shape_fixture_password.PasswordStr
+}
+
+test "two packages and a bundle keep every field's own options" {
+    agree<Order>(r#"{"free":0,"crates":-24,"name":"ab","code":"abc","wide":-9223372036854775808,"other":"abcd"}"#,
+        "/wide multiple_of")?
+    agree<Order>(r#"{"free":1000,"crates":48,"name":"ab","code":"abc","wide":-9223372036854775728,"other":"abcd"}"#, "")?
+    agree<Order>(r#"{"free":1001,"crates":-25,"name":"a","code":"ab","wide":4294967296,"other":"abc"}"#,
+        "/free max, /crates min, /crates multiple_of, /name min_len, /code min_len, /wide max, /wide multiple_of, /other min_len")?
+    let props = shape.json_schema<Order>()?.get("properties")?
+    assert std.json.encode(props.get("free")?) == r#"{"type":"integer","minimum":0,"maximum":1000,"multipleOf":1}"#
+    assert std.json.encode(props.get("crates")?) == r#"{"type":"integer","minimum":-24,"maximum":48,"multipleOf":12}"#
+    assert std.json.encode(props.get("wide")?)
+        == r#"{"type":"integer","minimum":-9223372036854775808,"maximum":4294967295,"multipleOf":144}"#
+}
+
+@derive(shape.Schema, qa_stock.Quantity, Copy)
+pub struct Zero {
+    @qa_stock.Quantity(allow_zero: false) pub no: qa_stock.QuantityI64
+    @qa_stock.Quantity(allow_zero: true) pub yes: qa_stock.QuantityI64
+}
+
+test "a switch that is on by default can be turned off" {
+    assert found(try { let _z = shape.parse<Zero>(r#"{"no":0,"yes":0}"#)? }) == "/no custom"
+    assert found(try { let _z = shape.parse<Zero>(r#"{"no":1,"yes":0}"#)? }) == ""
+}
+
+@derive(shape.Schema, qa_stock.Quantity)
+pub struct Carriers {
+    @qa_stock.Quantity(at_most: 1) pub maybe: Option<qa_stock.QuantityI64>
+    @qa_stock.Quantity(at_most: 2) pub patch: std.FieldPatch<qa_stock.QuantityI64>
+    @qa_stock.Quantity(at_most: 3) pub list: Vec<qa_stock.QuantityI64>
+    @shape.List(min_items: 1, max_items: 2, unique_items: true)
+    @qa_stock.Quantity(at_most: 4)
+    pub ruled: Vec<qa_stock.QuantityI64>
+    @qa_stock.Quantity(at_most: 5) pub map: Map<str, qa_stock.QuantityI64>
+    @shape.List(max_items: 1)
+    @qa_stock.Quantity(at_most: 6)
+    pub ruled_map: std.FieldPatch<Map<str, Option<qa_stock.QuantityI64>>>
+}
+
+test "a number type is checked in every carrier" {
+    agree<Carriers>(r#"{"list":[],"ruled":[4],"map":{}}"#, "")?
+    agree<Carriers>(r#"{"maybe":null,"patch":null,"list":[3],"ruled":[4,0],"map":{"a":5},"ruled_map":null}"#, "")?
+    agree<Carriers>(r#"{"maybe":1,"patch":2,"list":[3],"ruled":[4],"map":{"a":5},"ruled_map":{"a":null}}"#, "")?
+    agree<Carriers>(r#"{"maybe":2,"patch":3,"list":[4,3,5],"ruled":[5,4,5],"map":{"~":6,"b":5},"ruled_map":{"a":null,"b/":7}}"#,
+        "/maybe max, /patch max, /list/0 max, /list/2 max, /ruled max_items, /ruled/2 unique_items, /ruled/0 max, /ruled/2 max, /map/~0 max, /ruled_map max_items, /ruled_map/b~1 max")?
+    agree<Carriers>(r#"{"list":[],"ruled":[],"map":{}}"#, "/ruled min_items")?
+}
+
+@derive(shape.Schema, qa_stock.Quantity, shape_fixture_password.Password)
+@shape.Schema(tag: "kind")
+pub enum Movement {
+    Idle,
+    In { @qa_stock.Quantity(at_most: 10) pub amount: qa_stock.QuantityI64, @shape_fixture_password.Password(min_len: 2) pub by: shape_fixture_password.PasswordStr },
+    Out { @shape_fixture_password.Password(min_len: 3) pub by: shape_fixture_password.PasswordStr, @qa_stock.Quantity(at_most: 20) pub amount: qa_stock.QuantityI64 },
+}
+
+@derive(shape.Schema)
+pub struct Log { pub moves: Vec<Movement>, pub by_day: Map<str, Zero> }
+
+test "payloads and nested models keep the options of two packages apart" {
+    agree<Log>(r#"{"moves":[{"kind":"Idle"},{"kind":"In","amount":10,"by":"ab"},{"kind":"Out","by":"abc","amount":20}],"by_day":{}}"#, "")?
+    agree<Log>(r#"{"moves":[{"kind":"In","amount":11,"by":"a"},{"kind":"Out","by":"ab","amount":21}],"by_day":{"mon":{"no":-1,"yes":0}}}"#,
+        "/moves/0/amount max, /moves/0/by min_len, /moves/1/by min_len, /moves/1/amount max, /by_day/mon/no min")?
+}
+
+test "limits stop inside third-party items, exactly at the limit" {
+    let raw = r#"{"list":[9,9,9],"ruled":[1],"map":{}}"#
+    let fits = try shape.parse_with<Carriers>(raw, shape.Limits { max_issues: 3 })
+    let .Err(shape.Error { issues: three, truncated: cut }) = fits else { assert false; return }
+    assert three.len() == 3 && !cut
+    let .Err(few) = try shape.parse_with<Carriers>(raw, shape.Limits { max_issues: 2 }) else { assert false; return }
+    assert few.issues.len() == 2 && few.truncated
+    // "/ruled/0" is 8 bytes long, and the longest path in this value.
+    let good = r#"{"list":[1],"ruled":[1],"map":{}}"#
+    assert (try shape.parse_with<Carriers>(good, shape.Limits { max_path_bytes: 10 })).is_ok()
+    assert found(try { let _v = shape.parse_with<Carriers>(good, shape.Limits { max_path_bytes: 7 })? }) == "/ruled limit_exceeded"
+    assert (try shape.parse_with<Carriers>(good, shape.Limits { max_depth: 2 })).is_ok()
+    assert found(try { let _v = shape.parse_with<Carriers>(good, shape.Limits { max_depth: 1 })? }) == "/list limit_exceeded"
+}

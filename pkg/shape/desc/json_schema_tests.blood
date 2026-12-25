@@ -1,0 +1,302 @@
+namespace qa_json_schema
+
+// Generated JSON Schema against what Draft 2020-12, RFC 6901 and the README call for. The expected
+// schemas are written out by hand. Ajv and @hyperjump/json-schema gave the same verdicts for the
+// instances, except where JavaScript rounds the number.
+
+// Equality of JSON values. The order of keys does not count.
+priv fn same(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Object { keys, values } => {
+            if !(b is .Object { .. }) || b.len() != keys.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(other) = b.get_view(keys[i]) else { return false }
+                if !same(values[i], other) { return false }
+            }
+            true
+        }
+        .List { items } => {
+            let .List { items: others } = b else { return false }
+            if items.len() != others.len() { return false }
+            for i in 0..items.len() { if !same(items[i], others[i]) { return false } }
+            true
+        }
+        _ => a == b,
+    }
+}
+
+priv fn expect_same(label: str, got: std.json.Value, want: std.json.Value) needs { std.r#test.Asserts } {
+    if !same(got, want) { std.r#test.assert_eq(label, std.json.encode(got), std.json.encode(want)) }
+}
+
+// The description itself, its schema read back, and that one rendered and read back once more.
+priv fn generations(first: shape.Description) -> Vec<shape.Description> fails { shape.Error } {
+    let second = shape.Description.from_json_schema(std.json.encode(first.render(.Draft2020_12)?))?
+    let third = shape.Description.from_json_schema(std.json.encode(second.render(.Draft2020_12)?))?
+    [first.clone(), second, third]
+}
+
+// --- Limits ---
+
+@derive(Copy, shape.Schema)
+@shape.Schema(transparent)
+pub struct Level { @shape.Number(min: 2, max: 9) pub value: u8 }
+
+@derive(Copy, shape.Schema)
+@shape.Schema(rename_all: "snake_case")
+pub enum Signal { Stop, Go { @shape.Number(max: 3) pub speed: u8 } }
+
+@derive(Copy, shape.Schema)
+@shape.Schema(tag: "kind", rename_all: "snake_case", deny_unknown_fields)
+pub enum Part { Bare, Round { @shape.Decimal(gt: "0") pub radius: f64 } }
+
+@derive(shape.Schema)
+pub struct Limited {
+    @shape.Decimal(max: "18446744073709551615") pub all: u64
+    @shape.Decimal(gt: "9223372036854775807", lt: "18446744073709551615") pub high: u64
+    @shape.Decimal(gt: "-9223372036854775808", lt: "9223372036854775807") pub inner: i64
+    @shape.Number(min: -5) pub low: i8
+    @shape.Number(gt: 0, multiple_of: 5) pub fives: u32
+    @shape.Decimal(min: "0.01", max: "0.3", multiple_of: "0.01") pub cents: f64
+    @shape.Decimal(gt: "-0.5", lt: "0.5") pub half: f32
+    @shape.Str(min_len: 2, max_len: 3) pub name: str
+    @shape.Str(max_len: 8) pub mail: shape.Email
+    pub day: Option<shape.Date>
+    @shape.List(min_items: 1, max_items: 2) @shape.Str(min_len: 2) pub words: Vec<str>
+    @shape.List(unique_items: true) pub ids: Vec<u8>
+    @shape.List(max_items: 1) @shape.Number(min: 1, max: 3) pub counts: Map<str, u16>
+    @shape.Number(max: 9) pub change: std.FieldPatch<u8>
+    pub levels: Vec<Level>
+    pub signal: Signal
+    pub part: Part
+}
+
+priv struct Limit {
+    name: str
+    schema: str
+    good: Vec<str>
+    bad: Vec<str>
+}
+
+priv fn limits() -> Vec<Limit> {
+    [
+        Limit { name: "all", schema: r#"{"type":"integer","minimum":0,"maximum":18446744073709551615}"#,
+            good: ["0", "18446744073709551615"], bad: ["-1", "18446744073709551616"] },
+        Limit { name: "high", schema: r#"{"type":"integer","exclusiveMinimum":9223372036854775807,"exclusiveMaximum":18446744073709551615}"#,
+            good: ["9223372036854775808", "18446744073709551614"], bad: ["9223372036854775807", "18446744073709551615"] },
+        Limit { name: "inner", schema: r#"{"type":"integer","exclusiveMinimum":-9223372036854775808,"exclusiveMaximum":9223372036854775807}"#,
+            good: ["-9223372036854775807", "9223372036854775806"], bad: ["-9223372036854775808", "9223372036854775807"] },
+        // A limit on one side leaves the range of the type on the other.
+        Limit { name: "low", schema: r#"{"type":"integer","minimum":-5,"maximum":127}"#,
+            good: ["-5", "127"], bad: ["-6", "128", "1.5"] },
+        Limit { name: "fives", schema: r#"{"type":"integer","exclusiveMinimum":0,"maximum":4294967295,"multipleOf":5}"#,
+            good: ["5", "4294967295"], bad: ["0", "4", "6", "4294967300"] },
+        Limit { name: "cents", schema: r#"{"type":"number","minimum":0.01,"maximum":0.3,"multipleOf":0.01}"#,
+            good: ["0.01", "0.07", "0.29", "0.3", "3e-1"], bad: ["0", "0.015", "0.295", "0.31"] },
+        Limit { name: "half", schema: r#"{"type":"number","format":"float","exclusiveMinimum":-0.5,"exclusiveMaximum":0.5}"#,
+            good: ["-0.499", "0.499"], bad: ["-0.5", "0.5"] },
+        // Characters are counted, not bytes or UTF-16 units.
+        Limit { name: "name", schema: r#"{"type":"string","minLength":2,"maxLength":3}"#,
+            good: ["\"👍é\"", "\"👍👍👍\""], bad: ["\"👍\"", "\"abcd\"", "null"] },
+        Limit { name: "mail", schema: r##"{"$ref":"#/$defs/shape.Email","maxLength":8}"##,
+            good: ["\"a@bcd.co\""], bad: ["\"a@bcde.co\"", "\"abc\""] },
+        Limit { name: "day", schema: r##"{"anyOf":[{"$ref":"#/$defs/shape.Date"},{"type":"null"}]}"##,
+            good: ["null", "\"2024-02-29\""], bad: ["\"2023-02-29\"", "20240229"] },
+        Limit { name: "words", schema: r#"{"type":"array","items":{"type":"string","minLength":2},"minItems":1,"maxItems":2}"#,
+            good: [r#"["ab"]"#, r#"["ab","cd"]"#], bad: ["[]", r#"["ab","a"]"#, r#"["ab","cd","ef"]"#] },
+        Limit { name: "ids", schema: r#"{"type":"array","items":{"type":"integer","minimum":0,"maximum":255},"uniqueItems":true}"#,
+            good: ["[]", "[0,255]"], bad: ["[1,2,1]", "[256]"] },
+        Limit { name: "counts", schema: r#"{"type":"object","additionalProperties":{"type":"integer","minimum":1,"maximum":3},"maxProperties":1}"#,
+            good: ["{}", r#"{"a/b":1}"#, r#"{"":3}"#], bad: [r#"{"a":0}"#, r#"{"a":4}"#, r#"{"a":1,"b":1}"#] },
+        Limit { name: "change", schema: r#"{"anyOf":[{"type":"integer","minimum":0,"maximum":9},{"type":"null"}]}"#,
+            good: ["null", "9"], bad: ["10", "\"9\""] },
+        Limit { name: "levels", schema: r##"{"type":"array","items":{"$ref":"#/$defs/qa_json_schema.Level"}}"##,
+            good: ["[2,9]"], bad: ["[1]", "[2,10]"] },
+        Limit { name: "signal", schema: r##"{"$ref":"#/$defs/qa_json_schema.Signal"}"##,
+            good: ["\"stop\"", r#"{"go":{"speed":3}}"#], bad: ["\"go\"", r#"{"go":{"speed":4}}"#, r#"{"go":{}}"#, r#"{"go":{"speed":3},"stop":{}}"#] },
+        Limit { name: "part", schema: r##"{"$ref":"#/$defs/qa_json_schema.Part"}"##,
+            good: [r#"{"kind":"bare"}"#, r#"{"radius":0.1,"kind":"round"}"#], bad: [r#"{"kind":"round","radius":0}"#, r#"{"kind":"round"}"#, r#"{"kind":"bare","radius":1}"#, "{}"] },
+    ]
+}
+
+// A valid object, except that the field at `at` is `value`.
+priv fn with_field(rows: Vec<Limit>, at: u64, value: str) -> str {
+    let members: Vec<str> = ["\"${rows[i].name}\":${if i == at { value } else { rows[i].good[0] }}" for i in 0..rows.len()]
+    "{${std.text.join(members, ",")}}"
+}
+
+test "every limit is in the schema, and holds on both sides after import and rendering" {
+    let rows = limits()
+    let schema = shape.json_schema<Limited>()?
+    let props = schema.get("properties")?
+    assert props.len() == rows.len()
+    let all = generations(shape.describe<Limited>()?)?
+    for i in 0..rows.len() {
+        let row = rows[i]
+        expect_same(row.name, props.get(row.name)?, std.json.Value.parse(row.schema)?)
+        for (instances, ok) in [(row.good.clone(), true), (row.bad.clone(), false)] {
+            for value in instances {
+                let raw = with_field(rows, i, value)
+                std.r#test.assert_eq("parse ${row.name} $value", (try shape.parse<Limited>(raw)).is_ok(), ok)
+                for g in 0..all.len() {
+                    std.r#test.assert_eq("description $g ${row.name} $value", all[g].is_valid_json(raw), ok)
+                }
+            }
+        }
+    }
+    // `change` and `day` may be missing.
+    let required: Vec<std.json.Value> = []
+    for row in rows {
+        if row.name != "change" && row.name != "day" { required.push(std.json.Value.Str { value: row.name.clone() }) }
+    }
+    expect_same("required", schema.get("required")?, .List { items: required.items })
+    expect_same("definitions", schema.get("$$defs")?, std.json.Value.parse(r#"{
+        "shape.Email":{"type":"string","format":"email"},
+        "shape.Date":{"type":"string","format":"date"},
+        "qa_json_schema.Level":{"type":"integer","minimum":2,"maximum":9},
+        "qa_json_schema.Signal":{"oneOf":[
+            {"const":"stop"},
+            {"type":"object","required":["go"],"additionalProperties":false,"properties":{
+                "go":{"type":"object","required":["speed"],"properties":{"speed":{"type":"integer","minimum":0,"maximum":3}}}}}
+        ]},
+        "qa_json_schema.Part":{"oneOf":[
+            {"type":"object","required":["kind"],"additionalProperties":false,"properties":{"kind":{"const":"bare"}}},
+            {"type":"object","required":["kind","radius"],"additionalProperties":false,"properties":{
+                "kind":{"const":"round"},"radius":{"type":"number","exclusiveMinimum":0}}}
+        ]}
+    }"#)?)
+}
+
+// --- References ---
+
+// Follows a local reference as RFC 6901 section 6 says: percent-decode the fragment, split it at
+// "/", then read "~1" as "/" and "~0" as "~". It does not use Shape's own escaping.
+priv fn follow(doc: std.json.Value, uri: str) -> Option<std.json.Value> {
+    if !uri.starts_with("#") { return .None }
+    let pointer = ""
+    std.enc.push_percent_decode(mut pointer, uri[1..uri.len()]) catch { std.Malformed { .. } => return .None }
+    let steps = pointer.split("/")
+    if steps[0] != "" { return .None }
+    let node = doc.clone()
+    for i in 1..steps.len() {
+        let next = node.get(steps[i].replace("~1", "/").replace("~0", "~")) catch { NotFound { .. } => return .None }
+        node = next
+    }
+    .Some(node)
+}
+
+// Every reference of a schema. The keys of `properties` and `$defs` are names, not keywords.
+priv fn push_refs(node: std.json.Value, names: bool, mut out: Vec<str>) {
+    match node {
+        .Object { keys, values } => for i in 0..keys.len() {
+            if !names && keys[i] == "$$ref" { out.push(values[i].as_str() ?? "not text") }
+            else { push_refs(values[i], !names && (keys[i] == "properties" || keys[i] == "$$defs"), mut out) }
+        },
+        .List { items } => for i in 0..items.len() { push_refs(items[i], false, mut out) },
+        _ => {}
+    }
+}
+
+test "references reach their own definition, whatever its name" {
+    // The name of a definition, and its reference from RFC 6901 and RFC 3986.
+    let table: Vec<(str, str)> = [
+        ("one.Item", "one.Item"), ("two.Item", "two.Item"), ("a/b", "a~1b"), ("a~1b", "a~01b"), ("~", "~0"), ("%2F", "%252F"),
+        ("a b", "a%20b"), ("é👍", "%C3%A9%F0%9F%91%8D"), ("#?", "%23%3F"), ("\"\\", "%22%5C"), ("$$ref", "%24ref"), ("", ""),
+    ]
+    let model = shape.Model.record("Root/~").field(shape.Field.list("kids", move shape.TypeRef.named("Root/~")))
+    for i in 0..table.len() {
+        // Only the value `i` fits definition `i`, so that a mix-up shows.
+        let n = i.to_i64()
+        let part = shape.Model.value(table[i].0, move shape.TypeRef.Int { signed: false, bits: 8 }).min(n).max(n).title("T$i").build()?
+        model = model.field(shape.Field.model("f$i", table[i].0)).include(part)
+    }
+    let desc = model.build()?
+    let all = generations(desc)?
+    let docs: Vec<std.json.Value> = [desc.render(.LlmStrict)?]
+    for d in all { docs.push(d.render(.Draft2020_12)?) }
+    for doc in docs {
+        let refs: Vec<str> = []
+        push_refs(doc, false, mut refs)
+        assert refs.len() == table.len() + 1
+        for uri in refs { std.r#test.assert_eq("resolves $uri", follow(doc, uri).is_some(), true) }
+        let props = doc.get("properties")?
+        assert props.get("kids")?.get("items")?.get("$$ref")?.as_str() == .Some("#")
+        for i in 0..table.len() {
+            let uri = props.get("f$i")?.get("$$ref")?.as_str() ?? ""
+            std.r#test.assert_eq("reference $i", uri, "#/$$defs/${table[i].1}")
+            let target = follow(doc, uri) ?? std.json.Value.Null
+            std.r#test.assert_eq("target of $uri", target.get("title")?.as_str() ?? "", "T$i")
+        }
+    }
+    for wrong in 0..(table.len() + 1) {
+        let members: Vec<str> = ["\"f$i\":${if i == wrong { i + 1 } else { i }}" for i in 0..table.len()]
+        let raw = "{\"kids\":[],${std.text.join(members, ",")}}"
+        for d in all { std.r#test.assert_eq("wrong f$wrong", d.is_valid_json(raw), wrong == table.len()) }
+    }
+}
+
+// --- LlmStrict ---
+
+/// A node with everything that `.LlmStrict` can express.
+@derive(shape.Schema)
+pub struct Answer {
+    @shape.Str(min_len: 1, max_len: 9)
+    @shape.Schema(title: "Text", deprecated)
+    pub text: str
+    pub signal: Signal
+    @shape.List(max_items: 2) pub parts: Vec<Part>
+    /// Used for contact.
+    pub mail: Option<shape.Email>
+    @shape.Number(max: 5) pub score: u8 = 2
+    pub level: Level
+    pub kids: Vec<Answer> = []
+}
+
+// What the README promises: every key is required and extra keys are forbidden. Limits, formats
+// and defaults are left out. A choice is an `anyOf`, and a constant an `enum` of one string.
+priv fn strict_form(node: std.json.Value, names: bool) -> std.json.Value {
+    let .Object { keys, values } = node else { return node.clone() }
+    let out = std.json.object()
+    let required: Vec<std.json.Value> = []
+    for i in 0..keys.len() {
+        let value = values[i]
+        if names { out.push(keys[i], strict_form(value, false)); continue }
+        match keys[i] {
+            "type" | "enum" | "title" | "description" | "$$ref" => out.push(keys[i], value),
+            "const" => {
+                let one: Vec<std.json.Value> = [value.clone()]
+                out.push("type", .Str { value: "string" })
+                out.push("enum", .List { items: one.items })
+            }
+            "items" => out.push("items", strict_form(value, false)),
+            "properties" => {
+                out.push("properties", strict_form(value, true))
+                if value is .Object { keys: fields, .. } {
+                    for j in 0..fields.len() { required.push(std.json.Value.Str { value: fields[j].clone() }) }
+                }
+            }
+            "$$defs" => out.push("$$defs", strict_form(value, true)),
+            "oneOf" | "anyOf" => if value is .List { items } {
+                let branches: Vec<std.json.Value> = [strict_form(items[j], false) for j in 0..items.len()]
+                out.push("anyOf", .List { items: branches.items })
+            },
+            _ => {}
+        }
+    }
+    if !names && node.get_view("properties").is_some() {
+        out.push("required", .List { items: required.items })
+        out.push("additionalProperties", .Bool { value: false })
+    }
+    out.finish()
+}
+
+test "LlmStrict is the Draft schema with every key required and without limits" {
+    let draft = shape.json_schema<Answer>()?
+    expect_same("strict", shape.json_schema_with<Answer>(.LlmStrict)?, strict_form(draft, false))
+    // One definition in full, so that the rule above is not the only witness.
+    expect_same("signal", shape.json_schema_with<Answer>(.LlmStrict)?.get("$$defs")?.get("qa_json_schema.Signal")?, std.json.Value.parse(r#"{"anyOf":[
+        {"type":"string","enum":["stop"]},
+        {"type":"object","required":["go"],"additionalProperties":false,"properties":{
+            "go":{"type":"object","required":["speed"],"additionalProperties":false,"properties":{"speed":{"type":"integer"}}}}}
+    ]}"#)?)
+}

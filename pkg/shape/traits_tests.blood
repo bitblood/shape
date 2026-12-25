@@ -1,0 +1,131 @@
+namespace shape
+
+@derive(std.Json)
+priv struct PlainPair {
+    name: str
+    email: Email
+}
+
+impl Validate for PlainPair {
+    fn validate_into(x: PlainPair, mut ctx: Context) {
+        if !ctx.enter_container() {
+            return
+        }
+        if ctx.push_key("email") {
+            Validate.validate_into(x.email, mut ctx)
+            ctx.pop_segment()
+        }
+        ctx.leave_container()
+    }
+    fn validate(x: PlainPair) fails { Error } {
+        validate_with(x, Limits.default())?
+    }
+    fn check(x: PlainPair) -> bool {
+        (try Validate.validate(x)).is_ok()
+    }
+}
+
+test "parse_enforces_limits_and_maps_missing_vs_decode" {
+    // Invalid limits fail before decode
+    match (try parse_with<PlainPair>("{bad", Limits { max_depth: 0 })) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].code == .InvalidLimits)
+            assert(err.issues[0].path == "")
+        }
+    }
+
+    // max_input_bytes checked before decode
+    match (try parse_with<PlainPair>("{\"name\":\"ada\",\"email\":\"a@b.co\"}", Limits { max_input_bytes: 5 })) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].code == .LimitExceeded)
+            assert(err.issues[0].path == "")
+        }
+    }
+
+    // Missing required field -> Missing at path ""
+    match (try parse<PlainPair>("{\"name\":\"ada\"}")) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].code == .Missing)
+            assert(err.issues[0].path == "")
+            assert(err.issues[0].field == .Some("email"))
+        }
+    }
+
+    // Syntax error -> Decode at path ""
+    match (try parse<PlainPair>("{")) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].code == .Decode)
+            assert(err.issues[0].path == "")
+        }
+    }
+
+    // Valid JSON + invalid email -> Format at "/email"
+    match (try parse<PlainPair>("{\"name\":\"ada\",\"email\":\"not-an-email\"}")) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].code == .Format)
+            assert(err.issues[0].path == "/email")
+        }
+    }
+
+    // Valid JSON + valid email -> Ok
+    let ok = parse<PlainPair>("{\"name\":\"ada\",\"email\":\"ada@example.com\"}") catch {
+        Error { .. } => {
+            assert(false)
+            PlainPair { name: "", email: Email { value: "" } }
+        }
+    }
+    assert(ok.name == "ada")
+    assert(ok.email.value == "ada@example.com")
+    assert(is_valid(ok))
+}
+
+test "container_validate_paths_and_field_patch" {
+    let m: Map<str, Email> = Map.new()
+    m.insert("", Email { value: "bad" })
+    match (try Validate.validate(m)) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].path == "/")
+            assert(err.issues[0].code == .Format)
+        }
+    }
+
+    let p_unchanged: std.FieldPatch<Email> = .Unchanged
+    let p_clear: std.FieldPatch<Email> = .Clear
+    let p_bad: std.FieldPatch<Email> = .Set { value: Email { value: "nope" } }
+    let p_ok: std.FieldPatch<Email> = .Set { value: Email { value: "ok@example.com" } }
+    assert(is_valid(p_unchanged))
+    assert(is_valid(p_clear))
+    assert(!is_valid(p_bad))
+    assert(is_valid(p_ok))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_scalar_validate() -> bool {
+    let ctx = Context.new(Limits.default()) catch {
+        Error { .. } => return false
+    }
+    Validate.validate_into(true, mut ctx)
+    Validate.validate_into("hello", mut ctx)
+    Validate.validate_into(42i64, mut ctx)
+    Validate.validate_into(42u64, mut ctx)
+    Validate.validate_into(0.5f64, mut ctx)
+    let em = Email { value: "ada@example.com" }
+    Validate.validate_into(em, mut ctx)
+    (try ctx.finish()).is_ok()
+}
+
+test "scalar_and_format_validate_allocates_zero_heap" {
+    assert(run_zero_alloc_scalar_validate())
+}

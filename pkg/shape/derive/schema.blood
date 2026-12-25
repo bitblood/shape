@@ -1,0 +1,991 @@
+namespace shape
+
+// --- shape.Schema ---
+
+/// Generator behind `@derive(shape.Schema)`. It emits `shape.Core` ("default"), `std.Json`,
+/// `shape.Validate`, `shape.Describe` and `shape.ThirdPartyRules`. The rule annotations have their own generators.
+@budget(max_steps: 4_000_000)
+priv fn derive_core(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let parsed = parse_target(s) catch {
+        std.meta.Refused { field, reason } => return .Refuse { field: field, reason: reason }
+    }
+
+    // Layout of Core's `uses:` array:
+    // 0..10  : std.Json's 10 internal uses (matching std.meta.derive_json)
+    // 10     : std.Json
+    // 11     : shape.Validate
+    // 12     : shape.Describe
+    // 13..37 : ValidateUses (24 items)
+    // 37..64 : DescribeUses (27 items)
+    // 64..84 : JsonPatchUses helpers (20 items)
+    // 84..88 : ThirdPartyUses (2 items), then the item readers of CheckUses
+    let json_trait = s.uses[10]
+    let validate_trait = s.uses[11]
+    let describe_trait = s.uses[12]
+
+    let json_uses: Vec<std.meta.Def> = []
+    for i in 0..10 {
+        json_uses.push(s.uses[i])
+    }
+
+    let (b, json_fns) = if !parsed.header.has_patch_field {
+        let json_plan = delegate_derive_json(s, json_trait, json_uses)
+        let .Emit { types, pats, exprs, fns } = json_plan else {
+            return json_plan
+        }
+        (
+            std.meta.Builder {
+                types: types.clone(),
+                pats: pats.clone(),
+                exprs: exprs.clone(),
+            },
+            fns.clone(),
+        )
+    } else {
+        let builder = std.meta.builder(s)
+        let jp_uses = JsonPatchUses {
+            json_trait: json_trait,
+            json_put: s.uses[5],
+            skip_value_at: s.uses[2],
+            put_patch: s.uses[64],
+            put_plain: s.uses[65],
+            put_opt: s.uses[66],
+            put_opt_omit: s.uses[67],
+            put_str_omit: s.uses[68],
+            put_vec_omit: s.uses[69],
+            put_map_omit: s.uses[70],
+            expect_open: s.uses[71],
+            next_key: s.uses[72],
+            decode_patch: s.uses[73],
+            decode_field: s.uses[74],
+            dup_error: s.uses[75],
+            unknown_error: s.uses[76],
+            absent_error: s.uses[77],
+            unwrap_required: s.uses[78],
+            unwrap_default: s.uses[79],
+            set_if_sent: s.uses[80],
+            opt_some: s.uses[81],
+            opt_none: s.uses[82],
+            patch_unchanged: s.uses[83],
+            option_enum: s.uses[8],
+            field_patch_enum: s.uses[25],
+        }
+        let jf = build_json_patch_fns(s, parsed, mut builder, jp_uses)
+        (builder, jf)
+    }
+
+    let self_ty = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+    let v_uses = validate_uses_from(validate_trait, s.uses, 13)
+    let validate_fns = build_validate_fns(s, parsed, mut b, v_uses)
+
+    let d_uses = describe_uses_from(describe_trait, v_uses.rules, s.uses, 37)
+    let describe_fns = build_describe_fns(s, parsed, mut b, d_uses)
+
+    let third_party = ThirdPartyUses { check_fn: s.uses[84], constraints_fn: s.uses[85] }
+    let checks = CheckUses {
+        option_enum: v_uses.option_enum,
+        patch_enum: v_uses.field_patch_enum,
+        vec_item: s.uses[86],
+        map_item: s.uses[87],
+        no_constraints: d_uses.no_constraints,
+    }
+    let third_party_fns = build_third_party_fns(s, parsed, mut b, checks, third_party, self_ty)
+
+    // impl shape.Core for {T}: fn check(x: Self) -> bool { shape.is_valid(x) }
+    let x_p = std.meta.param(mut b, 0)
+    let check_body = std.meta.fn_call(mut b, v_uses.is_valid_fn, [std.meta.read_arg(x_p)])
+    let core_fns: Vec<std.meta.ImplFn> = [
+        std.meta.ImplFn { name: "check", overflow: .Default, body: check_body },
+    ]
+
+    let items: Vec<std.meta.Item> = [
+        .Impl { trait_def: s.trait_def, self_type: self_ty, fns: core_fns },
+        .Impl { trait_def: json_trait, self_type: self_ty, fns: json_fns },
+        .Impl { trait_def: validate_trait, self_type: self_ty, fns: validate_fns },
+        .Impl { trait_def: describe_trait, self_type: self_ty, fns: describe_fns },
+        .Impl { trait_def: v_uses.rules.third_party, self_type: self_ty, fns: third_party_fns },
+    ]
+    std.meta.items(b, items)
+}
+
+// --- shape.Validate ---
+
+/// Definitions the generated `shape.Validate` impl names.
+priv struct ValidateUses {
+    pub validate_trait: std.meta.Def
+    pub is_valid_fn: std.meta.Def
+    pub ctx_enter: std.meta.Def
+    pub ctx_leave: std.meta.Def
+    pub ctx_push_name: std.meta.Def
+    pub ctx_pop_seg: std.meta.Def
+    pub ctx_issue_count: std.meta.Def
+    pub ctx_stopped: std.meta.Def
+    pub ctx_record: std.meta.Def
+    pub issue_code_enum: std.meta.Def
+    pub f32_finite_fn: std.meta.Def
+    pub f64_finite_fn: std.meta.Def
+    pub option_enum: std.meta.Def
+    pub field_patch_enum: std.meta.Def
+    pub rules: RuleTraits
+    pub text_list_fn: std.meta.Def
+    pub text_map_fn: std.meta.Def
+    pub number_list_fn: std.meta.Def
+    pub number_map_fn: std.meta.Def
+    pub custom_list_fn: std.meta.Def
+    pub custom_map_fn: std.meta.Def
+}
+
+/// The traits that hold each annotation's generated rules.
+@derive(Copy)
+priv struct RuleTraits {
+    pub text: std.meta.Def
+    pub number: std.meta.Def
+    pub decimal: std.meta.Def
+    pub list: std.meta.Def
+    pub third_party: std.meta.Def
+}
+
+priv fn validate_uses_from(validate_trait: std.meta.Def, uses: Vec<std.meta.Def>, offset: u64) -> ValidateUses {
+    ValidateUses {
+        validate_trait: validate_trait,
+        is_valid_fn: uses[offset + 0],
+        ctx_enter: uses[offset + 1],
+        ctx_leave: uses[offset + 2],
+        ctx_push_name: uses[offset + 3],
+        ctx_pop_seg: uses[offset + 4],
+        ctx_issue_count: uses[offset + 5],
+        ctx_stopped: uses[offset + 6],
+        ctx_record: uses[offset + 7],
+        issue_code_enum: uses[offset + 8],
+        f32_finite_fn: uses[offset + 9],
+        f64_finite_fn: uses[offset + 10],
+        option_enum: uses[offset + 11],
+        field_patch_enum: uses[offset + 12],
+        rules: RuleTraits {
+            text: uses[offset + 13],
+            number: uses[offset + 14],
+            decimal: uses[offset + 15],
+            list: uses[offset + 16],
+            third_party: uses[offset + 21],
+        },
+        text_list_fn: uses[offset + 17],
+        text_map_fn: uses[offset + 18],
+        number_list_fn: uses[offset + 19],
+        number_map_fn: uses[offset + 20],
+        custom_list_fn: uses[offset + 22],
+        custom_map_fn: uses[offset + 23],
+    }
+}
+
+priv fn mk_not(mut b: std.meta.Builder, expr: std.meta.Expr) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .Unary { op: .Not, operand: expr })
+}
+
+priv fn mk_let_u64(mut b: std.meta.Builder, name: str, val: std.meta.Expr, body: std.meta.Expr) -> std.meta.Expr {
+    let ty = std.meta.u64_ty(mut b)
+    std.meta.let_expr(mut b, name, ty, val, body)
+}
+
+priv fn mk_if_unit(mut b: std.meta.Builder, cond: std.meta.Expr, then_e: std.meta.Expr) -> std.meta.Expr {
+    let u = std.meta.unit(mut b)
+    std.meta.if_expr(mut b, cond, then_e, u)
+}
+
+priv fn mk_call_ctx(mut b: std.meta.Builder, f: std.meta.Def, ctx: std.meta.Expr) -> std.meta.Expr {
+    std.meta.fn_call(mut b, f, [std.meta.inout_arg(ctx)])
+}
+
+priv fn mk_ctx_stopped(mut b: std.meta.Builder, u: ValidateUses, ctx: std.meta.Expr) -> std.meta.Expr {
+    std.meta.fn_call(mut b, u.ctx_stopped, [std.meta.read_arg(ctx)])
+}
+
+priv fn mk_ctx_count(mut b: std.meta.Builder, u: ValidateUses, ctx: std.meta.Expr) -> std.meta.Expr {
+    std.meta.fn_call(mut b, u.ctx_issue_count, [std.meta.read_arg(ctx)])
+}
+
+priv fn mk_no_new_issues(mut b: std.meta.Builder, u: ValidateUses, ctx: std.meta.Expr, before_name: str) -> std.meta.Expr {
+    let cur = mk_ctx_count(mut b, u, ctx)
+    let bef = std.meta.local(mut b, before_name)
+    let eq = std.meta.bin(mut b, .Eq, cur, bef)
+    let not_stopped = mk_not(mut b, mk_ctx_stopped(mut b, u, ctx))
+    std.meta.bin(mut b, .And, eq, not_stopped)
+}
+
+priv fn emit_check_call(
+    mut b: std.meta.Builder,
+    u: ValidateUses,
+    check_fn: std.meta.Def,
+    arg_expr: std.meta.Expr,
+    ctx_expr: std.meta.Expr,
+    format: Option<str>,
+    custom_msg: Option<str>,
+) -> std.meta.Expr {
+    let call_ok = std.meta.fn_call(mut b, check_fn, [std.meta.read_arg(arg_expr)])
+    let not_ok = mk_not(mut b, call_ok)
+    let code_var = if format.is_some() { "Format" } else { "Custom" }
+    let code_e = std.meta.enum_unit(mut b, u.issue_code_enum, code_var)
+    let msg_text = match custom_msg {
+        .Some(m) => m,
+        .None => match format {
+            .Some(name) => "Must match the $name format",
+            .None => "This value failed a custom check",
+        },
+    }
+    let msg_e = std.meta.str_lit(mut b, msg_text)
+    let rec = std.meta.fn_call(mut b, u.ctx_record, [
+        std.meta.inout_arg(ctx_expr),
+        std.meta.read_arg(code_e),
+        std.meta.read_arg(msg_e),
+    ])
+    mk_if_unit(mut b, not_ok, rec)
+}
+
+priv fn mk_slot_call(
+    mut b: std.meta.Builder,
+    rule_trait: std.meta.Def,
+    model: std.meta.Expr,
+    slot: u64,
+    ctx: std.meta.Expr,
+) -> std.meta.Expr {
+    let number = mk_u64_lit(mut b, slot)
+    std.meta.trait_call(mut b, rule_trait, "validate_slot", [
+        std.meta.read_arg(model),
+        std.meta.read_arg(number),
+        std.meta.inout_arg(ctx),
+    ])
+}
+
+// Call every annotation that fits the field. Annotated or not, the slot decides what runs.
+priv fn emit_rule_calls(
+    mut b: std.meta.Builder,
+    u: ValidateUses,
+    f: ParsedField,
+    model: std.meta.Expr,
+    value: std.meta.Expr,
+    ctx: std.meta.Expr,
+    mut steps: Vec<std.meta.Expr>,
+) {
+    match f.target_kind {
+        .Str | .BuiltinFormat { .. } => steps.push(mk_slot_call(mut b, u.rules.text, model, f.slot, ctx)),
+        .Int { .. } => {
+            steps.push(mk_slot_call(mut b, u.rules.number, model, f.slot, ctx))
+            steps.push(mk_slot_call(mut b, u.rules.decimal, model, f.slot, ctx))
+        }
+        .Float { bits } => {
+            let finite_fn = if bits == 32 { u.f32_finite_fn } else { u.f64_finite_fn }
+            let finite = std.meta.fn_call(mut b, finite_fn, [std.meta.read_arg(value), std.meta.inout_arg(ctx)])
+            let limits = std.meta.block_stmts(mut b, [
+                mk_slot_call(mut b, u.rules.number, model, f.slot, ctx),
+                mk_slot_call(mut b, u.rules.decimal, model, f.slot, ctx),
+            ])
+            steps.push(mk_if_unit(mut b, finite, limits))
+        }
+        .Vec | .Map => steps.push(mk_slot_call(mut b, u.rules.list, model, f.slot, ctx)),
+        .Custom => steps.push(mk_slot_call(mut b, u.rules.third_party, model, f.slot, ctx)),
+        .Bool | .Named => {}
+    }
+}
+
+// Validate what the field holds. Items that can carry rules are visited together with them.
+priv fn mk_children_call(
+    mut b: std.meta.Builder,
+    u: ValidateUses,
+    f: ParsedField,
+    model: std.meta.Expr,
+    value: std.meta.Expr,
+    ctx: std.meta.Expr,
+) -> std.meta.Expr {
+    let is_map = f.target_kind == .Map
+    let visit: Option<std.meta.Def> = match f.item {
+        .Some(item) => match item.kind {
+            .Str | .BuiltinFormat { .. } => .Some(if is_map { u.text_map_fn } else { u.text_list_fn }),
+            .Int { .. } | .Float { .. } => .Some(if is_map { u.number_map_fn } else { u.number_list_fn }),
+            .Custom => .Some(if is_map { u.custom_map_fn } else { u.custom_list_fn }),
+            .Bool | .Named | .Vec | .Map => .None,
+        },
+        .None => .None,
+    }
+    let .Some(visit_fn) = visit else {
+        return std.meta.trait_call(mut b, u.validate_trait, "validate_into", [
+            std.meta.read_arg(value),
+            std.meta.inout_arg(ctx),
+        ])
+    }
+    let slot = mk_u64_lit(mut b, f.slot)
+    std.meta.fn_call(mut b, visit_fn, [
+        std.meta.read_arg(model),
+        std.meta.read_arg(slot),
+        std.meta.read_arg(value),
+        std.meta.inout_arg(ctx),
+    ])
+}
+
+priv fn emit_present_field_body(
+    mut b: std.meta.Builder,
+    u: ValidateUses,
+    f: ParsedField,
+    model: std.meta.Expr,
+    inner_expr: std.meta.Expr,
+    raw_field_expr: std.meta.Expr,
+    ctx_expr: std.meta.Expr,
+) -> std.meta.Expr {
+    let before_name = std.meta.numbered("_before_", f.slot)
+    let is_format = f.target_kind is .BuiltinFormat { .. }
+    let has_children = match f.target_kind {
+        .Named | .Vec | .Map => true,
+        _ => false,
+    }
+
+    let steps: Vec<std.meta.Expr> = []
+    let children = mk_children_call(mut b, u, f, model, inner_expr, ctx_expr)
+    if is_format {
+        // The format comes first. Text rules run only on a well-formed value.
+        steps.push(children)
+        let rules: Vec<std.meta.Expr> = []
+        emit_rule_calls(mut b, u, f, model, inner_expr, ctx_expr, mut rules)
+        let cond = mk_no_new_issues(mut b, u, ctx_expr, before_name)
+        steps.push(mk_if_unit(mut b, cond, std.meta.block_stmts(mut b, rules)))
+    } else {
+        emit_rule_calls(mut b, u, f, model, inner_expr, ctx_expr, mut steps)
+        if has_children {
+            steps.push(children)
+        }
+    }
+
+    if f.check_fn is .Some(cf) {
+        let cond = mk_no_new_issues(mut b, u, ctx_expr, before_name)
+        let chk = emit_check_call(mut b, u, cf, raw_field_expr, ctx_expr, .None, f.check_message)
+        steps.push(mk_if_unit(mut b, cond, chk))
+    }
+
+    if steps.len() == 0 {
+        return std.meta.unit(mut b)
+    }
+    let body = std.meta.block_stmts(mut b, steps)
+    if f.check_fn.is_some() || is_format {
+        let cnt = mk_ctx_count(mut b, u, ctx_expr)
+        mk_let_u64(mut b, before_name, cnt, body)
+    } else {
+        body
+    }
+}
+
+priv fn emit_field_validation(
+    mut b: std.meta.Builder,
+    u: ValidateUses,
+    f: ParsedField,
+    model: std.meta.Expr,
+    field_expr: std.meta.Expr,
+    ctx_expr: std.meta.Expr,
+) -> std.meta.Expr {
+    let val_bind = std.meta.numbered("_val_", f.slot)
+    let value = if f.carrier == .Plain { field_expr } else { std.meta.local(mut b, val_bind) }
+    let present_body = emit_present_field_body(mut b, u, f, model, value, field_expr, ctx_expr)
+    let inner_body = when_present(mut b, u.option_enum, u.field_patch_enum, f.carrier, field_expr, val_bind, present_body)
+
+    // Push wire_name key, run field validation, pop segment
+    let key_lit = std.meta.str_lit(mut b, f.wire_name)
+    let push_call = std.meta.fn_call(mut b, u.ctx_push_name, [
+        std.meta.inout_arg(ctx_expr),
+        std.meta.read_arg(key_lit),
+        std.meta.read_arg(mk_u64_lit(mut b, shape.internal.escaped_segment_len(f.wire_name))),
+    ])
+    let pop_call = mk_call_ctx(mut b, u.ctx_pop_seg, ctx_expr)
+    let pushed_body = std.meta.block_stmts(mut b, [inner_body, pop_call])
+    let guard = mk_if_unit(mut b, push_call, pushed_body)
+    let not_stopped = mk_not(mut b, mk_ctx_stopped(mut b, u, ctx_expr))
+    mk_if_unit(mut b, not_stopped, guard)
+}
+
+/// Build `impl shape.Validate` (`validate_into`) for `derive_core`.
+priv fn build_validate_fns(
+    s: std.meta.Schema,
+    parsed: ParsedTarget,
+    mut b: std.meta.Builder,
+    u: ValidateUses,
+) -> Vec<std.meta.ImplFn> {
+    let x_param = std.meta.param(mut b, 0)
+    let ctx_param = std.meta.param(mut b, 1)
+
+    let validate_into_body = if parsed.header.transparent {
+        let f0 = parsed.fields[0]
+        let inner_expr = std.meta.field_expr(mut b, x_param, f0.name)
+        let inner_body = emit_present_field_body(mut b, u, f0, x_param, inner_expr, inner_expr, ctx_param)
+        if parsed.header.check_fn is .Some(cf) {
+            let before_name = "_t_before"
+            let cond = mk_no_new_issues(mut b, u, ctx_param, before_name)
+            let chk = emit_check_call(mut b, u, cf, x_param, ctx_param, parsed.header.format, parsed.header.check_message)
+            let body = std.meta.block_stmts(mut b, [inner_body, mk_if_unit(mut b, cond, chk)])
+            mk_let_u64(mut b, before_name, mk_ctx_count(mut b, u, ctx_param), body)
+        } else {
+            inner_body
+        }
+    } else if parsed.variants.len() > 0 {
+        // Enum validation
+        let before_name = "_e_before"
+        let arms: Vec<std.meta.MatchArm> = []
+        for vi in 0..parsed.variants.len() {
+            let v = parsed.variants[vi]
+            let pfields: Vec<std.meta.PatField> = []
+            for fi in 0..v.fields.len() {
+                let bname = std.meta.numbered("_vf_", v.fields[fi].slot)
+                pfields.push(std.meta.PatField {
+                    name: v.fields[fi].name.clone(),
+                    pat: std.meta.bind_pat(mut b, bname),
+                })
+            }
+            let pat = std.meta.push_pat(mut b, .Variant {
+                ty: s.target,
+                variant: v.name.clone(),
+                fields: pfields,
+            })
+
+            let arm_body = if v.fields.len() == 0 {
+                if parsed.header.tag.is_some() {
+                    // Internally tagged unit variant counts its enclosing wire object depth
+                    let enter = mk_call_ctx(mut b, u.ctx_enter, ctx_param)
+                    let leave = mk_call_ctx(mut b, u.ctx_leave, ctx_param)
+                    mk_if_unit(mut b, enter, leave)
+                } else {
+                    std.meta.unit(mut b)
+                }
+            } else {
+                let fstmts: Vec<std.meta.Expr> = []
+                for fi in 0..v.fields.len() {
+                    let vloc = std.meta.local(mut b, std.meta.numbered("_vf_", v.fields[fi].slot))
+                    fstmts.push(emit_field_validation(mut b, u, v.fields[fi], x_param, vloc, ctx_param))
+                }
+                fstmts.push(mk_call_ctx(mut b, u.ctx_leave, ctx_param))
+                let enter = mk_call_ctx(mut b, u.ctx_enter, ctx_param)
+                let fields_guarded = mk_if_unit(mut b, enter, std.meta.block_stmts(mut b, fstmts))
+
+                if parsed.header.tag.is_some() {
+                    // Internal tag: no synthetic variant segment
+                    fields_guarded
+                } else {
+                    // External payload variant: push variant wire name segment
+                    let vkey = std.meta.str_lit(mut b, v.wire_name)
+                    let push_v = std.meta.fn_call(mut b, u.ctx_push_name, [
+                        std.meta.inout_arg(ctx_param),
+                        std.meta.read_arg(vkey),
+                        std.meta.read_arg(mk_u64_lit(mut b, shape.internal.escaped_segment_len(v.wire_name))),
+                    ])
+                    let pop_v = mk_call_ctx(mut b, u.ctx_pop_seg, ctx_param)
+                    let wrapped = std.meta.block_stmts(mut b, [fields_guarded, pop_v])
+                    let enter_outer = mk_call_ctx(mut b, u.ctx_enter, ctx_param)
+                    let leave_outer = mk_call_ctx(mut b, u.ctx_leave, ctx_param)
+                    let outer_body = std.meta.block_stmts(mut b, [mk_if_unit(mut b, push_v, wrapped), leave_outer])
+                    mk_if_unit(mut b, enter_outer, outer_body)
+                }
+            }
+            arms.push(std.meta.arm(mut b, pat, arm_body))
+        }
+        let match_e = std.meta.match_expr(mut b, x_param, arms)
+        if parsed.header.check_fn is .Some(cf) {
+            let cond = mk_no_new_issues(mut b, u, ctx_param, before_name)
+            let chk = emit_check_call(mut b, u, cf, x_param, ctx_param, .None, parsed.header.check_message)
+            let body = std.meta.block_stmts(mut b, [match_e, mk_if_unit(mut b, cond, chk)])
+            mk_let_u64(mut b, before_name, mk_ctx_count(mut b, u, ctx_param), body)
+        } else {
+            match_e
+        }
+    } else {
+        // Regular struct record
+        let before_name = "_r_before"
+        let fstmts: Vec<std.meta.Expr> = []
+        for i in 0..parsed.fields.len() {
+            let f = parsed.fields[i]
+            let fexpr = std.meta.field_expr(mut b, x_param, f.name)
+            fstmts.push(emit_field_validation(mut b, u, f, x_param, fexpr, ctx_param))
+        }
+        fstmts.push(mk_call_ctx(mut b, u.ctx_leave, ctx_param))
+        let enter = mk_call_ctx(mut b, u.ctx_enter, ctx_param)
+        let entered = mk_if_unit(mut b, enter, std.meta.block_stmts(mut b, fstmts))
+        if parsed.header.check_fn is .Some(cf) {
+            let cond = mk_no_new_issues(mut b, u, ctx_param, before_name)
+            let chk = emit_check_call(mut b, u, cf, x_param, ctx_param, .None, parsed.header.check_message)
+            let body = std.meta.block_stmts(mut b, [entered, mk_if_unit(mut b, cond, chk)])
+            mk_let_u64(mut b, before_name, mk_ctx_count(mut b, u, ctx_param), body)
+        } else {
+            entered
+        }
+    }
+
+    [
+        std.meta.ImplFn { name: "validate_into", overflow: .Default, body: validate_into_body },
+    ]
+}
+
+// --- shape.Describe ---
+
+pub fn shape.internal.desc_opt_str_some(s: str) -> Option<str> { .Some(s.clone()) }
+pub fn shape.internal.desc_opt_str_none() -> Option<str> { .None }
+/// `json_list` is empty, or a list that the derive has already read.
+pub fn shape.internal.desc_examples(json_list: str) -> Vec<std.json.Value> {
+    if json_list == "" { return [] }
+    parse_examples(json_list) ?? []
+}
+pub fn shape.internal.desc_default_none() -> DefaultValue { .None }
+pub fn shape.internal.desc_default_computed() -> DefaultValue { .Computed }
+pub fn shape.internal.desc_default_bool(v: bool) -> DefaultValue { .Literal { value: .Bool { value: v } } }
+pub fn shape.internal.desc_default_num(text: str) -> DefaultValue { .Literal { value: .Number { value: std.json.Number { text: text.clone() } } } }
+pub fn shape.internal.desc_default_str(s: str) -> DefaultValue { .Literal { value: .Str { value: s.clone() } } }
+pub fn shape.internal.desc_new_fields() -> Vec<FieldSchema> { [] }
+pub fn shape.internal.desc_push_field(mut xs: Vec<FieldSchema>, move f: FieldSchema) { xs.push(move f) }
+pub fn shape.internal.desc_new_variants() -> Vec<VariantSchema> { [] }
+pub fn shape.internal.desc_push_variant(mut xs: Vec<VariantSchema>, move v: VariantSchema) { xs.push(move v) }
+
+priv struct DescribeUses {
+    pub describe_trait: std.meta.Def
+    pub gb_begin: std.meta.Def
+    pub gb_add: std.meta.Def
+    pub type_ref_enum: std.meta.Def
+    pub type_schema_ty: std.meta.Def
+    pub type_kind_enum: std.meta.Def
+    pub field_schema_ty: std.meta.Def
+    pub variant_schema_ty: std.meta.Def
+    pub presence_enum: std.meta.Def
+    pub metadata_ty: std.meta.Def
+    pub opt_str_some: std.meta.Def
+    pub opt_str_none: std.meta.Def
+    pub def_none: std.meta.Def
+    pub def_computed: std.meta.Def
+    pub def_bool: std.meta.Def
+    pub def_num: std.meta.Def
+    pub def_str: std.meta.Def
+    pub new_fields: std.meta.Def
+    pub push_field: std.meta.Def
+    pub new_variants: std.meta.Def
+    pub push_variant: std.meta.Def
+    pub vec_ty: std.meta.Def
+    pub no_constraints: std.meta.Def
+    pub join_numbers: std.meta.Def
+    pub with_items: std.meta.Def
+    pub option_ty: std.meta.Def
+    pub map_ty: std.meta.Def
+    pub gb_add_with_defaults: std.meta.Def
+    pub examples: std.meta.Def
+    pub rules: RuleTraits
+}
+
+priv fn describe_uses_from(describe_trait: std.meta.Def, rules: RuleTraits, uses: Vec<std.meta.Def>, offset: u64) -> DescribeUses {
+    DescribeUses {
+        describe_trait: describe_trait,
+        gb_begin: uses[offset + 0],
+        gb_add: uses[offset + 1],
+        type_ref_enum: uses[offset + 2],
+        type_schema_ty: uses[offset + 3],
+        type_kind_enum: uses[offset + 4],
+        field_schema_ty: uses[offset + 5],
+        variant_schema_ty: uses[offset + 6],
+        presence_enum: uses[offset + 7],
+        metadata_ty: uses[offset + 8],
+        opt_str_some: uses[offset + 9],
+        opt_str_none: uses[offset + 10],
+        def_none: uses[offset + 11],
+        def_computed: uses[offset + 12],
+        def_bool: uses[offset + 13],
+        def_num: uses[offset + 14],
+        def_str: uses[offset + 15],
+        new_fields: uses[offset + 16],
+        push_field: uses[offset + 17],
+        new_variants: uses[offset + 18],
+        push_variant: uses[offset + 19],
+        vec_ty: uses[offset + 20],
+        no_constraints: uses[offset + 21],
+        join_numbers: uses[offset + 22],
+        with_items: uses[offset + 23],
+        option_ty: uses[offset + 24],
+        map_ty: uses[offset + 25],
+        gb_add_with_defaults: uses[offset + 26],
+        examples: uses[88],
+        rules: rules,
+    }
+}
+
+priv fn mk_opt_str_expr(mut b: std.meta.Builder, u: DescribeUses, v: Option<str>) -> std.meta.Expr {
+    match v {
+        .Some(s) => {
+            let lit = std.meta.str_lit(mut b, s)
+            std.meta.fn_call(mut b, u.opt_str_some, [std.meta.read_arg(lit)])
+        }
+        .None => std.meta.fn_call(mut b, u.opt_str_none, []),
+    }
+}
+
+priv fn mk_examples_expr(mut b: std.meta.Builder, u: DescribeUses, values: Vec<std.json.Value>) -> std.meta.Expr {
+    let lit = std.meta.str_lit(mut b, if values.len() == 0 { "" } else { std.json.encode(values) })
+    std.meta.fn_call(mut b, u.examples, [std.meta.read_arg(lit)])
+}
+
+priv fn mk_metadata_expr(mut b: std.meta.Builder, u: DescribeUses, m: Metadata) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .StructInit {
+        ty: u.metadata_ty,
+        type_args: [],
+        fields: [
+            std.meta.FieldInit { name: "title", value: mk_opt_str_expr(mut b, u, m.title) },
+            std.meta.FieldInit { name: "description", value: mk_opt_str_expr(mut b, u, m.description) },
+            std.meta.FieldInit { name: "deprecated", value: std.meta.bool_lit(mut b, m.deprecated) },
+            std.meta.FieldInit { name: "read_only", value: std.meta.bool_lit(mut b, m.read_only) },
+            std.meta.FieldInit { name: "write_only", value: std.meta.bool_lit(mut b, m.write_only) },
+            std.meta.FieldInit { name: "examples", value: mk_examples_expr(mut b, u, m.examples) },
+        ],
+    })
+}
+
+priv fn mk_constraints_expr(
+    mut b: std.meta.Builder,
+    u: DescribeUses,
+    self_ty: std.meta.Ty,
+    f: ParsedField,
+) -> std.meta.Expr {
+    if f.item is .Some(item) {
+        let collection = mk_slot_constraints_call(mut b, u.rules.list, self_ty, f.slot)
+        let each = mk_value_constraints(mut b, u, self_ty, item.kind, f.slot)
+        return std.meta.fn_call(mut b, u.with_items, [std.meta.read_arg(collection), std.meta.read_arg(each)])
+    }
+    mk_value_constraints(mut b, u, self_ty, f.target_kind, f.slot)
+}
+
+// Constraints of one value: the field itself, or an item of the collection it holds.
+priv fn mk_value_constraints(
+    mut b: std.meta.Builder,
+    u: DescribeUses,
+    self_ty: std.meta.Ty,
+    kind: TargetKind,
+    slot: u64,
+) -> std.meta.Expr {
+    match kind {
+        .Str | .BuiltinFormat { .. } => mk_slot_constraints_call(mut b, u.rules.text, self_ty, slot),
+        .Int { .. } | .Float { .. } => {
+            let number = mk_slot_constraints_call(mut b, u.rules.number, self_ty, slot)
+            let decimal = mk_slot_constraints_call(mut b, u.rules.decimal, self_ty, slot)
+            std.meta.fn_call(mut b, u.join_numbers, [std.meta.read_arg(number), std.meta.read_arg(decimal)])
+        }
+        .Custom => mk_slot_constraints_call(mut b, u.rules.third_party, self_ty, slot),
+        // Rules reach one collection level, so an inner collection has none.
+        .Bool | .Named | .Vec | .Map => std.meta.fn_call(mut b, u.no_constraints, []),
+    }
+}
+
+priv fn mk_slot_constraints_call(
+    mut b: std.meta.Builder,
+    rule_trait: std.meta.Def,
+    self_ty: std.meta.Ty,
+    slot: u64,
+) -> std.meta.Expr {
+    let number = mk_u64_lit(mut b, slot)
+    std.meta.trait_call_typed(mut b, rule_trait, "slot_constraints", [self_ty], [std.meta.read_arg(number)])
+}
+
+// The JSON text of a float default. A literal without a suffix arrives as `f64`, even on an
+// `f32` field. JSON has no text for a non-finite value, so that default stays unknown.
+priv fn float_default_text(v: f64, bits: u8) -> Option<str> {
+    if bits == 32 {
+        let narrow = v.to_f32()
+        return if std.f32.is_finite(narrow) { .Some(std.json.encode(narrow)) } else { .None }
+    }
+    if std.f64.is_finite(v) { .Some(std.json.encode(v)) } else { .None }
+}
+
+priv fn mk_number_default(mut b: std.meta.Builder, u: DescribeUses, text: Option<str>) -> std.meta.Expr {
+    let .Some(number) = text else { return std.meta.fn_call(mut b, u.def_computed, []) }
+    let lit = std.meta.str_lit(mut b, number)
+    std.meta.fn_call(mut b, u.def_num, [std.meta.read_arg(lit)])
+}
+
+priv fn mk_default_value_expr(
+    mut b: std.meta.Builder,
+    u: DescribeUses,
+    has_default_attr: bool,
+    def_kind: std.meta.Default,
+    kind: TargetKind,
+) -> std.meta.Expr {
+    if has_default_attr {
+        return std.meta.fn_call(mut b, u.def_computed, [])
+    }
+    match def_kind {
+        .Required => std.meta.fn_call(mut b, u.def_none, []),
+        .Computed => std.meta.fn_call(mut b, u.def_computed, []),
+        .Literal { value } => match value {
+            .Bool { value: bv } => {
+                let lit = std.meta.bool_lit(mut b, bv)
+                std.meta.fn_call(mut b, u.def_bool, [std.meta.read_arg(lit)])
+            }
+            .Str { value: sv } => {
+                let lit = std.meta.str_lit(mut b, sv)
+                std.meta.fn_call(mut b, u.def_str, [std.meta.read_arg(lit)])
+            }
+            .U8 { value: n } => mk_number_default(mut b, u, .Some(std.json.encode(n))),
+            .U16 { value: n } => mk_number_default(mut b, u, .Some(std.json.encode(n))),
+            .U32 { value: n } => mk_number_default(mut b, u, .Some(std.json.encode(n))),
+            .U64 { value: n } => mk_number_default(mut b, u, .Some(std.json.encode(n))),
+            .I8 { value: n } => mk_number_default(mut b, u, .Some(std.json.encode(n))),
+            .I16 { value: n } => mk_number_default(mut b, u, .Some(std.json.encode(n))),
+            .I32 { value: n } => mk_number_default(mut b, u, .Some(std.json.encode(n))),
+            .I64 { value: n } => mk_number_default(mut b, u, .Some(std.json.encode(n))),
+            .Int { high, low } => {
+                let text = if high < 0 {
+                    // Two's complement negative 128-bit integer within i64 range
+                    std.json.encode(low.to_i64())
+                } else {
+                    std.json.encode(low)
+                }
+                mk_number_default(mut b, u, .Some(text))
+            }
+            .F32 { bits } => mk_number_default(mut b, u, float_default_text(std.f32.from_bits(bits).to_f64(), 32)),
+            .F64 { bits } | .Float { bits } => {
+                let width: u8 = if kind is .Float { bits: 32 } { 32 } else { 64 }
+                mk_number_default(mut b, u, float_default_text(std.f64.from_bits(bits), width))
+            }
+            _ => std.meta.fn_call(mut b, u.def_computed, []),
+        },
+    }
+}
+
+priv fn field_presence_variant(f: ParsedField) -> str {
+    match f.carrier {
+        .Option => "Optional",
+        .FieldPatch => "Patch",
+        .Plain => {
+            if f.has_default_attr || !(f.default_kind is .Required) {
+                "Defaulted"
+            } else if f.omit_empty {
+                "OmitEmpty"
+            } else {
+                "Required"
+            }
+        }
+    }
+}
+
+// The type a description shows. A third-party type is described as its plain value.
+priv fn described_ty(mut b: std.meta.Builder, u: DescribeUses, f: ParsedField) -> std.meta.Ty {
+    let .Some(custom) = f.custom.clone() else { return f.unwrapped_ty }
+    let .Some(item) = f.item else { return custom.base }
+    let each = if item.carrier == .Plain {
+        custom.base
+    } else {
+        std.meta.push_ty(mut b, .Named { def: u.option_ty, args: [custom.base] })
+    }
+    if f.target_kind == .Map {
+        let key = std.meta.push_ty(mut b, .Str)
+        return std.meta.push_ty(mut b, .Named { def: u.map_ty, args: [key, each] })
+    }
+    std.meta.push_ty(mut b, .Named { def: u.vec_ty, args: [each] })
+}
+
+priv fn mk_field_schema_expr(
+    mut b: std.meta.Builder,
+    u: DescribeUses,
+    self_ty: std.meta.Ty,
+    f: ParsedField,
+    g_param: std.meta.Expr,
+) -> std.meta.Expr {
+    let shown = described_ty(mut b, u, f)
+    // `std.FieldPatch` allows `null` too.
+    if f.carrier != .Plain { shown = std.meta.push_ty(mut b, .Named { def: u.option_ty, args: [shown] }) }
+    let ty_ref = std.meta.trait_call_typed(
+        mut b,
+        u.describe_trait,
+        "describe_ref",
+        [shown],
+        [std.meta.inout_arg(g_param)],
+    )
+    let pres = std.meta.enum_unit(mut b, u.presence_enum, field_presence_variant(f))
+    std.meta.push_expr(mut b, .StructInit {
+        ty: u.field_schema_ty,
+        type_args: [],
+        fields: [
+            std.meta.FieldInit { name: "name", value: std.meta.str_lit(mut b, f.name) },
+            std.meta.FieldInit { name: "wire_name", value: std.meta.str_lit(mut b, f.wire_name) },
+            std.meta.FieldInit { name: "alias", value: mk_opt_str_expr(mut b, u, f.alias) },
+            std.meta.FieldInit { name: "ty", value: ty_ref },
+            std.meta.FieldInit { name: "presence", value: pres },
+            std.meta.FieldInit { name: "omit_empty", value: std.meta.bool_lit(mut b, f.omit_empty) },
+            std.meta.FieldInit { name: "default_value", value: mk_default_value_expr(mut b, u, f.has_default_attr, f.default_kind, f.target_kind) },
+            std.meta.FieldInit { name: "constraints", value: mk_constraints_expr(mut b, u, self_ty, f) },
+            std.meta.FieldInit { name: "metadata", value: mk_metadata_expr(mut b, u, f.metadata) },
+            std.meta.FieldInit { name: "has_field_check", value: std.meta.bool_lit(mut b, f.check_fn.is_some() || f.custom.is_some()) },
+        ],
+    })
+}
+
+priv fn mk_fields_vec_expr(
+    mut b: std.meta.Builder,
+    u: DescribeUses,
+    self_ty: std.meta.Ty,
+    fields: Vec<ParsedField>,
+    g_param: std.meta.Expr,
+    vec_name: str,
+    tail_body: std.meta.Expr,
+) -> std.meta.Expr {
+    let elem_ty = std.meta.push_ty(mut b, .Named { def: u.field_schema_ty, args: [] })
+    let vec_ty = std.meta.push_ty(mut b, .Named { def: u.vec_ty, args: [elem_ty] })
+    let init_vec = std.meta.fn_call(mut b, u.new_fields, [])
+    let stmts: Vec<std.meta.Expr> = []
+    for i in 0..fields.len() {
+        let f_expr = mk_field_schema_expr(mut b, u, self_ty, fields[i], g_param)
+        let v_loc = std.meta.local(mut b, vec_name)
+        let mv_arg = std.meta.CallArg { convention: .Move, value: f_expr }
+        stmts.push(std.meta.fn_call(mut b, u.push_field, [std.meta.inout_arg(v_loc), mv_arg]))
+    }
+    let inner = std.meta.block_tail(mut b, stmts, tail_body)
+    std.meta.let_expr(mut b, vec_name, vec_ty, init_vec, inner)
+}
+
+priv fn has_run_time_default(fields: Vec<ParsedField>) -> bool {
+    for f in fields {
+        if f.has_default_attr || f.omit_empty || f.default_kind is .Computed { return true }
+    }
+    false
+}
+
+priv fn mk_type_schema(
+    mut b: std.meta.Builder, u: DescribeUses, info: std.meta.DefInfo, metadata: Metadata, kind: std.meta.Expr, has_check: bool,
+) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .StructInit {
+        ty: u.type_schema_ty,
+        type_args: [],
+        fields: [
+            std.meta.FieldInit { name: "id", value: std.meta.str_lit(mut b, info.path) },
+            std.meta.FieldInit { name: "name", value: std.meta.str_lit(mut b, info.name) },
+            std.meta.FieldInit { name: "kind", value: kind },
+            std.meta.FieldInit { name: "metadata", value: mk_metadata_expr(mut b, u, metadata) },
+            std.meta.FieldInit { name: "has_model_check", value: std.meta.bool_lit(mut b, has_check) },
+        ],
+    })
+}
+
+// Add the finished type to the graph. A default that is no literal, or that comes from
+// `std.Default` or `omit_empty`, is known only to the model, so it is read at run time.
+priv fn mk_add_type(
+    mut b: std.meta.Builder,
+    u: DescribeUses,
+    self_ty: std.meta.Ty,
+    parsed: ParsedTarget,
+    g_param: std.meta.Expr,
+    type_schema: std.meta.Expr,
+) -> std.meta.Expr {
+    let args: Vec<std.meta.CallArg> = [std.meta.inout_arg(g_param), std.meta.CallArg { convention: .Move, value: type_schema }]
+    let unread = has_run_time_default(parsed.fields)
+    for v in parsed.variants {
+        if has_run_time_default(v.fields) { unread = true }
+    }
+    if !unread { return std.meta.fn_call(mut b, u.gb_add, args) }
+    mk_call_typed(mut b, u.gb_add_with_defaults, [self_ty], args)
+}
+
+/// Build `impl shape.Describe` (`describe_ref`) for `derive_core`.
+priv fn build_describe_fns(
+    s: std.meta.Schema,
+    parsed: ParsedTarget,
+    mut b: std.meta.Builder,
+    u: DescribeUses,
+) -> Vec<std.meta.ImplFn> {
+    let info = s.defs[s.target.id]
+    let full_id = info.path
+    let g_param = std.meta.param(mut b, 0)
+    let self_ty = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+
+    let add_type_body = if parsed.header.transparent {
+        let f0 = parsed.fields[0]
+        let shown = described_ty(mut b, u, f0)
+        let inner_ref = std.meta.trait_call_typed(
+            mut b,
+            u.describe_trait,
+            "describe_ref",
+            [shown],
+            [std.meta.inout_arg(g_param)],
+        )
+        let kind_e = std.meta.push_expr(mut b, .EnumInit {
+            ty: u.type_kind_enum,
+            type_args: [],
+            variant: "Value",
+            fields: [
+                std.meta.FieldInit { name: "inner", value: inner_ref },
+                std.meta.FieldInit { name: "format", value: mk_opt_str_expr(mut b, u, parsed.header.format) },
+                std.meta.FieldInit { name: "constraints", value: mk_constraints_expr(mut b, u, self_ty, f0) },
+            ],
+        })
+        let ts_e = mk_type_schema(mut b, u, info, parsed.header.metadata, kind_e, parsed.header.check_fn.is_some() || f0.custom.is_some())
+        mk_add_type(mut b, u, self_ty, parsed, g_param, ts_e)
+    } else if parsed.variants.len() > 0 {
+        let vvec_name = "_d_variants"
+        let v_elem_ty = std.meta.push_ty(mut b, .Named { def: u.variant_schema_ty, args: [] })
+        let vvec_ty = std.meta.push_ty(mut b, .Named { def: u.vec_ty, args: [v_elem_ty] })
+        let init_vvec = std.meta.fn_call(mut b, u.new_variants, [])
+
+        let vstmts: Vec<std.meta.Expr> = []
+        for vi in 0..parsed.variants.len() {
+            let v = parsed.variants[vi]
+            let vf_name = std.meta.numbered("_d_vf_", vi)
+            let vf_loc = std.meta.local(mut b, vf_name)
+            let vs_e = std.meta.push_expr(mut b, .StructInit {
+                ty: u.variant_schema_ty,
+                type_args: [],
+                fields: [
+                    std.meta.FieldInit { name: "name", value: std.meta.str_lit(mut b, v.name) },
+                    std.meta.FieldInit { name: "wire_name", value: std.meta.str_lit(mut b, v.wire_name) },
+                    std.meta.FieldInit { name: "fields", value: vf_loc },
+                    std.meta.FieldInit { name: "metadata", value: mk_metadata_expr(mut b, u, v.metadata) },
+                ],
+            })
+            let vv_loc = std.meta.local(mut b, vvec_name)
+            let mv_vs = std.meta.CallArg { convention: .Move, value: vs_e }
+            let push_v = std.meta.fn_call(mut b, u.push_variant, [std.meta.inout_arg(vv_loc), mv_vs])
+            vstmts.push(mk_fields_vec_expr(mut b, u, self_ty, v.fields, g_param, vf_name, push_v))
+        }
+
+        let kind_e = std.meta.push_expr(mut b, .EnumInit {
+            ty: u.type_kind_enum,
+            type_args: [],
+            variant: "Enum",
+            fields: [
+                std.meta.FieldInit { name: "variants", value: std.meta.local(mut b, vvec_name) },
+                std.meta.FieldInit { name: "tag", value: mk_opt_str_expr(mut b, u, parsed.header.tag) },
+                std.meta.FieldInit { name: "deny_unknown_fields", value: std.meta.bool_lit(mut b, parsed.header.deny_unknown_fields) },
+            ],
+        })
+        let ts_e = mk_type_schema(mut b, u, info, parsed.header.metadata, kind_e, parsed.header.check_fn.is_some())
+        let add_call = mk_add_type(mut b, u, self_ty, parsed, g_param, ts_e)
+        let inner = std.meta.block_tail(mut b, vstmts, add_call)
+        std.meta.let_expr(mut b, vvec_name, vvec_ty, init_vvec, inner)
+    } else {
+        // Record
+        let fvec_name = "_d_fields"
+        let kind_e = std.meta.push_expr(mut b, .EnumInit {
+            ty: u.type_kind_enum,
+            type_args: [],
+            variant: "Record",
+            fields: [
+                std.meta.FieldInit { name: "fields", value: std.meta.local(mut b, fvec_name) },
+                std.meta.FieldInit { name: "deny_unknown_fields", value: std.meta.bool_lit(mut b, parsed.header.deny_unknown_fields) },
+            ],
+        })
+        let ts_e = mk_type_schema(mut b, u, info, parsed.header.metadata, kind_e, parsed.header.check_fn.is_some())
+        let add_call = mk_add_type(mut b, u, self_ty, parsed, g_param, ts_e)
+        mk_fields_vec_expr(mut b, u, self_ty, parsed.fields, g_param, fvec_name, add_call)
+    }
+
+    let id_lit = std.meta.str_lit(mut b, full_id)
+    let begin_call = std.meta.fn_call(mut b, u.gb_begin, [
+        std.meta.inout_arg(g_param),
+        std.meta.read_arg(id_lit),
+    ])
+    let unit_e = std.meta.unit(mut b)
+    let guard_if = std.meta.if_expr(mut b, begin_call, add_type_body, unit_e)
+    let ret_ref = std.meta.push_expr(mut b, .EnumInit {
+        ty: u.type_ref_enum,
+        type_args: [],
+        variant: "Named",
+        fields: [
+            std.meta.FieldInit { name: "id", value: std.meta.str_lit(mut b, full_id) },
+        ],
+    })
+    let body = std.meta.block_tail(mut b, [guard_if], ret_ref)
+
+    [
+        std.meta.ImplFn { name: "describe_ref", overflow: .Default, body: body },
+    ]
+}

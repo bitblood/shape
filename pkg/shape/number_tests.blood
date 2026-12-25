@@ -1,0 +1,387 @@
+namespace shape
+
+// --- Exact numbers and their checks ---
+
+test "parse_exact_decimal_accepts_and_rejects" {
+    let bad: Vec<str> = [
+        "",
+        "+1",
+        "01",
+        "-01",
+        "1.",
+        ".5",
+        "NaN",
+        "Infinity",
+        "-",
+        "1e",
+        "1e+",
+        "123456789012345678901234567890123456789", // 39 significant digits
+        "10000000000000000000000000000000000000000000000000000000000000000", // 65 bytes
+        "1e310",
+        "1e-326",
+    ]
+    for i in 0..bad.len() {
+        assert((try shape.internal.parse_exact_decimal(bad[i])).is_err())
+    }
+
+    let d_half = shape.internal.parse_exact_decimal("0.5") catch {
+        shape.internal.NumError { .. } => {
+            assert(false)
+            decimal_from_i64(0)
+        }
+    }
+    assert(!shape.internal.decimal_is_integer(d_half))
+    assert(decimal_is_positive(d_half))
+
+    let d_neg_zero = shape.internal.parse_exact_decimal("-0.0") catch {
+        shape.internal.NumError { .. } => {
+            assert(false)
+            decimal_from_i64(1)
+        }
+    }
+    let d_pos_zero = shape.internal.parse_exact_decimal("0.0") catch {
+        shape.internal.NumError { .. } => {
+            assert(false)
+            decimal_from_i64(1)
+        }
+    }
+    assert(d_neg_zero.val.hi == 0 && d_neg_zero.val.lo == 0)
+    assert(shape.internal.decimal_cmp(d_neg_zero, d_pos_zero) == .Equal)
+
+    let d_umax = shape.internal.parse_exact_decimal("18446744073709551615") catch {
+        shape.internal.NumError { .. } => {
+            assert(false)
+            decimal_from_i64(0)
+        }
+    }
+    assert(decimal_to_u64(d_umax) == .Some(std.u64.MAX))
+
+    let d_imin = shape.internal.parse_exact_decimal("-9223372036854775808") catch {
+        shape.internal.NumError { .. } => {
+            assert(false)
+            decimal_from_i64(0)
+        }
+    }
+    assert(decimal_to_i64(d_imin) == .Some(std.i64.MIN))
+
+    let d_small = shape.internal.parse_exact_decimal("1e-308") catch {
+        shape.internal.NumError { .. } => {
+            assert(false)
+            decimal_from_i64(0)
+        }
+    }
+    let d_big = shape.internal.parse_exact_decimal("1e308") catch {
+        shape.internal.NumError { .. } => {
+            assert(false)
+            decimal_from_i64(0)
+        }
+    }
+    assert(shape.internal.decimal_cmp(d_small, d_big) == .Less)
+    assert(shape.internal.decimal_is_multiple_of(d_big, d_small))
+    assert(!shape.internal.decimal_is_multiple_of(d_small, d_big))
+}
+
+test "validate_num_bounds_rejects_empty_and_invalid" {
+    let half = shape.internal.parse_exact_decimal("0.5") catch {
+        shape.internal.NumError { .. } => decimal_from_i64(0)
+    }
+    let zero = decimal_from_i64(0)
+    let neg1 = decimal_from_i64(-1)
+    let one = decimal_from_i64(1)
+    let five = decimal_from_i64(5)
+    let six = decimal_from_i64(6)
+    let u8max = decimal_from_i64(255)
+    let i8min = decimal_from_i64(-128)
+    let i8over = decimal_from_i64(128)
+
+    // Fractional integer bound
+    assert((try validate_num_bounds(NumBounds { min: .Some(half.clone()) }, .Signed { bits: 64 })).is_err())
+    // Out-of-range integer bounds
+    assert((try validate_num_bounds(NumBounds { min: .Some(neg1.clone()) }, .Unsigned { bits: 8 })).is_err())
+    assert((try validate_num_bounds(NumBounds { max: .Some(i8over.clone()) }, .Signed { bits: 8 })).is_err())
+    // Empty integer intervals
+    assert((try validate_num_bounds(NumBounds { gt: .Some(five.clone()), lt: .Some(six.clone()) }, .Signed { bits: 32 })).is_err())
+    assert((try validate_num_bounds(NumBounds { gt: .Some(u8max.clone()) }, .Unsigned { bits: 8 })).is_err())
+    assert((try validate_num_bounds(NumBounds { lt: .Some(i8min.clone()) }, .Signed { bits: 8 })).is_err())
+    assert((try validate_num_bounds(NumBounds { lt: .Some(zero.clone()) }, .Unsigned { bits: 8 })).is_err())
+    // Empty float intervals
+    assert((try validate_num_bounds(NumBounds { min: .Some(one.clone()), lt: .Some(one.clone()) }, .Float { bits: 64 })).is_err())
+    assert((try validate_num_bounds(NumBounds { gt: .Some(one.clone()), max: .Some(one.clone()) }, .Float { bits: 64 })).is_err())
+    // Nonpositive divisor
+    assert((try validate_num_bounds(NumBounds { multiple_of: .Some(zero.clone()) }, .Float { bits: 64 })).is_err())
+    assert((try validate_num_bounds(NumBounds { multiple_of: .Some(neg1.clone()) }, .Signed { bits: 64 })).is_err())
+    // Valid intervals pass
+    assert((try validate_num_bounds(NumBounds { min: .Some(five.clone()), max: .Some(five.clone()) }, .Signed { bits: 8 })).is_ok())
+    assert((try validate_num_bounds(NumBounds { gt: .Some(five.clone()), lt: .Some(decimal_from_i64(7)) }, .Signed { bits: 8 })).is_ok())
+}
+
+test "float_special_values_and_exact_divisibility" {
+    let bounds = shape.internal.FloatRange {
+        min: shape.internal.FloatBound { set: true },
+        max: shape.internal.FloatBound { set: true, lo: 1 },
+        mul: shape.internal.FloatBound { set: true, lo: 1, exp: -1 },
+    }
+    // 0.3 passes multiple_of 0.1
+    let c_ok = Context.new(Limits.default()) catch {
+        Error { .. } => {
+            assert(false)
+            return
+        }
+    }
+    shape.internal.check_f64_spec(0.3, bounds, mut c_ok)
+    assert((try c_ok.finish()).is_ok())
+
+    // -0.0 equals +0.0 and passes min: 0 and multiple_of: 0.1
+    let c_neg0 = Context.new(Limits.default()) catch {
+        Error { .. } => {
+            assert(false)
+            return
+        }
+    }
+    shape.internal.check_f64_spec(-0.0, bounds, mut c_neg0)
+    assert((try c_neg0.finish()).is_ok())
+
+    // NaN and +/-Inf report ONLY finite (not min/max/multiple_of)
+    let nan_val: f64 = 0.0 / 0.0
+    let inf_val: f64 = 1.0 / 0.0
+    let ninf_val: f64 = -1.0 / 0.0
+    let specials: Vec<f64> = [nan_val, inf_val, ninf_val]
+    for i in 0..specials.len() {
+        let c = Context.new(Limits.default()) catch {
+            Error { .. } => {
+                assert(false)
+                return
+            }
+        }
+        shape.internal.check_f64_spec(specials[i], bounds, mut c)
+        match (try c.finish()) {
+            .Ok(_v) => assert(false),
+            .Err(err) => {
+                assert(err.issues.len() == 1)
+                assert(err.issues[0].code == .Finite)
+            }
+        }
+    }
+
+    // f32 0.3 passes multiple_of 0.1
+    let c32 = Context.new(Limits.default()) catch {
+        Error { .. } => {
+            assert(false)
+            return
+        }
+    }
+    let v32: f32 = 0.3
+    shape.internal.check_f32_spec(v32, bounds, mut c32)
+    assert((try c32.finish()).is_ok())
+}
+
+test "tape_decimal_oracle_integer_bounds_and_multiples" (seed: u64, mut t: std.Tape) {
+    // Independent oracle: compare check_i64_spec against direct i64 arithmetic
+    let v = t.int_span(-1000, 1000)
+    let lo = t.int_span(-500, 500)
+    let hi = t.int_span(lo, 1000)
+    let div = t.uint_span(1, 25)
+    let b = shape.internal.IntRange { has_min: true, min: lo, has_max: true, max: hi, has_mul: true, mul: div }
+    let ctx = Context.new(Limits.default()) catch {
+        Error { .. } => {
+            assert(false)
+            return
+        }
+    }
+    shape.internal.check_i64_spec(v, b, mut ctx)
+    let want_min = v < lo
+    let want_max = v > hi
+    let mag: u64 = if v < 0 { (-v).to_u64() } else { v.to_u64() }
+    let want_mul = (mag % div) != 0
+    let want_count: u64 = (if want_min { 1 } else { 0 }) + (if want_max { 1 } else { 0 }) + (if want_mul { 1 } else { 0 })
+    match (try ctx.finish()) {
+        .Ok(_v) => assert(want_count == 0),
+        .Err(err) => assert(err.issues.len() == want_count),
+    }
+}
+
+test "tape_decimal_oracle_scaled_tenths" (seed: u64, mut t: std.Tape) {
+    // Independent oracle on exact decimal k * 0.1 vs m * 0.1
+    let k = t.int_span(-200, 200)
+    let m = t.uint_span(1, 20)
+    let val_str = if k < 0 {
+        let a = (-k).to_u64()
+        "-${a / 10}.${a % 10}"
+    } else {
+        let a = k.to_u64()
+        "${a / 10}.${a % 10}"
+    }
+    let div_str = "${m / 10}.${m % 10}"
+    let dv = shape.internal.parse_exact_decimal(val_str) catch {
+        shape.internal.NumError { .. } => {
+            assert(false)
+            decimal_from_i64(0)
+        }
+    }
+    let dm = shape.internal.parse_exact_decimal(div_str) catch {
+        shape.internal.NumError { .. } => {
+            assert(false)
+            decimal_from_i64(1)
+        }
+    }
+    let abs_k: u64 = if k < 0 { (-k).to_u64() } else { k.to_u64() }
+    assert(shape.internal.decimal_is_multiple_of(dv, dm) == ((abs_k % m) == 0))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_numeric_checks() -> bool {
+    let ctx = Context.new(Limits.default()) catch {
+        Error { .. } => return false
+    }
+    shape.internal.check_i64_spec(42, shape.internal.IntRange { has_min: true, min: 0, has_max: true, max: 100, has_mul: true, mul: 7 }, mut ctx)
+    shape.internal.check_u64_spec(42, shape.internal.UintRange { has_min: true, min: 0, has_max: true, max: 100, has_mul: true, mul: 6 }, mut ctx)
+    shape.internal.check_f64_spec(
+        0.3,
+        shape.internal.FloatRange {
+            min: shape.internal.FloatBound { set: true, hi: 0, lo: 0, exp: 0 },
+            max: shape.internal.FloatBound { set: true, hi: 0, lo: 1, exp: 0 },
+            mul: shape.internal.FloatBound { set: true, hi: 0, lo: 1, exp: -1 },
+        },
+        mut ctx,
+    )
+    (try ctx.finish()).is_ok()
+}
+
+test "valid_numeric_checks_allocate_zero_heap" {
+    assert(run_zero_alloc_numeric_checks())
+}
+
+// --- Limits that no number can meet ---
+
+// Which number limits the compiler refuses because no value can meet them.
+
+priv fn limit(text: str) -> Option<DecimalValue> fails { shape.internal.NumError } { .Some(shape.internal.parse_exact_decimal(text)?) }
+
+priv fn is_allowed(b: NumBounds, kind: NumKind) -> bool { (try validate_num_bounds(b, kind)).is_ok() }
+
+priv fn whole(v: i64) -> Option<DecimalValue> { .Some(decimal_from_i64(v)) }
+
+// Whether a multiple of `step` is in `lo..=hi`, found by trying every number.
+priv fn passes(lo: i64, hi: i64, step: i64) -> bool {
+    let v = lo
+    while v <= hi {
+        if v % step == 0 { return true }
+        v += 1
+    }
+    false
+}
+
+test "integer limits with multiple_of are refused exactly when no value passes" {
+    for low in 0..25 {
+        for high in low..25 {
+            for size in 1..15 {
+                let (lo, hi, step) = (low.to_i64() - 12, high.to_i64() - 12, size.to_i64())
+                let found = passes(lo, hi, step)
+                let b = NumBounds { min: whole(lo), max: whole(hi), multiple_of: whole(step) }
+                assert is_allowed(b, .Signed { bits: 8 }) == found
+                if lo >= 0 { assert is_allowed(b, .Unsigned { bits: 8 }) == found }
+                // On floats, the same limits in tenths, with open ends too.
+                let tenths = NumBounds {
+                    min: limit("${lo}e-1")?, max: limit("${hi}e-1")?, multiple_of: limit("${step}e-1")?,
+                }
+                assert is_allowed(tenths, .Float { bits: 64 }) == found
+                assert is_allowed(tenths, .Float { bits: 32 }) == found
+                let open = NumBounds { gt: limit("${lo}e-1")?, lt: limit("${hi}e-1")?, multiple_of: limit("${step}e-1")? }
+                assert is_allowed(open, .Float { bits: 64 }) == passes(lo + 1, hi - 1, step)
+                let half = NumBounds { gt: limit("${lo}e-1")?, max: limit("${hi}e-1")?, multiple_of: limit("${step}e-1")? }
+                assert is_allowed(half, .Float { bits: 64 }) == passes(lo + 1, hi, step)
+            }
+        }
+    }
+}
+
+test "the limits of an integer type count when only one side is given" {
+    assert !is_allowed(NumBounds { min: whole(201), multiple_of: whole(100) }, .Unsigned { bits: 8 })
+    assert is_allowed(NumBounds { min: whole(200), multiple_of: whole(100) }, .Unsigned { bits: 8 })
+    assert !is_allowed(NumBounds { max: whole(-101), multiple_of: whole(100) }, .Signed { bits: 8 })
+    assert is_allowed(NumBounds { max: whole(-100), multiple_of: whole(100) }, .Signed { bits: 8 })
+    assert is_allowed(NumBounds { min: whole(std.i64.MIN), multiple_of: whole(std.i64.MAX) }, .Signed { bits: 64 })
+    let edge = NumBounds { min: whole(std.i64.MIN), max: whole(std.i64.MIN), multiple_of: whole(3) }
+    assert !is_allowed(edge, .Signed { bits: 64 })
+    assert is_allowed(NumBounds { multiple_of: whole(2), ..edge }, .Signed { bits: 64 })
+}
+
+test "a one-sided limit outside the float type is refused" {
+    let limits: Vec<(str, u8)> = [("1e39", 32), ("3.4028236e38", 32), ("1e309", 64), ("1.7976931348623158e308", 64)]
+    for (text, bits) in limits {
+        let kind: NumKind = .Float { bits }
+        let low = limit("-$text")?
+        let high = limit(text)?
+        assert !is_allowed(NumBounds { min: high.clone() }, kind)
+        assert !is_allowed(NumBounds { gt: high.clone() }, kind)
+        assert !is_allowed(NumBounds { max: low.clone() }, kind)
+        assert !is_allowed(NumBounds { lt: low.clone() }, kind)
+        // These pass every finite value.
+        assert is_allowed(NumBounds { min: low.clone(), max: high.clone() }, kind)
+        assert is_allowed(NumBounds { gt: low.clone(), lt: high.clone() }, kind)
+    }
+}
+
+test "the largest float meets an inclusive limit but not an exclusive one" {
+    let largest: Vec<(str, u8)> = [("3.4028235e38", 32), ("1.7976931348623157e308", 64)]
+    for (text, bits) in largest {
+        let kind: NumKind = .Float { bits }
+        assert is_allowed(NumBounds { min: limit(text)? }, kind)
+        assert !is_allowed(NumBounds { gt: limit(text)? }, kind)
+        assert is_allowed(NumBounds { max: limit("-$text")? }, kind)
+        assert !is_allowed(NumBounds { lt: limit("-$text")? }, kind)
+    }
+}
+
+test "limits between two neighboring floats are refused" {
+    // The next `f32` after 1 is 1.0000001.
+    let gap = NumBounds { min: limit("1.00000001")?, max: limit("1.00000002")? }
+    assert !is_allowed(gap, .Float { bits: 32 })
+    assert is_allowed(gap, .Float { bits: 64 })
+    let below_zero = NumBounds { min: limit("-1.00000002")?, max: limit("-1.00000001")? }
+    assert !is_allowed(below_zero, .Float { bits: 32 })
+    assert is_allowed(NumBounds { gt: limit("1")?, lt: limit("1.0000002")? }, .Float { bits: 32 })
+    assert !is_allowed(NumBounds { gt: limit("1")?, lt: limit("1.0000001")? }, .Float { bits: 32 })
+    assert is_allowed(NumBounds { gt: limit("0")?, lt: limit("1e-44")? }, .Float { bits: 32 })
+    assert !is_allowed(NumBounds { gt: limit("0")?, lt: limit("1e-45")? }, .Float { bits: 32 })
+}
+
+test "limits with many digits hold a value unless they are very close" {
+    for bits in [32u8, 64] {
+        let kind: NumKind = .Float { bits }
+        assert is_allowed(NumBounds { gt: limit("0.12345678901234567")?, lt: limit("1.2345678901234568")? }, kind)
+        assert is_allowed(NumBounds { gt: limit("0.12345678901234567")?, lt: limit("0.1235678901234567")? }, kind)
+        assert is_allowed(NumBounds { gt: limit("-9.1234567890123456")?, lt: limit("1e-60")? }, kind)
+        assert is_allowed(NumBounds { gt: limit("-9.1234567890123456")?, lt: limit("-0.1234567890123456")? }, kind)
+        assert !is_allowed(NumBounds { gt: limit("0.1234567890123456781")?, lt: limit("0.1234567890123456782")? }, kind)
+    }
+    // Too small for an `f32`: the only value between them would be zero.
+    assert !is_allowed(NumBounds { min: limit("1e-60")?, max: limit("9e-59")? }, .Float { bits: 32 })
+    assert !is_allowed(NumBounds { min: limit("1e-60")?, max: limit("1e-50")? }, .Float { bits: 32 })
+    assert is_allowed(NumBounds { min: limit("1e-60")?, max: limit("1e-50")? }, .Float { bits: 64 })
+}
+
+test "multiples of very large and very small numbers are found" {
+    let kind: NumKind = .Float { bits: 64 }
+    assert is_allowed(NumBounds { min: limit("1e300")?, multiple_of: limit("1e-300")? }, kind)
+    assert !is_allowed(NumBounds { min: limit("1")?, max: limit("1e300")?, multiple_of: limit("7e300")? }, kind)
+    assert is_allowed(NumBounds { min: limit("1")?, multiple_of: limit("7e300")? }, kind)
+    assert !is_allowed(NumBounds { gt: limit("1.2e308")?, multiple_of: limit("6e307")?, max: limit("1.7e308")? }, kind)
+    assert is_allowed(NumBounds { gt: limit("1.2e308")?, multiple_of: limit("5e307")?, max: limit("1.7e308")? }, kind)
+    // No float is a multiple of this, except zero.
+    assert !is_allowed(NumBounds { gt: limit("0")?, multiple_of: limit("1e309")? }, kind)
+    assert is_allowed(NumBounds { min: limit("0")?, multiple_of: limit("1e309")? }, kind)
+}
+
+test "number limits that no value of the field can meet are refused at compile time" {
+    // `@shape.Decimal(min: "1e39")` on an `f32`, and `gt: "1e309"` on an `f64`.
+    assert !is_allowed(NumBounds { min: .Some(shape.internal.parse_exact_decimal("1e39")?) }, .Float { bits: 32 })
+    assert !is_allowed(NumBounds { gt: .Some(shape.internal.parse_exact_decimal("1e309")?) }, .Float { bits: 64 })
+    // `@shape.Number(min: 1, max: 2, multiple_of: 5)` on a `u8`.
+    let none = NumBounds {
+        min: .Some(shape.internal.parse_exact_decimal("1")?),
+        max: .Some(shape.internal.parse_exact_decimal("2")?),
+        multiple_of: .Some(shape.internal.parse_exact_decimal("5")?),
+    }
+    assert !is_allowed(none, .Unsigned { bits: 8 })
+}

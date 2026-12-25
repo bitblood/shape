@@ -1,0 +1,991 @@
+namespace shape
+
+// --- Exact numbers and their checks ---
+
+@derive(Eq, Show)
+pub struct shape.internal.NumError {
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+priv enum NumKind {
+    Signed { bits: u8 }
+    Unsigned { bits: u8 }
+    Float { bits: u8 }
+}
+
+@derive(Eq, Show)
+priv struct DecimalValue {
+    pub val: DecVal
+    // The text it was read from.
+    pub raw: str
+}
+
+priv struct NumBounds {
+    pub min: Option<DecimalValue> = .None
+    pub gt: Option<DecimalValue> = .None
+    pub max: Option<DecimalValue> = .None
+    pub lt: Option<DecimalValue> = .None
+    pub multiple_of: Option<DecimalValue> = .None
+}
+
+@derive(Copy, Eq, Show)
+priv struct U128 {
+    hi: u64
+    lo: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct DecVal {
+    neg: bool
+    hi: u64
+    lo: u64
+    exp: i64
+}
+
+priv fn u128_zero() -> U128 {
+    U128 { hi: 0, lo: 0 }
+}
+
+priv fn u128_is_zero(a: U128) -> bool {
+    a.hi == 0 && a.lo == 0
+}
+
+priv fn u128_cmp(a: U128, b: U128) -> Ordering {
+    if a.hi < b.hi {
+        .Less
+    } else if a.hi > b.hi {
+        .Greater
+    } else if a.lo < b.lo {
+        .Less
+    } else if a.lo > b.lo {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn u128_add(a: U128, b: U128) -> Option<U128> {
+    let lo_max_rem = std.u64.MAX - a.lo
+    let carry: u64 = if b.lo > lo_max_rem { 1 } else { 0 }
+    let lo = if carry == 1 {
+        b.lo - lo_max_rem - 1
+    } else {
+        a.lo + b.lo
+    }
+    if a.hi > std.u64.MAX - carry {
+        return .None
+    }
+    let hi_plus = a.hi + carry
+    if b.hi > std.u64.MAX - hi_plus {
+        return .None
+    }
+    .Some(U128 { hi: hi_plus + b.hi, lo: lo })
+}
+
+priv fn u128_sub(a: U128, b: U128) -> U128 {
+    let borrow: u64 = if a.lo < b.lo { 1 } else { 0 }
+    let lo = if borrow == 1 {
+        (std.u64.MAX - b.lo) + a.lo + 1
+    } else {
+        a.lo - b.lo
+    }
+    let hi = a.hi - b.hi - borrow
+    U128 { hi: hi, lo: lo }
+}
+
+priv fn u128_mul10_add(a: U128, digit: u64) -> Option<U128> {
+    if a.hi > std.u64.MAX / 10 {
+        return .None
+    }
+    let lo_lo = a.lo & 0xffffffff
+    let lo_hi = a.lo >> 32
+    let p0 = lo_lo * 10 + digit
+    let p1 = lo_hi * 10 + (p0 >> 32)
+    let new_lo = ((p1 & 0xffffffff) << 32) | (p0 & 0xffffffff)
+    let carry = p1 >> 32
+    let hi10 = a.hi * 10
+    if carry > std.u64.MAX - hi10 {
+        return .None
+    }
+    .Some(U128 { hi: hi10 + carry, lo: new_lo })
+}
+
+priv fn u128_div10(a: U128) -> U128 {
+    // Divide 128-bit unsigned integer by 10 using 32-bit limbs.
+    let w3 = a.hi >> 32
+    let w2 = a.hi & 0xffffffff
+    let w1 = a.lo >> 32
+    let w0 = a.lo & 0xffffffff
+
+    let q3 = w3 / 10
+    let r3 = w3 % 10
+    let n2 = (r3 << 32) | w2
+    let q2 = n2 / 10
+    let r2 = n2 % 10
+    let n1 = (r2 << 32) | w1
+    let q1 = n1 / 10
+    let r1 = n1 % 10
+    let n0 = (r1 << 32) | w0
+    let q0 = n0 / 10
+
+    U128 {
+        hi: (q3 << 32) | q2,
+        lo: (q1 << 32) | q0,
+    }
+}
+
+priv fn u128_mod10(a: U128) -> u64 {
+    // 2^64 % 10 == 6
+    let h = a.hi % 10
+    let l = a.lo % 10
+    (h * 6 + l) % 10
+}
+
+priv fn u128_shl1(a: U128) -> U128 {
+    let carry = a.lo >> 63
+    U128 {
+        hi: (a.hi << 1) | carry,
+        lo: a.lo << 1,
+    }
+}
+
+priv fn u128_bit(a: U128, pos: u64) -> u64 {
+    if pos >= 64 {
+        (a.hi >> (pos - 64)) & 1
+    } else {
+        (a.lo >> pos) & 1
+    }
+}
+
+priv fn u128_mod(a: U128, m: U128) -> U128 {
+    if u128_cmp(a, m) == .Less {
+        return a
+    }
+    let rem = u128_zero()
+    let i: u64 = 128
+    while i > 0 {
+        i -= 1
+        let bit = u128_bit(a, i)
+        let shifted = u128_shl1(rem)
+        rem = U128 { hi: shifted.hi, lo: shifted.lo | bit }
+        if u128_cmp(rem, m) != .Less {
+            rem = u128_sub(rem, m)
+        }
+    }
+    rem
+}
+
+priv fn u128_add_mod(a: U128, b: U128, m: U128) -> U128 {
+    // Assumes a < m and b < m
+    let gap = u128_sub(m, a)
+    if u128_cmp(b, gap) != .Less {
+        u128_sub(b, gap)
+    } else {
+        u128_add(a, b) ?? u128_zero()
+    }
+}
+
+priv fn u128_mul_mod(a: U128, b: U128, m: U128) -> U128 {
+    let x = u128_mod(a, m)
+    let y = u128_mod(b, m)
+    let acc = u128_zero()
+    for bit in 0..128 {
+        if u128_bit(y, bit) == 1 {
+            acc = u128_add_mod(acc, x, m)
+        }
+        x = u128_add_mod(x, x, m)
+    }
+    acc
+}
+
+priv fn u128_pow10_mod(exp: u64, m: U128) -> U128 {
+    if m.hi == 0 && m.lo == 1 {
+        return u128_zero()
+    }
+    let base = u128_mod(U128 { hi: 0, lo: 10 }, m)
+    let res = U128 { hi: 0, lo: 1 }
+    let e = exp
+    while e > 0 {
+        if (e & 1) == 1 {
+            res = u128_mul_mod(res, base, m)
+        }
+        e = e >> 1
+        if e > 0 {
+            base = u128_mul_mod(base, base, m)
+        }
+    }
+    res
+}
+
+priv fn u128_mul_pow10(a: U128, p: u64) -> Option<U128> {
+    let cur = a
+    for _i in 0..p {
+        let .Some(next) = u128_mul10_add(cur, 0) else {
+            return .None
+        }
+        cur = next
+    }
+    .Some(cur)
+}
+
+priv fn u128_digit_count(a: U128) -> i64 {
+    if u128_is_zero(a) {
+        return 1
+    }
+    let cur = a
+    let count: i64 = 0
+    while !u128_is_zero(cur) {
+        cur = u128_div10(cur)
+        count += 1
+    }
+    count
+}
+
+priv fn normalize_dec_val(neg: bool, m: U128, exp: i64) -> DecVal {
+    if u128_is_zero(m) {
+        return DecVal { neg: false, hi: 0, lo: 0, exp: 0 }
+    }
+    let cur = m
+    let e = exp
+    while u128_mod10(cur) == 0 {
+        cur = u128_div10(cur)
+        e += 1
+    }
+    DecVal { neg: neg, hi: cur.hi, lo: cur.lo, exp: e }
+}
+
+priv fn dec_val_cmp(a: DecVal, b: DecVal) -> Ordering {
+    let az = a.hi == 0 && a.lo == 0
+    let bz = b.hi == 0 && b.lo == 0
+    if az && bz {
+        return .Equal
+    }
+    if az {
+        return if b.neg { .Greater } else { .Less }
+    }
+    if bz {
+        return if a.neg { .Less } else { .Greater }
+    }
+    if a.neg != b.neg {
+        return if a.neg { .Less } else { .Greater }
+    }
+    let ma = U128 { hi: a.hi, lo: a.lo }
+    let mb = U128 { hi: b.hi, lo: b.lo }
+    let da = u128_digit_count(ma)
+    let db = u128_digit_count(mb)
+    let sci_a = a.exp + da - 1
+    let sci_b = b.exp + db - 1
+    let mag_ord = if sci_a < sci_b {
+        Ordering.Less
+    } else if sci_a > sci_b {
+        Ordering.Greater
+    } else if a.exp == b.exp {
+        u128_cmp(ma, mb)
+    } else if a.exp > b.exp {
+        let diff = (a.exp - b.exp).to_u64()
+        match u128_mul_pow10(ma, diff) {
+            .Some(scaled) => u128_cmp(scaled, mb),
+            .None => Ordering.Greater,
+        }
+    } else {
+        let diff = (b.exp - a.exp).to_u64()
+        match u128_mul_pow10(mb, diff) {
+            .Some(scaled) => u128_cmp(ma, scaled),
+            .None => Ordering.Less,
+        }
+    }
+    if a.neg {
+        match mag_ord {
+            .Less => .Greater,
+            .Greater => .Less,
+            .Equal => .Equal,
+        }
+    } else {
+        mag_ord
+    }
+}
+
+priv fn dec_val_is_multiple_of(val: DecVal, div: DecVal) -> bool {
+    if div.neg || (div.hi == 0 && div.lo == 0) {
+        return false
+    }
+    if val.hi == 0 && val.lo == 0 {
+        return true
+    }
+    // Both val and div are normalized (no trailing decimal zeros).
+    // If val.exp < div.exp, val / div = m1 / (m2 * 10^(div.exp - val.exp)),
+    // which cannot be an integer because 10 does not divide m1.
+    if val.exp < div.exp {
+        return false
+    }
+    let m1 = U128 { hi: val.hi, lo: val.lo }
+    let m2 = U128 { hi: div.hi, lo: div.lo }
+    let r1 = u128_mod(m1, m2)
+    if u128_is_zero(r1) {
+        return true
+    }
+    let diff = (val.exp - div.exp).to_u64()
+    if diff == 0 {
+        return false
+    }
+    let p = u128_pow10_mod(diff, m2)
+    let rem = u128_mul_mod(r1, p, m2)
+    u128_is_zero(rem)
+}
+
+priv fn is_digit_at(bytes: [u8], at: u64) -> bool {
+    at < bytes.len() && bytes[at] >= 0x30 && bytes[at] <= 0x39
+}
+
+priv fn skip_digits(bytes: [u8], mut at: u64) {
+    while is_digit_at(bytes, at) { at += 1 }
+}
+
+// The value of an exponent such as `e-7`, or zero if there is none.
+priv fn read_exponent(bytes: [u8], mut at: u64) -> i64 fails { shape.internal.NumError } {
+    let n = bytes.len()
+    if at >= n || (bytes[at] != 0x65 && bytes[at] != 0x45) { return 0 } // 'e' or 'E'
+    at += 1
+    let neg = false
+    if at < n && (bytes[at] == 0x2b || bytes[at] == 0x2d) {
+        neg = bytes[at] == 0x2d
+        at += 1
+    }
+    if !is_digit_at(bytes, at) {
+        fail shape.internal.NumError { message: "invalid numeric literal: expected exponent digit" }
+    }
+    let mag: i64 = 0
+    while is_digit_at(bytes, at) {
+        if mag < 100_000 { mag = mag * 10 + (bytes[at] - 0x30).to_i64() }
+        at += 1
+    }
+    if neg { -mag } else { mag }
+}
+
+// The digits of a number without leading and trailing zeros. `digits` is zero if all are zeros.
+@derive(Copy)
+priv struct Significand {
+    priv value: U128
+    priv digits: i64
+    priv trailing_zeros: i64
+}
+
+// Read digits that may have a decimal point between them.
+priv fn read_significand(digits: [u8]) -> Significand fails { shape.internal.NumError } {
+    let cur = u128_zero()
+    let pending_zeros: i64 = 0
+    let sig_digits: i64 = 0
+    for byte in digits {
+        if byte == 0x2e { continue }
+        let d = (byte - 0x30).to_u64()
+        if d == 0 {
+            if sig_digits > 0 { pending_zeros += 1 }
+            continue
+        }
+        let need = sig_digits + pending_zeros + 1
+        if need > 38 {
+            fail shape.internal.NumError { message: "exact numeric literal exceeds 38 significant digits" }
+        }
+        let .Some(shifted) = u128_mul_pow10(cur, pending_zeros.to_u64()) else {
+            fail shape.internal.NumError { message: "exact numeric literal mantissa overflow" }
+        }
+        let .Some(next) = u128_mul10_add(shifted, d) else {
+            fail shape.internal.NumError { message: "exact numeric literal mantissa overflow" }
+        }
+        cur = next
+        sig_digits = need
+        pending_zeros = 0
+    }
+    Significand { value: cur, digits: sig_digits, trailing_zeros: pending_zeros }
+}
+
+priv fn parse_dec_bytes(bytes: [u8]) -> DecVal fails { shape.internal.NumError } {
+    let n = bytes.len()
+    if n == 0 || n > 64 {
+        fail shape.internal.NumError { message: "exact numeric literal must be 1..=64 bytes" }
+    }
+    let i: u64 = 0
+    let neg = bytes[0] == 0x2d // '-'
+    if neg {
+        i = 1
+        if i >= n {
+            fail shape.internal.NumError { message: "invalid numeric literal: bare minus sign" }
+        }
+    }
+    // Integer part
+    let int_start = i
+    if !is_digit_at(bytes, i) {
+        fail shape.internal.NumError { message: "invalid numeric literal: expected digit" }
+    }
+    if bytes[i] == 0x30 && is_digit_at(bytes, i + 1) {
+        fail shape.internal.NumError { message: "invalid numeric literal: leading zero" }
+    }
+    skip_digits(bytes, mut i)
+
+    // Fractional part
+    let digits_end = i
+    let frac_digits: i64 = 0
+    if i < n && bytes[i] == 0x2e { // '.'
+        i += 1
+        if !is_digit_at(bytes, i) {
+            fail shape.internal.NumError { message: "invalid numeric literal: expected fractional digit" }
+        }
+        let frac_start = i
+        skip_digits(bytes, mut i)
+        digits_end = i
+        frac_digits = (i - frac_start).to_i64()
+    }
+
+    let exp_val = read_exponent(bytes, mut i)?
+    if i != n {
+        fail shape.internal.NumError { message: "invalid numeric literal: unexpected trailing characters" }
+    }
+
+    let sig = read_significand(bytes[int_start..digits_end])?
+    if sig.digits == 0 {
+        return DecVal { neg: false, hi: 0, lo: 0, exp: 0 }
+    }
+    let eff_exp = exp_val - frac_digits + sig.trailing_zeros
+    let sci_exp = eff_exp + sig.digits - 1
+    if sci_exp < -325 || sci_exp > 309 {
+        fail shape.internal.NumError { message: "exact numeric literal exponent out of finite range [-325, 309]" }
+    }
+    normalize_dec_val(neg, sig.value, eff_exp)
+}
+
+priv fn decimal_from_i64(v: i64) -> DecimalValue {
+    DecimalValue { val: normalize_dec_val(v < 0, U128 { hi: 0, lo: v.unsigned_abs() }, 0), raw: std.json.encode(v) }
+}
+
+priv fn decimal_from_u64(v: u64) -> DecimalValue {
+    DecimalValue { val: normalize_dec_val(false, U128 { hi: 0, lo: v }, 0), raw: std.json.encode(v) }
+}
+
+pub fn shape.internal.parse_exact_decimal(text: str) -> DecimalValue fails { shape.internal.NumError } {
+    let bytes: [u8] = text
+    DecimalValue { val: parse_dec_bytes(bytes)?, raw: text.clone() }
+}
+
+pub fn shape.internal.decimal_cmp(a: DecimalValue, b: DecimalValue) -> Ordering {
+    dec_val_cmp(a.val, b.val)
+}
+
+priv fn decimal_is_positive(d: DecimalValue) -> bool {
+    !d.val.neg && !dec_val_is_zero(d.val)
+}
+
+pub fn shape.internal.decimal_is_integer(d: DecimalValue) -> bool {
+    let dv = d.val
+    (dv.hi == 0 && dv.lo == 0) || dv.exp >= 0
+}
+
+priv fn decimal_to_u64(d: DecimalValue) -> Option<u64> {
+    let dv = d.val
+    if dv.hi == 0 && dv.lo == 0 {
+        return .Some(0)
+    }
+    if dv.neg || dv.exp < 0 {
+        return .None
+    }
+    let .Some(scaled) = u128_mul_pow10(U128 { hi: dv.hi, lo: dv.lo }, dv.exp.to_u64()) else {
+        return .None
+    }
+    if scaled.hi != 0 {
+        return .None
+    }
+    .Some(scaled.lo)
+}
+
+priv fn decimal_to_i64(d: DecimalValue) -> Option<i64> {
+    let dv = d.val
+    if dv.hi == 0 && dv.lo == 0 {
+        return .Some(0)
+    }
+    if dv.exp < 0 {
+        return .None
+    }
+    let .Some(scaled) = u128_mul_pow10(U128 { hi: dv.hi, lo: dv.lo }, dv.exp.to_u64()) else {
+        return .None
+    }
+    if scaled.hi != 0 {
+        return .None
+    }
+    if dv.neg {
+        if scaled.lo > 9_223_372_036_854_775_808 {
+            return .None
+        }
+        if scaled.lo == 9_223_372_036_854_775_808 {
+            return .Some(std.i64.MIN)
+        }
+        .Some(-(scaled.lo.to_i64()))
+    } else {
+        if scaled.lo > 9_223_372_036_854_775_807 {
+            return .None
+        }
+        .Some(scaled.lo.to_i64())
+    }
+}
+
+pub fn shape.internal.decimal_is_multiple_of(val: DecimalValue, div: DecimalValue) -> bool {
+    dec_val_is_multiple_of(val.val, div.val)
+}
+
+priv fn signed_min_for(bits: u8) -> i64 {
+    match bits {
+        8 => -128,
+        16 => -32_768,
+        32 => -2_147_483_648,
+        _ => std.i64.MIN,
+    }
+}
+
+priv fn signed_max_for(bits: u8) -> i64 {
+    match bits {
+        8 => 127,
+        16 => 32_767,
+        32 => 2_147_483_647,
+        _ => std.i64.MAX,
+    }
+}
+
+priv fn unsigned_max_for(bits: u8) -> u64 {
+    match bits {
+        8 => 255,
+        16 => 65_535,
+        32 => 4_294_967_295,
+        _ => std.u64.MAX,
+    }
+}
+
+priv fn signed_limit(limit: Option<DecimalValue>, name: str, lowest: i64, highest: i64) -> Option<i64> fails { shape.internal.NumError } {
+    let .Some(d) = limit else { return .None }
+    if !shape.internal.decimal_is_integer(d) { fail shape.internal.NumError { message: "integer $name bound must be an integer" } }
+    let .Some(v) = decimal_to_i64(d) else { fail shape.internal.NumError { message: "integer $name bound out of range" } }
+    if v < lowest || v > highest { fail shape.internal.NumError { message: "integer $name bound out of target type range" } }
+    .Some(v)
+}
+
+priv fn unsigned_limit(limit: Option<DecimalValue>, name: str, highest: u64) -> Option<u64> fails { shape.internal.NumError } {
+    let .Some(d) = limit else { return .None }
+    if !shape.internal.decimal_is_integer(d) { fail shape.internal.NumError { message: "unsigned $name bound must be an integer" } }
+    let .Some(v) = decimal_to_u64(d) else { fail shape.internal.NumError { message: "unsigned $name bound out of range" } }
+    if v > highest { fail shape.internal.NumError { message: "unsigned $name bound out of target type range" } }
+    .Some(v)
+}
+
+// The divisor of an integer. `validate_num_bounds` has refused zero already.
+priv fn whole_step(limit: Option<DecimalValue>, kind: str) -> Option<u64> fails { shape.internal.NumError } {
+    let .Some(d) = limit else { return .None }
+    if !shape.internal.decimal_is_integer(d) { fail shape.internal.NumError { message: "$kind multiple_of must be an integer" } }
+    let .Some(v) = decimal_to_u64(d) else { fail shape.internal.NumError { message: "$kind multiple_of out of range" } }
+    .Some(v)
+}
+
+priv fn check_signed_bounds(b: NumBounds, bits: u8) fails { shape.internal.NumError } {
+    let tmin = signed_min_for(bits)
+    let tmax = signed_max_for(bits)
+    let lo = signed_limit(b.min, "min", tmin, tmax)? ?? tmin
+    if signed_limit(b.gt, "gt", tmin, tmax)? is .Some(v) {
+        if v == tmax { fail shape.internal.NumError { message: "empty integer interval: gt equals target maximum" } }
+        lo = v + 1
+    }
+    let hi = signed_limit(b.max, "max", tmin, tmax)? ?? tmax
+    if signed_limit(b.lt, "lt", tmin, tmax)? is .Some(v) {
+        if v == tmin { fail shape.internal.NumError { message: "empty integer interval: lt equals target minimum" } }
+        hi = v - 1
+    }
+    if lo > hi { fail shape.internal.NumError { message: "empty integer interval" } }
+    if whole_step(b.multiple_of, "integer")? is .Some(step) {
+        if !has_signed_multiple(lo, hi, step) {
+            fail shape.internal.NumError { message: "no multiple of multiple_of is inside the limits" }
+        }
+    }
+}
+
+priv fn check_unsigned_bounds(b: NumBounds, bits: u8) fails { shape.internal.NumError } {
+    let tmax = unsigned_max_for(bits)
+    let lo = unsigned_limit(b.min, "min", tmax)? ?? 0
+    if unsigned_limit(b.gt, "gt", tmax)? is .Some(v) {
+        if v == tmax { fail shape.internal.NumError { message: "empty unsigned interval: gt equals target maximum" } }
+        lo = v + 1
+    }
+    let hi = unsigned_limit(b.max, "max", tmax)? ?? tmax
+    if unsigned_limit(b.lt, "lt", tmax)? is .Some(v) {
+        if v == 0 { fail shape.internal.NumError { message: "empty unsigned interval: lt is zero" } }
+        hi = v - 1
+    }
+    if lo > hi { fail shape.internal.NumError { message: "empty unsigned interval" } }
+    if whole_step(b.multiple_of, "unsigned")? is .Some(step) {
+        if !has_whole_multiple(lo, hi, step) {
+            fail shape.internal.NumError { message: "no multiple of multiple_of is inside the limits" }
+        }
+    }
+}
+
+priv fn check_float_bounds(b: NumBounds, bits: u8) fails { shape.internal.NumError } {
+    let lower = if b.min.is_some() { b.min } else { b.gt }
+    let upper = if b.max.is_some() { b.max } else { b.lt }
+    if lower is .Some(lo) && upper is .Some(hi) {
+        let cmp = dec_val_cmp(lo.val, hi.val)
+        if cmp == .Greater {
+            fail shape.internal.NumError { message: "empty float interval: lower bound exceeds upper bound" }
+        }
+        if cmp == .Equal && (b.gt.is_some() || b.lt.is_some()) {
+            fail shape.internal.NumError { message: "empty float interval: exclusive bound equals opposite bound" }
+        }
+    }
+    check_float_range(b, bits)?
+}
+
+priv fn validate_num_bounds(b: NumBounds, kind: NumKind) fails { shape.internal.NumError } {
+    if b.min.is_some() && b.gt.is_some() {
+        fail shape.internal.NumError { message: "cannot specify both min and gt" }
+    }
+    if b.max.is_some() && b.lt.is_some() {
+        fail shape.internal.NumError { message: "cannot specify both max and lt" }
+    }
+    if b.multiple_of is .Some(m) {
+        if !decimal_is_positive(m) {
+            fail shape.internal.NumError { message: "multiple_of must be strictly positive" }
+        }
+    }
+
+    match kind {
+        .Signed { bits } => check_signed_bounds(b, bits)?,
+        .Unsigned { bits } => check_unsigned_bounds(b, bits)?,
+        .Float { bits } => check_float_bounds(b, bits)?,
+    }
+}
+
+priv fn i64_is_multiple_of_u64(v: i64, m: u64) -> bool {
+    if m == 0 {
+        return false
+    }
+    if v == 0 {
+        return true
+    }
+    v.unsigned_abs() % m == 0
+}
+
+// The exact value of an `f32` or `f64` as JSON writes it, without heap allocations.
+priv fn dec_val_from_float<T: std.Json>(v: T) -> DecVal {
+    let buf: [u8; 64] = [0; 64]
+    let at: u64 = 0
+    std.Json.to_json(v, mut buf, mut at)
+    let len = if at <= 64 { at } else { 64 }
+    parse_dec_bytes(buf[0..len]) catch {
+        shape.internal.NumError { .. } => DecVal { neg: false, hi: 0, lo: 0, exp: 0 }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct shape.internal.IntRange {
+    pub has_min: bool = false
+    pub min: i64 = 0
+    pub has_gt: bool = false
+    pub gt: i64 = 0
+    pub has_max: bool = false
+    pub max: i64 = 0
+    pub has_lt: bool = false
+    pub lt: i64 = 0
+    pub has_mul: bool = false
+    pub mul: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct shape.internal.UintRange {
+    pub has_min: bool = false
+    pub min: u64 = 0
+    pub has_gt: bool = false
+    pub gt: u64 = 0
+    pub has_max: bool = false
+    pub max: u64 = 0
+    pub has_lt: bool = false
+    pub lt: u64 = 0
+    pub has_mul: bool = false
+    pub mul: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct shape.internal.FloatBound {
+    pub set: bool = false
+    pub neg: bool = false
+    pub hi: u64 = 0
+    pub lo: u64 = 0
+    pub exp: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct shape.internal.FloatRange {
+    pub min: shape.internal.FloatBound = shape.internal.FloatBound {}
+    pub gt: shape.internal.FloatBound = shape.internal.FloatBound {}
+    pub max: shape.internal.FloatBound = shape.internal.FloatBound {}
+    pub lt: shape.internal.FloatBound = shape.internal.FloatBound {}
+    pub mul: shape.internal.FloatBound = shape.internal.FloatBound {}
+}
+
+// The text of the limit is built only for a failed check.
+priv fn check_limit<T: std.Show>(passes: bool, code: IssueCode, limit: T, mut ctx: Context) {
+    if !passes { record_bound(mut ctx, code, "$limit") }
+}
+
+/// Zero-alloc check for derived signed integer rules.
+pub fn shape.internal.check_i64_spec(v: i64, r: shape.internal.IntRange, mut ctx: Context) {
+    if r.has_min { check_limit(v >= r.min, .Min, r.min, mut ctx) }
+    if r.has_gt { check_limit(v > r.gt, .Gt, r.gt, mut ctx) }
+    if r.has_max { check_limit(v <= r.max, .Max, r.max, mut ctx) }
+    if r.has_lt { check_limit(v < r.lt, .Lt, r.lt, mut ctx) }
+    if r.has_mul { check_limit(i64_is_multiple_of_u64(v, r.mul), .MultipleOf, r.mul, mut ctx) }
+}
+
+/// Zero-alloc check for derived unsigned integer rules.
+pub fn shape.internal.check_u64_spec(v: u64, r: shape.internal.UintRange, mut ctx: Context) {
+    if r.has_min { check_limit(v >= r.min, .Min, r.min, mut ctx) }
+    if r.has_gt { check_limit(v > r.gt, .Gt, r.gt, mut ctx) }
+    if r.has_max { check_limit(v <= r.max, .Max, r.max, mut ctx) }
+    if r.has_lt { check_limit(v < r.lt, .Lt, r.lt, mut ctx) }
+    if r.has_mul { check_limit(r.mul != 0 && v % r.mul == 0, .MultipleOf, r.mul, mut ctx) }
+}
+
+priv fn float_bound_value(bound: shape.internal.FloatBound) -> DecVal {
+    DecVal { neg: bound.neg, hi: bound.hi, lo: bound.lo, exp: bound.exp }
+}
+
+priv fn check_float_range_dv(dv: DecVal, r: shape.internal.FloatRange, mut ctx: Context) {
+    if r.min.set && dec_val_cmp(dv, float_bound_value(r.min)) == .Less {
+        record_bound(mut ctx, .Min, decimal_text(float_bound_value(r.min)))
+    }
+    if r.gt.set && dec_val_cmp(dv, float_bound_value(r.gt)) != .Greater {
+        record_bound(mut ctx, .Gt, decimal_text(float_bound_value(r.gt)))
+    }
+    if r.max.set && dec_val_cmp(dv, float_bound_value(r.max)) == .Greater {
+        record_bound(mut ctx, .Max, decimal_text(float_bound_value(r.max)))
+    }
+    if r.lt.set && dec_val_cmp(dv, float_bound_value(r.lt)) != .Less {
+        record_bound(mut ctx, .Lt, decimal_text(float_bound_value(r.lt)))
+    }
+    if r.mul.set {
+        let divisor = DecVal { neg: false, hi: r.mul.hi, lo: r.mul.lo, exp: r.mul.exp }
+        if !dec_val_is_multiple_of(dv, divisor) {
+            record_bound(mut ctx, .MultipleOf, decimal_text(divisor))
+        }
+    }
+}
+
+/// Zero-alloc check for derived f64 rules with pre-parsed mantissa/exp bounds.
+pub fn shape.internal.check_f64_spec(v: f64, r: shape.internal.FloatRange, mut ctx: Context) {
+    let has_bounds = r.min.set || r.gt.set || r.max.set || r.lt.set || r.mul.set
+    if !std.f64.is_finite(v) {
+        if has_bounds {
+            ctx.record(.Finite, "Must be a finite number")
+        }
+        return
+    }
+    if !has_bounds {
+        return
+    }
+    let dv = dec_val_from_float(v)
+    check_float_range_dv(dv, r, mut ctx)
+}
+
+/// Zero-alloc check for derived f32 rules with pre-parsed mantissa/exp bounds.
+pub fn shape.internal.check_f32_spec(v: f32, r: shape.internal.FloatRange, mut ctx: Context) {
+    let has_bounds = r.min.set || r.gt.set || r.max.set || r.lt.set || r.mul.set
+    if !std.f32.is_finite(v) {
+        if has_bounds {
+            ctx.record(.Finite, "Must be a finite number")
+        }
+        return
+    }
+    if !has_bounds {
+        return
+    }
+    let dv = dec_val_from_float(v)
+    check_float_range_dv(dv, r, mut ctx)
+}
+
+// --- Limits that no number can meet ---
+
+// Whether any number of a type can meet a set of limits. Only the compiler asks: a rule that
+// nothing can pass is a mistake in the model.
+
+/// Whether a multiple of `step` lies in `lo..=hi`.
+priv fn has_whole_multiple(lo: u64, hi: u64, step: u64) -> bool {
+    hi - hi % step >= lo
+}
+
+priv fn has_signed_multiple(lo: i64, hi: i64, step: u64) -> bool {
+    if lo <= 0 && hi >= 0 { return true }
+    if lo > 0 { has_whole_multiple(lo.to_u64(), hi.to_u64(), step) } else { has_whole_multiple(hi.unsigned_abs(), lo.unsigned_abs(), step) }
+}
+
+/// One end of a range of decimals.
+@derive(Copy)
+priv struct RangeEnd {
+    at: DecVal
+    // The end itself is not in the range.
+    open: bool
+}
+
+priv fn negated(end: RangeEnd) -> RangeEnd {
+    let d = end.at
+    RangeEnd { at: normalize_dec_val(!d.neg, U128 { hi: d.hi, lo: d.lo }, d.exp), open: end.open }
+}
+
+priv fn float_text_value(v: f64, bits: u8) -> DecVal {
+    if bits == 32 { dec_val_from_float(v.to_f32()) } else { dec_val_from_float(v) }
+}
+
+priv fn largest_float(bits: u8) -> f64 {
+    if bits == 32 { std.f32.MAX.to_f64() } else { std.f64.MAX }
+}
+
+priv fn next_float(v: f64, bits: u8) -> f64 {
+    if bits == 32 {
+        let at = v.to_f32().to_bits()
+        let next: u32 = if v == 0.0 { 1 } else if v > 0.0 { at + 1 } else { at - 1 }
+        return std.f32.from_bits(next).to_f64()
+    }
+    let at = v.to_bits()
+    std.f64.from_bits(if v == 0.0 { 1 } else if v > 0.0 { at + 1 } else { at - 1 })
+}
+
+priv fn read_float(text: str, bits: u8) -> Option<f64> {
+    if bits == 32 {
+        return match (try std.json.decode<f32>(text)) { .Ok(v) => .Some(v.to_f64()), .Err(_) => .None }
+    }
+    (try std.json.decode<f64>(text)).ok()
+}
+
+/// The smallest float that passes a lower limit. Limits compare with the shortest text of a float.
+priv fn smallest_float(limit: Option<DecimalValue>, open: bool, bits: u8) -> Option<f64> {
+    let largest = largest_float(bits)
+    let .Some(bound) = limit else { return .Some(-largest) }
+    let .Some(v) = read_float(bound.raw, bits) else {
+        // The type cannot hold the limit, so all its values are on one side of it.
+        return if bound.val.neg { .Some(-largest) } else { .None }
+    }
+    let order = dec_val_cmp(float_text_value(v, bits), bound.val)
+    if order == .Greater || (order == .Equal && !open) { return .Some(v) }
+    if v == largest { .None } else { .Some(next_float(v, bits)) }
+}
+
+priv fn is_below(v: DecVal, end: RangeEnd) -> bool {
+    let order = dec_val_cmp(v, end.at)
+    order == .Less || (order == .Equal && !end.open)
+}
+
+// A short number well inside the range of the type is the text of one float, and there are more
+// floats between two of them. Most limits are like this, and compile time is limited.
+priv fn is_short_float(limit: Option<DecimalValue>, bits: u8) -> bool {
+    let .Some(d) = limit else { return true }
+    let v = d.val
+    if bits == 32 { return v.hi == 0 && v.lo < 1_000_000 && v.exp >= -36 && v.exp <= 31 }
+    v.hi == 0 && v.lo < 1_000_000_000_000_000 && v.exp >= -300 && v.exp <= 290
+}
+
+priv fn check_float_range(b: NumBounds, bits: u8) fails { shape.internal.NumError } {
+    let lower = if b.gt.is_some() { b.gt.clone() } else { b.min.clone() }
+    let upper = if b.lt.is_some() { b.lt.clone() } else { b.max.clone() }
+    // The text of the largest value, 3.4028235e38 or 1.7976931348623157e308.
+    let largest = RangeEnd {
+        at: if bits == 32 {
+            DecVal { neg: false, hi: 0, lo: 34_028_235, exp: 31 }
+        } else {
+            DecVal { neg: false, hi: 0, lo: 17_976_931_348_623_157, exp: 292 }
+        },
+        open: false,
+    }
+    let lo = match lower {
+        .Some(d) => RangeEnd { at: d.val, open: b.gt.is_some() },
+        .None => negated(largest),
+    }
+    let hi = match upper {
+        .Some(d) => RangeEnd { at: d.val, open: b.lt.is_some() },
+        .None => largest,
+    }
+    if !reaches(largest, lo) || !reaches(largest, negated(hi)) {
+        fail shape.internal.NumError { message: "no finite value of the float type can meet these limits" }
+    }
+    let is_plain = is_short_float(lower, bits) && is_short_float(upper, bits)
+    if lower.is_some() && upper.is_some() && !is_plain && !are_far_apart(lo.at, hi.at, bits) {
+        let first = smallest_float(lower, lo.open, bits)
+        if first.is_none() || !is_below(float_text_value(first ?? 0.0, bits), hi) {
+            fail shape.internal.NumError { message: "empty float interval: no value of the float type is inside these limits" }
+        }
+    }
+    if b.multiple_of is .Some(step) {
+        let top = if dec_val_cmp(hi.at, largest.at) == .Greater { largest } else { hi }
+        if !may_hold_multiple(lo, top, step.val) {
+            fail shape.internal.NumError { message: "no multiple of multiple_of is inside the limits" }
+        }
+    }
+}
+
+// Zero is between the two, or one is over ten times the other. Then a float is between them too,
+// unless both are smaller than the smallest values of the type.
+priv fn are_far_apart(lo: DecVal, hi: DecVal, bits: u8) -> bool {
+    if lo.neg != hi.neg { return !dec_val_is_zero(lo) && !dec_val_is_zero(hi) }
+    let (near, far) = if lo.neg { (hi, lo) } else { (lo, hi) }
+    !dec_val_is_zero(near) && near.exp >= (if bits == 32 { -36 } else { -300 }) && dec_val_cmp(
+        DecVal { neg: false, hi: far.hi, lo: far.lo, exp: far.exp },
+        DecVal { neg: false, hi: near.hi, lo: near.lo, exp: near.exp + 1 },
+    ) == .Greater
+}
+
+priv fn dec_val_is_zero(v: DecVal) -> bool { v.hi == 0 && v.lo == 0 }
+
+// Whether the largest value of a type passes the lower limit `lo`.
+priv fn reaches(largest: RangeEnd, lo: RangeEnd) -> bool {
+    let order = dec_val_cmp(largest.at, lo.at)
+    order == .Greater || (order == .Equal && !lo.open)
+}
+
+/// False only if `lo..hi` surely holds no multiple of `step`. The range must not be empty.
+priv fn may_hold_multiple(lo: RangeEnd, hi: RangeEnd, step: DecVal) -> bool {
+    let zero = DecVal { neg: false, hi: 0, lo: 0, exp: 0 }
+    let lo_side = dec_val_cmp(lo.at, zero)
+    let hi_side = dec_val_cmp(hi.at, zero)
+    if lo_side != .Greater && hi_side != .Less {
+        // Only an open end at zero leaves zero out.
+        let left_out = (lo_side == .Equal && lo.open) || (hi_side == .Equal && hi.open)
+        if !left_out { return true }
+    }
+    if hi_side != .Greater { return may_hold_multiple(negated(hi), negated(lo), step) }
+
+    // Both ends are positive now, or `lo` is an open zero.
+    if !is_below(step, hi) { return false }
+    let order = dec_val_cmp(step, lo.at)
+    if order == .Greater || (order == .Equal && !lo.open) { return true }
+    let .Some(width) = dec_val_sub(hi.at, lo.at) else { return true }
+    if dec_val_cmp(width, step) == .Greater { return true }
+    // Step down from `hi` to the nearest multiple.
+    let rest = dec_val_rem(hi.at, step)
+    if dec_val_cmp(rest, zero) == .Equal {
+        if !hi.open { return true }
+        rest = step
+    }
+    is_below(rest, RangeEnd { at: width, open: lo.open })
+}
+
+// `a - b` for `a >= b >= 0`. `None` if the digits do not fit, so the two are far apart.
+priv fn dec_val_sub(a: DecVal, b: DecVal) -> Option<DecVal> {
+    let exp = if a.exp < b.exp { a.exp } else { b.exp }
+    let .Some(x) = u128_mul_pow10(U128 { hi: a.hi, lo: a.lo }, (a.exp - exp).to_u64()) else { return .None }
+    let .Some(y) = u128_mul_pow10(U128 { hi: b.hi, lo: b.lo }, (b.exp - exp).to_u64()) else { return .None }
+    .Some(normalize_dec_val(false, u128_sub(x, y), exp))
+}
+
+// `a % step` for `0 < step <= a`.
+priv fn dec_val_rem(a: DecVal, step: DecVal) -> DecVal {
+    let digits = U128 { hi: a.hi, lo: a.lo }
+    let m = U128 { hi: step.hi, lo: step.lo }
+    if a.exp >= step.exp {
+        let power = u128_pow10_mod((a.exp - step.exp).to_u64(), m)
+        return normalize_dec_val(false, u128_mul_mod(digits, power, m), step.exp)
+    }
+    // `step <= a`, so its digits fit at the smaller exponent too.
+    let .Some(scaled) = u128_mul_pow10(m, (step.exp - a.exp).to_u64()) else { return a }
+    normalize_dec_val(false, u128_mod(digits, scaled), a.exp)
+}

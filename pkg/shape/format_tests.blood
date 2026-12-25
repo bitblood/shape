@@ -1,0 +1,207 @@
+namespace shape
+
+// --- Formats ---
+
+test "format_rfc_edge_vectors_all_8_types" {
+    // Email
+    assert(is_valid_email("ada@example.com"))
+    assert(is_valid_email("\"ada.lovelace\"@example.com"))
+    assert(is_valid_email("user@[127.0.0.1]"))
+    assert(is_valid_email("user@[IPv6:2001:db8::1]"))
+    assert(!is_valid_email("plain"))
+    assert(!is_valid_email("@example.com"))
+    assert(!is_valid_email("a@"))
+    assert(!is_valid_email(".a@example.com"))
+    assert(!is_valid_email("a..b@example.com"))
+    assert(!is_valid_email("a\u{0000}@example.com"))
+    assert(!is_valid_email("é@example.com"))
+
+    // Uuid
+    assert(is_valid_uuid("550e8400-e29b-41d4-a716-446655440000"))
+    assert(is_valid_uuid("550E8400-E29B-41D4-A716-446655440000"))
+    assert(!is_valid_uuid("{550e8400-e29b-41d4-a716-446655440000}"))
+    assert(!is_valid_uuid("urn:uuid:550e8400-e29b-41d4-a716-446655440000"))
+    assert(!is_valid_uuid("550e8400-e29b-41d4-a716-44665544000g"))
+
+    // Uri
+    assert(is_valid_uri("a:"))
+    assert(is_valid_uri("https://example.com/a/b?x=1&y=%20#frag"))
+    assert(is_valid_uri("http://[2001:db8::1]:8080/path"))
+    assert(is_valid_uri("urn:isbn:0451450523"))
+    assert(is_valid_uri("file:///etc/hosts"))
+    assert(!is_valid_uri("/relative/path"))
+    assert(!is_valid_uri("https://example.com/%ZZ"))
+    assert(!is_valid_uri("https://example.com/has space"))
+    assert(!is_valid_uri("1http://example.com"))
+
+    // Date (Gregorian leap years)
+    assert(is_valid_date("2000-02-29"))
+    assert(is_valid_date("2024-02-29"))
+    assert(!is_valid_date("1900-02-29"))
+    assert(!is_valid_date("2023-02-29"))
+    assert(!is_valid_date("2024-13-01"))
+    assert(!is_valid_date("2024-00-10"))
+    assert(!is_valid_date("2024-04-31"))
+
+    // DateTime (leap seconds, lowercase t/z, offsets)
+    assert(is_valid_date_time("2024-02-29T12:34:56Z"))
+    assert(is_valid_date_time("2024-02-29t12:34:56.123456z"))
+    assert(is_valid_date_time("1990-12-31T23:59:60Z"))
+    assert(is_valid_date_time("1990-12-31T15:59:60-08:00"))
+    assert(!is_valid_date_time("1990-12-31T12:00:60Z"))
+    assert(!is_valid_date_time("2024-02-29 12:34:56Z"))
+    assert(!is_valid_date_time("2024-02-29T12:34:56"))
+    assert(!is_valid_date_time("2024-02-29T12:34:56+24:00"))
+
+    // Ipv4
+    assert(is_valid_ipv4("0.0.0.0"))
+    assert(is_valid_ipv4("255.255.255.255"))
+    assert(is_valid_ipv4("192.168.1.1"))
+    assert(!is_valid_ipv4("01.2.3.4"))
+    assert(!is_valid_ipv4("256.0.0.1"))
+    assert(!is_valid_ipv4("1.2.3"))
+    assert(!is_valid_ipv4("1.2.3.4."))
+
+    // Ipv6
+    assert(is_valid_ipv6("::"))
+    assert(is_valid_ipv6("::1"))
+    assert(is_valid_ipv6("2001:db8::1"))
+    assert(is_valid_ipv6("::ffff:192.0.2.128"))
+    assert(!is_valid_ipv6("fe80::1%eth0"))
+    assert(!is_valid_ipv6("[::1]"))
+    assert(!is_valid_ipv6("2001::db8::1"))
+    assert(!is_valid_ipv6("1:2:3:4:5:6:7:8:9"))
+
+    // Hostname
+    assert(is_valid_hostname("example.com"))
+    assert(is_valid_hostname("sub-1.example.com"))
+    assert(!is_valid_hostname("-example.com"))
+    assert(!is_valid_hostname("example-.com"))
+    assert(!is_valid_hostname("bad_host.com"))
+    assert(!is_valid_hostname("example.com."))
+    assert(!is_valid_hostname(""))
+}
+
+test "format_types_json_traits_unique_and_describe" {
+    let e1 = Email { value: "ada@example.com" }
+    let e2 = Email { value: "bob@example.com" }
+    let e3 = Email { value: "ada@example.com" }
+    assert(e1 == e3)
+    assert(e1 != e2)
+    assert(e1.cmp(e2) == .Less)
+    assert(std.json.encode(e1) == "\"ada@example.com\"")
+    let dec = std.json.decode<Email>("\"ada@example.com\"") catch {
+        std.json.Bad { .. } => {
+            assert(false)
+            Email { value: "" }
+        }
+    }
+    assert(dec == e1)
+
+    // unique_items on Vec<Email>
+    let list: Vec<Email> = [e1, e2, e3]
+    let ctx = Context.new(Limits.default()) catch {
+        Error { .. } => {
+            assert(false)
+            return
+        }
+    }
+    shape.internal.check_unique_ord(list.view_of(), mut ctx)
+    match (try ctx.finish()) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].path == "/2")
+            assert(err.issues[0].code == .UniqueItems)
+        }
+    }
+
+    // describe + json_schema for built-in formats
+    let schema = json_schema<Email>() catch {
+        Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+    let raw = std.json.encode(schema)
+    assert(raw.contains("\"type\":\"string\""))
+    assert(raw.contains("\"format\":\"email\""))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_all_8_format_validators() -> bool {
+    is_valid_email("ada@example.com") &&
+    is_valid_uuid("550e8400-e29b-41d4-a716-446655440000") &&
+    is_valid_uri("https://example.com/a?b=1#c") &&
+    is_valid_date("2024-02-29") &&
+    is_valid_date_time("2024-02-29T23:59:60Z") &&
+    is_valid_ipv4("192.168.0.1") &&
+    is_valid_ipv6("2001:db8::ffff:192.0.2.128") &&
+    is_valid_hostname("api-1.example.com")
+}
+
+test "all_8_format_validators_allocate_zero_heap" {
+    assert(run_zero_alloc_all_8_format_validators())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn accepts_future_ip_hosts() -> bool {
+    is_valid_uri("http://[v1.a]") &&
+    is_valid_uri("http://[V1F.fe80::a+en1]:8080/path") &&
+    is_valid_uri("http://user@[vF.-._~!$$&'()*+,;=:]?q#f")
+}
+
+test "uri_accepts_future_ip_versions_and_refuses_malformed_ones" {
+    assert accepts_future_ip_hosts()
+    for bad in [
+        "http://[v1.]", "http://[v.a]", "http://[v1]", "http://[v]", "http://[vg.a]", "http://[1.a]",
+        "http://[v1.a%20]", "http://[v1.a/b]", "http://[v1.[a]", "http://[v1.a", "http://[v1.a]x", "http://[v1.a]:x",
+        "http://[x1.a]", "http://[v1.a@b]",
+    ] {
+        if is_valid_uri(bad) { std.r#test.fail_msg(bad) }
+    }
+}
+
+// --- The built-in formats ---
+
+test "every built-in format is known everywhere" {
+    let samples = [
+        "a@b.co", "123e4567-e89b-12d3-a456-426614174000", "a:b", "2028-02-29", "2028-02-29T10:00:00Z",
+        "1.1.1.1", "::1", "example.com",
+    ]
+    let described = [
+        describe<Email>()?, describe<Uuid>()?, describe<Uri>()?, describe<Date>()?, describe<DateTime>()?,
+        describe<Ipv4>()?, describe<Ipv6>()?, describe<Hostname>()?,
+    ]
+    let built = [
+        TypeRef.email(), TypeRef.uuid(), TypeRef.uri(), TypeRef.date(), TypeRef.date_time(),
+        TypeRef.ipv4(), TypeRef.ipv6(), TypeRef.hostname(),
+    ]
+    assert samples.len() == BUILTIN_FORMATS.len()
+    assert described.len() == BUILTIN_FORMATS.len()
+    assert built.len() == BUILTIN_FORMATS.len()
+    for i in 0..BUILTIN_FORMATS.len() {
+        let id = i.to_u8()
+        let name = BUILTIN_FORMATS[i].name
+        let schema = builtin_format_schema(id)
+        // Names and types lead back to one id, so no two lines are equal.
+        assert builtin_format_id(schema.id) == .Some(id)
+        assert builtin_format_named(name) == .Some(id)
+        assert !is_valid_custom_format(name)
+        assert is_builtin_format(name)
+        // Each has its own type, builder name, check, message and length.
+        assert described[i].defs == [schema.clone()]
+        assert built[i] == .Named { id: schema.id.clone() }
+        assert check_builtin_format_by_name(name, samples[i])
+        assert !check_builtin_format_by_name(name, "")
+        assert format_message(name) != format_message("unknown")
+        assert format_length(id).0 > 0
+    }
+    // A check or a length without a line in the table.
+    let next = BUILTIN_FORMATS.len().to_u8()
+    assert passes_builtin_format(next, "")
+    assert format_length(next) == (0, .None)
+    assert !is_builtin_format("e164-phone")
+    assert builtin_format_id("app.Email").is_none()
+    assert builtin_format_id("shape.Schema").is_none()
+}

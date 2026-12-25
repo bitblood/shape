@@ -1,0 +1,50 @@
+namespace qa_stock
+
+// A third-party package written from the README alone: an integer value, an enum option, a signed
+// 64-bit option and a switch that is on by default.
+
+/// How a quantity is packed.
+@derive(Copy, Eq)
+pub enum Pack { Loose, Dozen, Gross }
+
+/// Options of `@qa_stock.Quantity(..)`.
+@derive(Copy)
+pub struct QuantityOptions {
+    pub pack: Pack = .Loose
+    pub at_most: u32 = 1000
+    pub floor: i64 = 0
+    pub allow_zero: bool = true
+}
+
+/// The annotation.
+@deriver(shape.derive_options, attrs: QuantityOptions, uses: [QuantityOptions, QuantityI64])
+pub trait Quantity {
+    fn options(slot: u64) -> QuantityOptions
+}
+
+/// The field type.
+@derive(shape.CustomValue, Copy, Eq)
+pub struct QuantityI64 {
+    pub value: i64
+    pub link: shape.Link<QuantityRules<bool>> = shape.Link {}
+}
+
+/// Connects the type to its rules.
+@derive(Copy)
+pub struct QuantityRules<M> {}
+
+pub fn pack_size(p: Pack) -> i64 { match p { .Loose => 1, .Dozen => 12, .Gross => 144 } }
+
+impl<M: Quantity> shape.FieldRules<i64> for QuantityRules<M> {
+    fn check(slot: u64, value: i64, mut ctx: shape.Context) {
+        let o = Quantity.options<M>(slot)
+        if value < o.floor { ctx.record(.Min, "Stock at least ${o.floor}") }
+        if value > o.at_most.to_i64() { ctx.record(.Max, "Stock at most ${o.at_most}") }
+        if value % pack_size(o.pack) != 0 { ctx.record(.MultipleOf, "Order full packs of ${pack_size(o.pack)}") }
+        if !o.allow_zero && value == 0 { ctx.record(.Custom, "Order something") }
+    }
+    fn constraints(slot: u64) -> shape.Constraints {
+        let o = Quantity.options<M>(slot)
+        shape.Constraints { min: .Some("${o.floor}"), max: .Some("${o.at_most}"), multiple_of: .Some("${pack_size(o.pack)}") }
+    }
+}

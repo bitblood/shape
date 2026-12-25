@@ -1,0 +1,239 @@
+namespace shape
+
+@derive(Eq)
+priv struct EqOnlyTag {
+    id: u64
+    label: str
+}
+
+test "unicode_scalar_count_and_string_rules" {
+    // Precomposed é (U+00E9) = 1 scalar, 2 UTF-8 bytes
+    let pre = "é"
+    assert(pre.len() == 2)
+    assert(std.text.char_count(pre) == 1)
+
+    // Combining e + U+0301 = 2 scalars, 3 UTF-8 bytes
+    let comb = "e\u{0301}"
+    assert(comb.len() == 3)
+    assert(std.text.char_count(comb) == 2)
+
+    let c1 = Context.new(Limits.default()) catch {
+        Error { .. } => {
+            assert(false)
+            return
+        }
+    }
+    shape.internal.check_str_min_len(pre, 2, mut c1)
+    shape.internal.check_str_max_len(comb, 1, mut c1)
+    shape.internal.check_str_starts_with("Hello", "hello", mut c1)
+    shape.internal.check_str_ends_with("Hello", "LO", mut c1)
+    match (try c1.finish()) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 4)
+            assert(err.issues[0].code == .MinLen)
+            assert(err.issues[1].code == .MaxLen)
+            assert(err.issues[2].code == .StartsWith)
+            assert(err.issues[3].code == .EndsWith)
+        }
+    }
+
+    let c2 = Context.new(Limits.default()) catch {
+        Error { .. } => {
+            assert(false)
+            return
+        }
+    }
+    shape.internal.check_str_min_len(pre, 1, mut c2)
+    shape.internal.check_str_max_len(pre, 1, mut c2)
+    shape.internal.check_str_min_len(comb, 2, mut c2)
+    shape.internal.check_str_max_len(comb, 2, mut c2)
+    shape.internal.check_str_starts_with("Hello", "Hel", mut c2)
+    shape.internal.check_str_ends_with("Hello", "llo", mut c2)
+    shape.internal.check_items_min(3, 3, mut c2)
+    shape.internal.check_items_max(3, 3, mut c2)
+    assert((try c2.finish()).is_ok())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_string_and_items() -> bool {
+    let ctx = Context.new(Limits.default()) catch {
+        Error { .. } => return false
+    }
+    shape.internal.check_str_min_len("alice", 3, mut ctx)
+    shape.internal.check_str_max_len("alice", 32, mut ctx)
+    shape.internal.check_str_starts_with("alice", "al", mut ctx)
+    shape.internal.check_str_ends_with("alice", "ce", mut ctx)
+    shape.internal.check_items_min(4, 1, mut ctx)
+    shape.internal.check_items_max(4, 8, mut ctx)
+    (try ctx.finish()).is_ok()
+}
+
+test "valid_string_and_items_allocate_zero_heap" {
+    assert(run_zero_alloc_string_and_items())
+}
+
+priv fn brute_force_dup_indices_u64(xs: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 1..xs.len() {
+        let found = false
+        for j in 0..i {
+            if xs[i] == xs[j] {
+                found = true
+                break
+            }
+        }
+        if found {
+            out.push(i)
+        }
+    }
+    out
+}
+
+test "unique_items_exact_duplicate_order_and_eq_only" {
+    let xs: Vec<u64> = [1, 2, 1, 1, 2]
+    let c1 = Context.new(Limits.default()) catch {
+        Error { .. } => {
+            assert(false)
+            return
+        }
+    }
+    shape.internal.check_unique_ord(xs.view_of(), mut c1)
+    match (try c1.finish()) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 3)
+            assert(err.issues[0].path == "/2")
+            assert(err.issues[1].path == "/3")
+            assert(err.issues[2].path == "/4")
+            assert(err.issues[0].code == .UniqueItems)
+        }
+    }
+
+    let tags: Vec<EqOnlyTag> = [
+        EqOnlyTag { id: 1, label: "a" },
+        EqOnlyTag { id: 2, label: "b" },
+        EqOnlyTag { id: 1, label: "a" },
+        EqOnlyTag { id: 2, label: "b" },
+    ]
+    let c2 = Context.new(Limits.default()) catch {
+        Error { .. } => {
+            assert(false)
+            return
+        }
+    }
+    shape.internal.check_unique_eq(tags.view_of(), mut c2)
+    match (try c2.finish()) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 2)
+            assert(err.issues[0].path == "/2")
+            assert(err.issues[1].path == "/3")
+        }
+    }
+}
+
+test "tape_unique_items_matches_brute_force_oracle" (seed: u64, mut t: std.Tape) {
+    let n = t.uint_span(0, 24)
+    let xs: Vec<u64> = []
+    for _i in 0..n {
+        xs.push(t.uint_span(0, 7))
+    }
+    let want = brute_force_dup_indices_u64(xs.view_of())
+
+    let c_ord = Context.new(Limits.default()) catch {
+        Error { .. } => {
+            assert(false)
+            return
+        }
+    }
+    shape.internal.check_unique_ord(xs.view_of(), mut c_ord)
+    match (try c_ord.finish()) {
+        .Ok(_v) => assert(want.len() == 0),
+        .Err(err) => {
+            assert(err.issues.len() == want.len())
+            for k in 0..want.len() {
+                assert(err.issues[k].path == "/${want[k]}")
+                assert(err.issues[k].code == .UniqueItems)
+            }
+        }
+    }
+
+    let c_eq = Context.new(Limits.default()) catch {
+        Error { .. } => {
+            assert(false)
+            return
+        }
+    }
+    shape.internal.check_unique_eq(xs.view_of(), mut c_eq)
+    match (try c_eq.finish()) {
+        .Ok(_v) => assert(want.len() == 0),
+        .Err(err) => {
+            assert(err.issues.len() == want.len())
+            for k in 0..want.len() {
+                assert(err.issues[k].path == "/${want[k]}")
+                assert(err.issues[k].code == .UniqueItems)
+            }
+        }
+    }
+}
+
+test "unique_items_budget_boundaries_and_scaling" {
+    // Eq-only: 4 distinct elements require exactly 1+2+3 = 6 comparisons
+    let d4: Vec<u64> = [10, 20, 30, 40]
+    let c_ok = Context.new(Limits { max_unique_comparisons: 6 }) catch {
+        Error { .. } => {
+            assert(false)
+            return
+        }
+    }
+    shape.internal.check_unique_eq(d4.view_of(), mut c_ok)
+    assert((try c_ok.finish()).is_ok())
+
+    let c_fail = Context.new(Limits { max_unique_comparisons: 5 }) catch {
+        Error { .. } => {
+            assert(false)
+            return
+        }
+    }
+    shape.internal.check_unique_eq(d4.view_of(), mut c_fail)
+    match (try c_fail.finish()) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].code == .LimitExceeded)
+            assert(err.truncated)
+        }
+    }
+
+    // Large N = 2000 distinct strings fits easily in default 1,000,000 comparisons (O(N log N))
+    let big: Vec<str> = []
+    for i in 0..2000 {
+        big.push("item-${i}")
+    }
+    let c_big = Context.new(Limits.default()) catch {
+        Error { .. } => {
+            assert(false)
+            return
+        }
+    }
+    shape.internal.check_unique_ord(big.view_of(), mut c_big)
+    assert((try c_big.finish()).is_ok())
+
+    // Tight budget on Ord fails deterministically with LimitExceeded
+    let c_tight = Context.new(Limits { max_unique_comparisons: 10 }) catch {
+        Error { .. } => {
+            assert(false)
+            return
+        }
+    }
+    shape.internal.check_unique_ord(big.view_of(), mut c_tight)
+    match (try c_tight.finish()) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].code == .LimitExceeded)
+            assert(err.truncated)
+        }
+    }
+}

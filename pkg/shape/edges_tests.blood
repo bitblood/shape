@@ -1,0 +1,338 @@
+namespace qa_edges
+
+priv fn found(r: Result<(), shape.Error>) -> str {
+    let .Err(e) = r else { return "" }
+    let out: Vec<str> = []
+    for i in e.issues { out.push("${i.path} ${std.json.encode(i.code).replace("\"", "")}") }
+    if e.truncated { out.push("truncated") }
+    std.text.join(out, ", ")
+}
+
+// `parse` and the runtime description must report `want` under the same limits.
+priv fn agree<T: std.Json + shape.Validate + shape.Describe>(
+    raw: str,
+    want: str,
+    limits: shape.Limits = shape.Limits.default(),
+) needs { std.r#test.Asserts } fails { shape.Error } {
+    std.r#test.assert_eq("typed $raw", found(try { let _value = shape.parse_with<T>(raw, limits)? }), want)
+    let desc = shape.describe<T>()?
+    std.r#test.assert_eq("described $raw", found(try { let _json = desc.validate_json_with(raw, limits)? }), want)
+}
+
+// --- Every annotation in every carrier ---
+
+@derive(shape.Schema)
+pub struct Plain {
+    @shape.Str(min_len: 2) pub text: str
+    @shape.Number(max: 5) pub number: i32
+    @shape.Decimal(max: "0.5") pub decimal: f64
+    @shape.List(max_items: 1) pub list: Vec<u8>
+    @shape.List(max_items: 1) pub map: Map<str, u8>
+}
+
+@derive(shape.Schema)
+pub struct Optional {
+    @shape.Str(min_len: 2) pub text: Option<str>
+    @shape.Number(max: 5) pub number: Option<i32>
+    @shape.Decimal(max: "0.5") pub decimal: Option<f64>
+    @shape.List(max_items: 1) pub list: Option<Vec<u8>>
+    @shape.List(max_items: 1) pub map: Option<Map<str, u8>>
+}
+
+@derive(shape.Schema)
+pub struct Patched {
+    @shape.Str(min_len: 2) pub text: std.FieldPatch<str>
+    @shape.Number(max: 5) pub number: std.FieldPatch<i32>
+    @shape.Decimal(max: "0.5") pub decimal: std.FieldPatch<f64>
+    @shape.List(max_items: 1) pub list: std.FieldPatch<Vec<u8>>
+    @shape.List(max_items: 1) pub map: std.FieldPatch<Map<str, u8>>
+}
+
+@derive(shape.Schema)
+pub struct Defaulted {
+    @shape.Str(min_len: 2) pub text: str = "ab"
+    @shape.Number(max: 5) pub number: i32 = 5
+    @shape.Decimal(max: "0.5") pub decimal: f64 = 0.5
+    @shape.List(max_items: 1) pub list: Vec<u8> = [1]
+    @shape.List(max_items: 1) pub map: Map<str, u8> = Map.new<str, u8>()
+}
+
+test "every annotation handles missing, null, good and bad values in every carrier" {
+    let good = r#"{"text":"ab","number":5,"decimal":0.5,"list":[1],"map":{"a":1}}"#
+    let bad = r#"{"text":"a","number":6,"decimal":0.51,"list":[1,2],"map":{"a":1,"b":2}}"#
+    let broken = "/text min_len, /number max, /decimal max, /list max_items, /map max_items"
+    agree<Plain>(good, "")?
+    agree<Plain>(bad, broken)?
+    agree<Optional>(good, "")?
+    agree<Optional>(bad, broken)?
+    agree<Patched>(good, "")?
+    agree<Patched>(bad, broken)?
+    agree<Defaulted>(good, "")?
+    agree<Defaulted>(bad, broken)?
+    agree<Optional>("{}", "")?
+    agree<Patched>("{}", "")?
+    agree<Defaulted>("{}", "")?
+    let plain = shape.describe<Plain>()?
+    let defaulted = shape.describe<Defaulted>()?
+    for (name, value) in [("text", "\"ab\""), ("number", "5"), ("decimal", "0.5"), ("list", "[1]"), ("map", "{\"a\":1}")] {
+        let missing = good.replace("\"$name\":$value", "\"other\":0")
+        let null = good.replace("\"$name\":$value", "\"$name\":null")
+        assert missing != good && null != good
+        assert found(try { let _v = shape.parse<Plain>(missing)? }) == " missing"
+        assert found(try { let _v = plain.validate_json(missing)? }) == "/$name missing"
+        assert found(try { let _v = shape.parse<Plain>(null)? }) == " decode"
+        assert found(try { let _v = plain.validate_json(null)? }) == "/$name decode"
+        agree<Optional>(null, "")?
+        agree<Patched>(null, "")?
+        assert found(try { let _v = shape.parse<Defaulted>(null)? }) == " decode"
+        assert !defaulted.is_valid_json(null)
+    }
+}
+
+// --- Limits that equal zero ---
+
+@derive(shape.Schema)
+pub struct Zeros {
+    @shape.Number(min: 0) pub at_least: i8
+    @shape.Number(max: 0) pub at_most: u8
+    @shape.Number(gt: 0) pub above: u64
+    @shape.Decimal(lt: "0") pub below: f32
+    @shape.Str(max_len: 0) pub text: str
+    @shape.List(max_items: 0) pub list: Vec<u8>
+}
+
+test "a limit of zero is a limit" {
+    agree<Zeros>(r#"{"at_least":0,"at_most":0,"above":1,"below":-1e-45,"text":"","list":[]}"#, "")?
+    agree<Zeros>(r#"{"at_least":-1,"at_most":1,"above":0,"below":-0.0,"text":"a","list":[1]}"#,
+        "/at_least min, /at_most max, /above gt, /below lt, /text max_len, /list max_items")?
+    let props = shape.json_schema<Zeros>()?.get("properties")?
+    assert props.get("text")?.get("maxLength")?.as_u64() == .Some(0)
+    assert props.get("list")?.get("maxItems")?.as_u64() == .Some(0)
+    assert std.json.encode(props.get("below")?).contains("\"exclusiveMaximum\":0")
+}
+
+// --- Decimal texts and extreme divisors ---
+
+@derive(shape.Schema, Copy)
+pub struct Texts {
+    @shape.Decimal(min: "1e2", max: "2.50e2", multiple_of: "5.0") pub short: u8
+    @shape.Decimal(gt: "-1E-3") pub small: f32
+    @shape.Decimal(multiple_of: "0.01") pub cents: f64
+    @shape.Number(multiple_of: 3) pub three: i64
+    @shape.Decimal(multiple_of: "9223372036854775808") pub half: u64
+    @shape.Decimal(multiple_of: "9223372036854775808") pub lowest: i64
+    @shape.Decimal(max: "1.7976931348623157e308", min: "-1.7976931348623157e308") pub widest: f64
+}
+
+test "exponents, trailing zeros and extreme divisors mean the number they write" {
+    agree<Texts>(r#"{"short":100,"small":0,"cents":1.13,"three":-9223372036854775806,"half":9223372036854775808,"lowest":-9223372036854775808,"widest":1.7976931348623157e308}"#, "")?
+    agree<Texts>(r#"{"short":250,"small":-0.00099,"cents":4.35,"three":9223372036854775806,"half":0,"lowest":0,"widest":-1.7976931348623157e308}"#, "")?
+    agree<Texts>(r#"{"short":251,"small":-0.001,"cents":0.005,"three":-9223372036854775808,"half":9223372036854775807,"lowest":-9223372036854775807,"widest":5e-324}"#,
+        "/short max, /short multiple_of, /small gt, /cents multiple_of, /three multiple_of, /half multiple_of, /lowest multiple_of")?
+    agree<Texts>(r#"{"short":99,"small":0,"cents":0,"three":0,"half":0,"lowest":0,"widest":0}"#, "/short min, /short multiple_of")?
+}
+
+// --- Recursion through every container, and escaped paths ---
+
+@derive(shape.Schema)
+pub enum Node {
+    Leaf { @shape.Number(min: 1) pub n: u8 },
+    Branch { @shape.List(min_items: 1) pub kids: Vec<Node> },
+    Index { pub by_key: Map<str, Node>, pub more: Option<Vec<Node>> },
+    Other { pub back: Vec<Holder> },
+}
+
+@derive(shape.Schema)
+pub struct Holder { @shape.Schema(rename: "in/ner~") pub inner: Node, @shape.Str(max_len: 1) pub tag: str = "" }
+
+test "rules run through mutual recursion, maps and options, with escaped paths" {
+    agree<Node>(r#"{"Branch":{"kids":[{"Leaf":{"n":1}},{"Index":{"by_key":{"a":{"Leaf":{"n":1}}}}}]}}"#, "")?
+    agree<Node>(r#"{"Index":{"by_key":{"a/b":{"Leaf":{"n":0}},"":{"Branch":{"kids":[]}}},"more":[{"Other":{"back":[{"in/ner~":{"Leaf":{"n":0}},"tag":"ab"}]}}]}}"#,
+        "/Index/by_key/a~1b/Leaf/n min, /Index/by_key//Branch/kids min_items, /Index/more/0/Other/back/0/in~1ner~0/Leaf/n min, /Index/more/0/Other/back/0/tag max_len")?
+}
+
+@derive(shape.Schema)
+pub struct Chain { @shape.List(max_items: 1) pub next: Vec<Chain> = [] }
+@derive(shape.Schema)
+pub struct PatchChain { @shape.List(max_items: 1) pub next: std.FieldPatch<Vec<PatchChain>> }
+
+test "the default depth is reached at the same level on every path" {
+    let chain = shape.describe<Chain>()?
+    let patch = shape.describe<PatchChain>()?
+    // Each level is one object and one list, and the default limit is 128.
+    for (levels, ok) in [(63u64, true), (64, true), (65, false)] {
+        let raw = ""
+        for _i in 0..levels { raw.push("{\"next\":[") }
+        for _i in 0..levels { raw.push("]}") }
+        assert (try shape.parse<Chain>(raw)).is_ok() == ok
+        assert (try shape.parse<PatchChain>(raw)).is_ok() == ok
+        assert chain.is_valid_json(raw) == ok && patch.is_valid_json(raw) == ok
+    }
+}
+
+// --- Limits inside items ---
+
+@derive(shape.Schema)
+pub struct Bounded {
+    @shape.List(unique_items: true) @shape.Str(min_len: 2) pub list: Vec<str>
+    @shape.Number(max: 1) pub map: Map<str, u8>
+}
+
+test "each limit allows its exact value and stops one step below" {
+    // Two lists and an object: three issues in order, nothing cut at three.
+    let raw = r#"{"list":["aa","a","bb"],"map":{"k":2,"long":3}}"#
+    let all = "/list/1 min_len, /map/k max, /map/long max"
+    agree<Bounded>(raw, all, shape.Limits { max_issues: 3 })?
+    agree<Bounded>(raw, "/list/1 min_len, /map/k max, truncated", shape.Limits { max_issues: 2 })?
+    // "/map/long" takes 9 bytes.
+    agree<Bounded>(raw, all, shape.Limits { max_path_bytes: 9 })?
+    agree<Bounded>(raw, "/list/1 min_len, /map/k max, /map limit_exceeded, truncated", shape.Limits { max_path_bytes: 8 })?
+    agree<Bounded>(raw, all, shape.Limits { max_depth: 2 })?
+    agree<Bounded>(raw, "/list limit_exceeded, truncated", shape.Limits { max_depth: 1 })?
+    // The comparison limit stops before any item is reported.
+    agree<Bounded>(raw, "/list limit_exceeded, truncated", shape.Limits { max_unique_comparisons: 1 })?
+}
+
+// --- Messages ---
+
+@derive(shape.Schema, Copy)
+pub enum Choice { One, Two }
+
+@derive(shape.Schema)
+@shape.Schema(deny_unknown_fields)
+pub struct Typed {
+    pub flag: Option<bool>
+    pub number: Option<u8>
+    pub decimal: Option<f32>
+    pub choice: Option<Choice>
+    pub list: Option<Vec<u8>>
+    pub text: Option<str>
+    pub email: Option<shape.Email>
+    pub change: Option<Map<str, i8>>
+}
+
+test "a value that cannot be read is not repeated in the message" {
+    let desc = shape.describe<Typed>()?
+    for raw in [
+        r#"{"flag":"zq77"}"#, r#"{"number":"zq77"}"#, r#"{"number":7777}"#, r#"{"number":-7777}"#, r#"{"number":7777.5}"#,
+        r#"{"decimal":"zq77"}"#, r#"{"decimal":7777e99}"#, r#"{"choice":"zq77"}"#, r#"{"choice":7777}"#,
+        r#"{"list":"zq77"}"#, r#"{"list":[7777]}"#, r#"{"text":7777}"#, r#"{"email":"zq77"}"#,
+        r#"{"change":{"k":7777}}"#, r#"{"flag":zq77}"#, r#"{"text":"zq77"#, "zq77", "\"zq77\"", "7777",
+    ] {
+        for r in [try { let _v = shape.parse<Typed>(raw)? }, try { let _v = desc.validate_json(raw)? }] {
+            let .Err(e) = r else { std.r#test.fail_msg("accepted $raw"); return }
+            let shown = std.json.encode(e)
+            if shown.contains("zq77") || shown.contains("7777") { std.r#test.fail_msg("$raw is repeated in $shown") }
+        }
+    }
+}
+
+// --- Formats and wrappers inside containers ---
+
+@derive(shape.Schema)
+@shape.Schema(transparent, check: Few.short, message: "Use at most two")
+pub struct Few { @shape.List(unique_items: true) @shape.Str(min_len: 1) pub all: Vec<str> }
+
+pub fn Few.short(f: Few) -> bool { f.all.len() < 3 }
+
+@derive(shape.Schema)
+pub struct Hold {
+    pub few: Few
+    pub by_name: Map<str, Few>
+    @shape.List(min_items: 1) pub many: std.FieldPatch<Vec<Few>>
+    @shape.Str(starts_with: "a", max_len: 7, ends_with: "z") pub hosts: Option<Map<str, Option<shape.Hostname>>>
+}
+
+test "wrappers and formats keep their rules inside every container" {
+    let typed = found(try { let _v = shape.parse<Hold>(r#"{"few":["a","a",""],"by_name":{"x":["1","2","3"]},"many":[]}"#)? })
+    // The wrapper's own check waits until its rules pass.
+    assert typed == "/few/1 unique_items, /few/2 min_len, /by_name/x custom, /many min_items"
+    let later = found(try { let _v = shape.parse<Hold>(r#"{"few":[],"by_name":{"x":["1","2"]},"many":[["a","b","c"],[""]]}"#)? })
+    assert later == "/many/0 custom, /many/1/0 min_len"
+    agree<Hold>(r#"{"few":[],"by_name":{},"hosts":{"a":null,"b":"a-","c":"b.z","d":"a.bcd.yz","e":"a.z","f":"a.y"}}"#,
+        "/hosts/b format, /hosts/c starts_with, /hosts/d max_len, /hosts/f ends_with")?
+}
+
+// --- Where parsing and the description once disagreed, and limits nothing can meet ---
+
+// Whether parsing and the runtime description accept `raw`, as "typed, described".
+priv fn verdicts<T: std.Json + shape.Validate + shape.Describe>(raw: str) -> (bool, bool) fails { shape.Error } {
+    ((try shape.parse<T>(raw)).is_ok(), shape.describe<T>()?.is_valid_json(raw))
+}
+
+@derive(shape.Schema, Copy)
+pub struct Settings { pub size: Option<u8> = .Some(5) }
+@derive(shape.Schema)
+pub struct SettingsPatch { pub size: Option<u8> = .Some(5), pub note: std.FieldPatch<str> }
+
+test "a PATCH field elsewhere in the model does not change the default of an Option field" {
+    assert shape.parse<Settings>("{}")?.size == .Some(5)
+    assert shape.parse<SettingsPatch>("{}")?.size == .Some(5)
+}
+
+@derive(shape.Schema)
+pub struct ListDefault { @shape.List(min_items: 1) pub list: Vec<u8> = [] }
+@derive(shape.Schema, Copy)
+pub struct TypeDefault { @shape.Schema(default) @shape.Number(min: 1) pub number: u8 }
+@derive(shape.Schema)
+pub struct Omitted { @shape.Schema(omit_empty) @shape.Str(min_len: 1) pub text: str }
+@derive(shape.Schema)
+pub struct OptionDefault { @shape.Str(min_len: 2) pub text: Option<str> = .Some("a") }
+
+test "a list default that breaks its rule is refused by parse and by the description" {
+    assert verdicts<ListDefault>("{}")? == (false, false)
+}
+
+test "a std.Default value that breaks its rule is refused by parse and by the description" {
+    assert verdicts<TypeDefault>("{}")? == (false, false)
+}
+
+test "an omitted empty value that breaks its rule is refused by parse and by the description" {
+    assert verdicts<Omitted>("{}")? == (false, false)
+}
+
+test "an Option default that breaks its rule is refused by parse and by the description" {
+    assert verdicts<OptionDefault>("{}")? == (false, false)
+}
+
+@derive(shape.Schema, Copy)
+pub struct Whole { pub number: u8 }
+
+test "parse and the description agree on whole numbers written with a fraction or exponent" {
+    for text in ["1.0", "1e0", "-0"] {
+        let (typed, described) = verdicts<Whole>("{\"number\":$text}")?
+        assert typed == described
+    }
+}
+
+@derive(shape.Schema, Eq, Copy)
+pub struct Point { pub x: u8, pub y: u8 = 0 }
+@derive(shape.Schema)
+pub struct Points { @shape.List(unique_items: true) pub points: Vec<Point> }
+
+test "parse and the description agree on duplicate models that spell a default differently" {
+    let (typed, described) = verdicts<Points>(r#"{"points":[{"x":1},{"x":1,"y":0}]}"#)?
+    assert !typed
+    assert described == typed
+}
+
+@derive(shape.Schema)
+pub struct Table { @shape.List(max_items: 1) pub cells: Map<str, u8> }
+
+test "parse and the description agree on a map key that is sent twice" {
+    let (typed, described) = verdicts<Table>(r#"{"cells":{"a":1,"a":2}}"#)?
+    assert typed == described
+}
+
+test "parse and the description agree on an unknown key that is sent twice" {
+    let (typed, described) = verdicts<Whole>(r#"{"number":1,"other":1,"other":2}"#)?
+    assert typed == described
+}
+
+@derive(shape.Schema, Copy)
+pub enum Mixed { Empty, Full { pub number: u8 } }
+
+test "parse and the description agree on a variant without data written as an object" {
+    let (typed, described) = verdicts<Mixed>(r#"{"Empty":{}}"#)?
+    assert typed == described
+}

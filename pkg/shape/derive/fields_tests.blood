@@ -1,0 +1,193 @@
+namespace shape
+
+test "apply_rename_all_all_7_styles_and_invalid" {
+    let cases: Vec<(str, str, str)> = [
+        ("userName", "snake_case", "user_name"),
+        ("user_name", "camelCase", "userName"),
+        ("user_name", "kebab-case", "user-name"),
+        ("UserName", "lowercase", "username"),
+        ("user_name", "UPPERCASE", "USERNAME"),
+        ("user_name", "PascalCase", "UserName"),
+        ("userName", "SCREAMING_SNAKE_CASE", "USER_NAME"),
+    ]
+    for i in 0..cases.len() {
+        let (input, style, want) = cases[i]
+        let got = apply_rename_all(input, style) catch {
+            std.meta.Refused { .. } => {
+                assert(false)
+                ""
+            }
+        }
+        assert(got == want)
+    }
+    assert((try apply_rename_all("user", "invalidStyle")).is_err())
+}
+
+test "is_valid_custom_format_rules_and_reserved_names" {
+    assert(is_valid_custom_format("e164-phone"))
+    assert(is_valid_custom_format("v1.id"))
+    assert(is_valid_custom_format("a"))
+
+    let bad: Vec<str> = [
+        "",
+        "Email",
+        "1abc",
+        "a_b",
+        "email",
+        "uuid",
+        "uri",
+        "date",
+        "date-time",
+        "ipv4",
+        "ipv6",
+        "hostname",
+    ]
+    for i in 0..bad.len() {
+        assert(!is_valid_custom_format(bad[i]))
+    }
+}
+
+priv fn make_simple_struct_schema(
+    hattrs: Vec<std.meta.AttrArg>,
+    fields: Vec<std.meta.Field>,
+    extra_defs: Vec<std.meta.DefInfo>,
+    extra_def_attrs: Vec<Vec<std.meta.AttrArg>>,
+    types: Vec<std.meta.TyNode>,
+) -> std.meta.Schema {
+    let defs: Vec<std.meta.DefInfo> = [
+        std.meta.DefInfo {
+            name: "Target",
+            has_origin: true,
+            shape: .Struct { linear: false, fields: fields.clone() },
+            path: "app.Target",
+            generic_path: "",
+            type_args: [],
+        },
+    ]
+    let def_attrs: Vec<Vec<std.meta.AttrArg>> = [hattrs.clone()]
+    for i in 0..extra_defs.len() {
+        defs.push(extra_defs[i].clone())
+    }
+    for i in 0..extra_def_attrs.len() {
+        def_attrs.push(extra_def_attrs[i].clone())
+    }
+    std.meta.Schema {
+        target: std.meta.Def { id: 0 },
+        trait_def: std.meta.Def { id: 0 },
+        defs: defs,
+        types: types.clone(),
+        implemented: [],
+        uses: [],
+        def_attrs: def_attrs,
+    }
+}
+
+priv fn mk_field(name: str, ty_id: u64, attrs: Vec<std.meta.AttrArg>) -> std.meta.Field {
+    std.meta.Field {
+        name: name.clone(),
+        ty: std.meta.Ty { id: ty_id },
+        born: name.clone(),
+        attrs: attrs.clone(),
+        refined: .None,
+    }
+}
+
+test "parse_target_refusal_matrix" {
+    let str_ty = std.meta.TyNode.Str
+
+    // 1. Field-level `format` refused naming field
+    let s1 = make_simple_struct_schema(
+        [],
+        [mk_field("email", 0, [std.meta.AttrArg { key: "format", value: .Str { value: "email" } }])],
+        [],
+        [],
+        [str_ty.clone()],
+    )
+    match (try parse_target(s1)) {
+        .Ok(_v) => assert(false),
+        .Err(r) => assert(r.field == "email"),
+    }
+
+    // 2. `message` without `check` refused
+    let s2 = make_simple_struct_schema(
+        [],
+        [mk_field("code", 0, [std.meta.AttrArg { key: "message", value: .Str { value: "bad" } }])],
+        [],
+        [],
+        [str_ty.clone()],
+    )
+    match (try parse_target(s2)) {
+        .Ok(_v) => assert(false),
+        .Err(r) => assert(r.field == "code"),
+    }
+
+    // 3. `read_only` + `write_only` refused
+    let s3 = make_simple_struct_schema(
+        [],
+        [
+            mk_field("secret", 0, [
+                std.meta.AttrArg { key: "read_only", value: .Bool { value: true } },
+                std.meta.AttrArg { key: "write_only", value: .Bool { value: true } },
+            ]),
+        ],
+        [],
+        [],
+        [str_ty.clone()],
+    )
+    match (try parse_target(s3)) {
+        .Ok(_v) => assert(false),
+        .Err(r) => assert(r.field == "secret"),
+    }
+
+    // `examples` that is not a JSON list with a value refused
+    for text in ["Ada", r#""Ada""#, "{}", "[]", "[1,]", ""] {
+        let bad = make_simple_struct_schema(
+            [],
+            [mk_field("name", 0, [std.meta.AttrArg { key: "examples", value: .Str { value: text.clone() } }])],
+            [],
+            [],
+            [str_ty.clone()],
+        )
+        match (try parse_target(bad)) {
+            .Ok(_v) => assert(false),
+            .Err(r) => assert(r.field == "name" && r.reason.contains("examples")),
+        }
+    }
+
+    // 4. Wire-name collision refused
+    let s4 = make_simple_struct_schema(
+        [],
+        [
+            mk_field("a", 0, [std.meta.AttrArg { key: "rename", value: .Str { value: "same" } }]),
+            mk_field("b", 0, [std.meta.AttrArg { key: "rename", value: .Str { value: "same" } }]),
+        ],
+        [],
+        [],
+        [str_ty.clone()],
+    )
+    match (try parse_target(s4)) {
+        .Ok(_v) => assert(false),
+        .Err(r) => assert(r.field == "b"),
+    }
+
+    // 5. `Set<T>` refused
+    let set_def = std.meta.DefInfo {
+        name: "Set",
+        has_origin: true,
+        shape: .Other,
+        path: "std.Set",
+        generic_path: "std.Set",
+        type_args: [std.meta.Ty { id: 0 }],
+    }
+    let s5 = make_simple_struct_schema(
+        [],
+        [mk_field("tags", 1, [])],
+        [set_def],
+        [[]],
+        [str_ty.clone(), .Named { def: std.meta.Def { id: 1 }, args: [std.meta.Ty { id: 0 }] }],
+    )
+    match (try parse_target(s5)) {
+        .Ok(_v) => assert(false),
+        .Err(r) => assert(r.reason.contains("Set<T>")),
+    }
+}

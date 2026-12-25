@@ -1,0 +1,315 @@
+namespace shape
+
+// --- Text and list rules ---
+
+pub fn shape.internal.check_str_min_len(s: str, min: u64, mut ctx: Context) {
+    if ctx.stopped() {
+        return
+    }
+    let bytes = s.len()
+    if bytes < min {
+        ctx.record(.MinLen, count_message("at least", min, "character"))
+        return
+    }
+    if min <= (std.u64.MAX / 4) && bytes >= min * 4 {
+        return
+    }
+    if std.text.char_count(s) < min {
+        ctx.record(.MinLen, count_message("at least", min, "character"))
+    }
+}
+
+pub fn shape.internal.check_str_max_len(s: str, max: u64, mut ctx: Context) {
+    if ctx.stopped() {
+        return
+    }
+    let bytes = s.len()
+    if bytes <= max {
+        return
+    }
+    if max <= (std.u64.MAX / 4) && bytes > max * 4 {
+        ctx.record(.MaxLen, count_message("at most", max, "character"))
+        return
+    }
+    if std.text.char_count(s) > max {
+        ctx.record(.MaxLen, count_message("at most", max, "character"))
+    }
+}
+
+pub fn shape.internal.check_str_starts_with(s: str, prefix: str, mut ctx: Context) {
+    if ctx.stopped() {
+        return
+    }
+    if !s.starts_with(prefix) {
+        ctx.record(.StartsWith, affix_message(true, prefix))
+    }
+}
+
+pub fn shape.internal.check_str_ends_with(s: str, suffix: str, mut ctx: Context) {
+    if ctx.stopped() {
+        return
+    }
+    if !s.ends_with(suffix) {
+        ctx.record(.EndsWith, affix_message(false, suffix))
+    }
+}
+
+pub fn shape.internal.check_items_min(len: u64, min: u64, mut ctx: Context) {
+    if ctx.stopped() {
+        return
+    }
+    if len < min {
+        ctx.record(.MinItems, count_message("at least", min, "item"))
+    }
+}
+
+pub fn shape.internal.check_items_max(len: u64, max: u64, mut ctx: Context) {
+    if ctx.stopped() {
+        return
+    }
+    if len > max {
+        ctx.record(.MaxItems, count_message("at most", max, "item"))
+    }
+}
+
+priv fn cmp_idx<T: std.Ord>(items: [T], a: u64, b: u64, mut ctx: Context) -> Option<Ordering> {
+    if !ctx.charge_comparison() {
+        return .None
+    }
+    let ord = items[a].cmp(items[b])
+    if ord != .Equal {
+        return .Some(ord)
+    }
+    if a < b {
+        .Some(.Less)
+    } else if a > b {
+        .Some(.Greater)
+    } else {
+        .Some(.Equal)
+    }
+}
+
+priv fn sift_down<T: std.Ord>(
+    items: [T],
+    mut idx: Vec<u64>,
+    start: u64,
+    end: u64,
+    mut ctx: Context,
+) -> bool {
+    let root = start
+    while root * 2 + 1 < end {
+        let child = root * 2 + 1
+        let swap_pos = root
+        let .Some(ord1) = cmp_idx(items, idx[swap_pos], idx[child], mut ctx) else {
+            return false
+        }
+        if ord1 == .Less {
+            swap_pos = child
+        }
+        if child + 1 < end {
+            let .Some(ord2) = cmp_idx(items, idx[swap_pos], idx[child + 1], mut ctx) else {
+                return false
+            }
+            if ord2 == .Less {
+                swap_pos = child + 1
+            }
+        }
+        if swap_pos == root {
+            return true
+        }
+        let tmp = idx[root]
+        idx[root] = idx[swap_pos]
+        idx[swap_pos] = tmp
+        root = swap_pos
+    }
+    true
+}
+
+/// HashDoS-free `O(N log N)` uniqueness check for `Ord + Eq` slices.
+/// Never uses unseeded `std.Map`/`std.Set`; charges every comparison against
+/// `ctx` and emits `UniqueItems` at each later duplicate in strictly increasing
+/// original index order.
+pub fn shape.internal.check_unique_ord<T: std.Ord + std.Eq>(items: [T], mut ctx: Context) {
+    if ctx.stopped() {
+        return
+    }
+    let n = items.len()
+    if n <= 1 {
+        return
+    }
+    let idx = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        idx.push(i)
+    }
+
+    // Build max-heap
+    let start = n / 2
+    while start > 0 {
+        start -= 1
+        if !sift_down(items, mut idx, start, n, mut ctx) {
+            return
+        }
+    }
+
+    // Extract max repeatedly to sort ascending by (items[i], i)
+    let end = n
+    while end > 1 {
+        end -= 1
+        let tmp = idx[0]
+        idx[0] = idx[end]
+        idx[end] = tmp
+        if !sift_down(items, mut idx, 0, end, mut ctx) {
+            return
+        }
+    }
+
+    // Mark later duplicate indices (within each equal group, smallest original index is first).
+    let is_dup = Vec.with_capacity<bool>(n)
+    for _i in 0..n {
+        is_dup.push(false)
+    }
+    let has_dups = false
+    for k in 1..n {
+        if !ctx.charge_comparison() {
+            return
+        }
+        if items[idx[k - 1]] == items[idx[k]] {
+            is_dup[idx[k]] = true
+            has_dups = true
+        }
+    }
+    if !has_dups {
+        return
+    }
+
+    // Emit duplicate issues in strictly increasing original index order.
+    for i in 0..n {
+        if ctx.stopped() {
+            return
+        }
+        if is_dup[i] {
+            if !ctx.push_index(i) {
+                return
+            }
+            ctx.record(.UniqueItems, "Each item must be unique")
+            ctx.pop_segment()
+        }
+    }
+}
+
+/// Counted pairwise uniqueness check for `Eq`-only slices.
+/// Emits `UniqueItems` once per later duplicate in strictly increasing index order.
+pub fn shape.internal.check_unique_eq<T: std.Eq>(items: [T], mut ctx: Context) {
+    if ctx.stopped() {
+        return
+    }
+    let n = items.len()
+    if n <= 1 {
+        return
+    }
+    for i in 1..n {
+        if ctx.stopped() {
+            return
+        }
+        let dup = for j in 0..i {
+            if !ctx.charge_comparison() {
+                return
+            }
+            if items[i] == items[j] {
+                break true
+            }
+        } else {
+            false
+        }
+        if dup {
+            if !ctx.push_index(i) {
+                return
+            }
+            ctx.record(.UniqueItems, "Each item must be unique")
+            ctx.pop_segment()
+        }
+    }
+}
+
+// --- Rules for each item ---
+
+// Generated code calls these for a `Vec` or `Map` field whose items can carry rules.
+// Each item is checked in full before the next one, so issues stay in item order: its own
+// type first (a format, a finite float), then the rules if that passed.
+
+priv fn item_is_sound<T: Validate>(item: T, mut ctx: Context) -> bool {
+    let before = ctx.issue_count()
+    Validate.validate_into(item, mut ctx)
+    !ctx.stopped() && ctx.issue_count() == before
+}
+
+// Visit the items of a list, each with its place in the path, until a limit stops the run.
+priv fn each_list_item<T>(items: Vec<T>, mut ctx: Context, visit: (T, u64, mut Context) -> ()) {
+    if !ctx.enter_container() { return }
+    for i in 0..items.len() {
+        if ctx.stopped() || !ctx.push_index(i) { break }
+        visit(items[i], i, mut ctx)
+        ctx.pop_segment()
+    }
+    ctx.leave_container()
+}
+
+priv fn each_map_item<T>(items: Map<str, T>, mut ctx: Context, visit: (T, str, mut Context) -> ()) {
+    if !ctx.enter_container() { return }
+    items.for_each { key, item =>
+        if !ctx.stopped() && ctx.push_key(key) {
+            visit(item, key, mut ctx)
+            ctx.pop_segment()
+        }
+    }
+    ctx.leave_container()
+}
+
+pub fn shape.internal.validate_text_list<M: Str, T: Validate>(model: M, slot: u64, items: Vec<T>, mut ctx: Context) {
+    each_list_item(items, mut ctx) { item, i, mut c =>
+        if item_is_sound(item, mut c) { Str.validate_item(model, slot, i, "", mut c) }
+    }
+}
+
+pub fn shape.internal.validate_text_map<M: Str, T: Validate>(model: M, slot: u64, items: Map<str, T>, mut ctx: Context) {
+    each_map_item(items, mut ctx) { item, key, mut c =>
+        if item_is_sound(item, mut c) { Str.validate_item(model, slot, 0, key, mut c) }
+    }
+}
+
+pub fn shape.internal.validate_number_list<M: Number + Decimal, T: Validate>(
+    model: M,
+    slot: u64,
+    items: Vec<T>,
+    mut ctx: Context,
+) {
+    each_list_item(items, mut ctx) { item, i, mut c =>
+        if item_is_sound(item, mut c) {
+            Number.validate_item(model, slot, i, "", mut c)
+            Decimal.validate_item(model, slot, i, "", mut c)
+        }
+    }
+}
+
+pub fn shape.internal.validate_number_map<M: Number + Decimal, T: Validate>(
+    model: M,
+    slot: u64,
+    items: Map<str, T>,
+    mut ctx: Context,
+) {
+    each_map_item(items, mut ctx) { item, key, mut c =>
+        if item_is_sound(item, mut c) {
+            Number.validate_item(model, slot, 0, key, mut c)
+            Decimal.validate_item(model, slot, 0, key, mut c)
+        }
+    }
+}
+
+/// Add the rules of each item to the rules of the collection that holds them.
+pub fn shape.internal.with_item_constraints(collection: Constraints, item: Constraints) -> Constraints {
+    let out = collection.clone()
+    if item != (Constraints {}) {
+        out.items = .Some(Box.new(item.clone()))
+    }
+    out
+}

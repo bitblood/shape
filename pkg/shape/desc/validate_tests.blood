@@ -1,0 +1,543 @@
+namespace shape
+
+// --- Models built at run time ---
+
+test "dynamic_record_model_validates_json_and_renders_both_profiles" {
+    let user_model = Model.record("dyn.User")
+        .deny_unknown_fields()
+        .title("Dynamic User")
+        .description("Runtime-defined user model")
+        .field(Field.str("username").min_len(3).max_len(16).alias("user"))
+        .field(Field.u8("age").min(18).max(120))
+        .field(Field.email("email").max_len(120))
+        .field(Field.str("bio").optional())
+        .field(Field.list("answers", TypeRef.nullable(.Str)).min_items(1).unique_items())
+        .field(Field.i32("retries").default_int(3).min(0).max(10))
+        .build()?
+
+    // Auto-registered shape.Email definition
+    assert(user_model.find_def("shape.Email").is_some())
+
+    // Renders valid Draft 2020-12 and LlmStrict schemas
+    let draft = user_model.render(.Draft2020_12) catch {
+        Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+    assert(check_draft_2020_12_valid(draft))
+    assert(std.json.encode(draft).contains("\"$$ref\":\"#/$$defs/shape.Email\",\"maxLength\":120"))
+
+    let strict = user_model.render(.LlmStrict) catch {
+        Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+    assert(check_llm_strict_valid(strict))
+
+    // Valid payload (using alias "user" and omitted defaulted "retries" and null in Vec<Option<str>>)
+    let ok_json = "{\"user\":\"ada\",\"age\":32,\"email\":\"ada@example.com\",\"bio\":null,\"answers\":[null,\"yes\"]}"
+    assert(user_model.is_valid_json(ok_json))
+
+    // Duplicate canonical + alias rejected
+    let dup_alias = "{\"username\":\"ada\",\"user\":\"ada\",\"age\":32,\"email\":\"ada@example.com\",\"answers\":[\"yes\"]}"
+    match (try user_model.validate_json(dup_alias)) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].path == "/username")
+            assert(err.issues[0].code == .Decode)
+        }
+    }
+
+    // Multiple sibling issues accumulated in declaration order
+    let multi_bad = "{\"username\":\"ab\",\"age\":17,\"email\":\"not-an-email\",\"answers\":[\"x\",\"x\"],\"extra\":1}"
+    match (try user_model.validate_json(multi_bad)) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 5)
+            assert(err.issues[0].path == "/extra")
+            assert(err.issues[0].code == .Decode)
+            assert(err.issues[1].path == "/username")
+            assert(err.issues[1].code == .MinLen)
+            assert(err.issues[2].path == "/age")
+            assert(err.issues[2].code == .Min)
+            assert(err.issues[3].path == "/email")
+            assert(err.issues[3].code == .Format)
+            assert(err.issues[4].path == "/answers/1")
+            assert(err.issues[4].code == .UniqueItems)
+        }
+    }
+}
+
+test "dynamic_nested_enum_value_and_recursive_models" {
+    let code_model = Model.value("dyn.Code", .Str)
+        .min_len(2)
+        .max_len(6)
+        .starts_with("X")
+        .build()?
+
+    let event_model = Model.r#enum("dyn.Event")
+        .tag("kind")
+        .deny_unknown_fields()
+        .include(code_model)
+        .unit("ping")
+        .variant("charge", [
+            Field.model("code", "dyn.Code"),
+            Field.f64("amount").min_exact("0.0").multiple_of_exact("0.1"),
+            Field.uuid("id"),
+        ])
+        .build()?
+
+    let draft = event_model.render(.Draft2020_12) catch {
+        Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+    assert(check_draft_2020_12_valid(draft))
+
+    assert(event_model.is_valid_json("{\"kind\":\"ping\"}"))
+    assert(event_model.is_valid_json("{\"kind\":\"charge\",\"code\":\"X42\",\"amount\":0.3,\"id\":\"550e8400-e29b-41d4-a716-446655440000\"}"))
+
+    // Exact decimal multiple_of_exact: "0.1" rejects 0.25, starts_with rejects "A42", uuid rejects "bad"
+    let bad = "{\"kind\":\"charge\",\"code\":\"A42\",\"amount\":0.25,\"id\":\"bad\"}"
+    match (try event_model.validate_json(bad)) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 3)
+            assert(err.issues[0].path == "/code")
+            assert(err.issues[0].code == .StartsWith)
+            assert(err.issues[1].path == "/amount")
+            assert(err.issues[1].code == .MultipleOf)
+            assert(err.issues[2].path == "/id")
+            assert(err.issues[2].code == .Format)
+        }
+    }
+
+    // Recursive dynamic tree model
+    let node_model = Model.record("dyn.Node")
+        .deny_unknown_fields()
+        .field(Field.str("label").non_empty())
+        .field(Field.list("children", TypeRef.named("dyn.Node")))
+        .build()?
+
+    let node_draft = node_model.render(.Draft2020_12) catch {
+        Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+    assert(check_draft_2020_12_valid(node_draft))
+    assert(node_model.is_valid_json("{\"label\":\"root\",\"children\":[{\"label\":\"leaf\",\"children\":[]}]}"))
+    match (try node_model.validate_json("{\"label\":\"root\",\"children\":[{\"label\":\"\",\"children\":[]}]}")) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].path == "/children/0/label")
+            assert(err.issues[0].code == .MinLen)
+        }
+    }
+}
+
+test "dynamic_validation_enforces_limits_and_rfc6901_pointers" {
+    let map_model = Model.record("dyn.Bag")
+        .field(Field.map("meta", .Int { signed: false, bits: 8 }).max_items(4))
+        .build()?
+
+    // RFC 6901 escaping for key "a/b~c"
+    match (try map_model.validate_json("{\"meta\":{\"a/b~c\":300}}")) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].path == "/meta/a~1b~0c")
+            assert(err.issues[0].code == .Decode)
+        }
+    }
+
+    // max_input_bytes limit
+    let tight = Limits { max_input_bytes: 8 }
+    match (try map_model.validate_json_with("{\"meta\":{\"k\":1}}", tight)) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].path == "")
+            assert(err.issues[0].code == .LimitExceeded)
+        }
+    }
+
+    // max_issues truncation
+    let many_bad = "{\"meta\":{\"a\":300,\"b\":300,\"c\":300}}"
+    let cap2 = Limits { max_issues: 2 }
+    match (try map_model.validate_json_with(many_bad, cap2)) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 2)
+            assert(err.truncated)
+        }
+    }
+}
+
+test "derived_description_validate_json_matches_static_parse" {
+    // Verify a statically derived model's Description.validate_json matches shape.parse
+    let email_desc = describe<Email>()?
+    assert(email_desc.is_valid_json("\"ada@example.com\""))
+    assert(!email_desc.is_valid_json("\"not-an-email\""))
+    assert(!email_desc.is_valid_json("123"))
+
+    let opt_u8_desc = describe<Option<u8>>()?
+    assert(opt_u8_desc.is_valid_json("null"))
+    assert(opt_u8_desc.is_valid_json("255"))
+    assert(!opt_u8_desc.is_valid_json("256"))
+    assert(!opt_u8_desc.is_valid_json("-1"))
+}
+
+test "from_json_schema_imports_external_schema_and_validates_json" {
+    let raw_schema = """
+    {
+      "$$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "Signup",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["username", "email", "age", "rate", "role"],
+      "properties": {
+        "username": { "type": "string", "minLength": 3, "maxLength": 20 },
+        "email": { "type": "string", "format": "email", "maxLength": 120 },
+        "age": { "type": "integer", "minimum": 18, "maximum": 120 },
+        "rate": { "type": "number", "minimum": 0.0, "maximum": 1.0, "multipleOf": 0.1 },
+        "role": { "type": "string", "enum": ["member", "admin"] },
+        "nickname": { "type": ["string", "null"], "minLength": 2 },
+        "tags": {
+          "type": "array",
+          "items": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+          "uniqueItems": true
+        },
+        "profile": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["bio"],
+          "properties": {
+            "bio": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    }
+    """
+
+    let desc = Description.from_json_schema(raw_schema)?
+
+    assert(desc.is_valid_json("{\"username\":\"ada\",\"email\":\"ada@example.com\",\"age\":32,\"rate\":0.3,\"role\":\"admin\",\"nickname\":null,\"tags\":[null,\"core\"],\"profile\":{\"bio\":\"hi\"}}"))
+    assert(desc.is_valid_json("{\"username\":\"ada\",\"email\":\"ada@example.com\",\"age\":18,\"rate\":1.0,\"role\":\"member\"}"))
+
+    let bad = "{\"username\":\"ab\",\"email\":\"bad\",\"age\":17,\"rate\":0.25,\"role\":\"guest\",\"tags\":[\"x\",\"x\"],\"profile\":{\"bio\":\"\"},\"extra\":1}"
+    match (try desc.validate_json(bad)) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 8)
+            assert(err.issues[0].path == "/extra")
+            assert(err.issues[0].code == .Decode)
+            assert(err.issues[1].path == "/username")
+            assert(err.issues[1].code == .MinLen)
+            assert(err.issues[2].path == "/email")
+            assert(err.issues[2].code == .Format)
+            assert(err.issues[3].path == "/age")
+            assert(err.issues[3].code == .Min)
+            assert(err.issues[4].path == "/rate")
+            assert(err.issues[4].code == .MultipleOf)
+            assert(err.issues[5].path == "/role")
+            assert(err.issues[5].code == .Decode)
+            assert(err.issues[6].path == "/tags/1")
+            assert(err.issues[6].code == .UniqueItems)
+            assert(err.issues[7].path == "/profile/bio")
+            assert(err.issues[7].code == .MinLen)
+        }
+    }
+
+    // Re-rendering imported schema produces valid Draft 2020-12 and LlmStrict
+    let re_draft = desc.render(.Draft2020_12) catch {
+        Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+    assert(check_draft_2020_12_valid(re_draft))
+    let re_strict = desc.render(.LlmStrict) catch {
+        Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+    assert(check_llm_strict_valid(re_strict))
+}
+
+test "from_json_schema_round_trips_recursive_and_tagged_schemas_and_rejects_bad_refs" {
+    let orig = Model.r#enum("dyn.Cmd")
+        .tag("kind")
+        .deny_unknown_fields()
+        .unit("noop")
+        .variant("send", [
+            Field.email("to").max_len(100),
+            Field.list("cc", TypeRef.nullable(TypeRef.email())),
+        ])
+        .build()?
+
+    let draft_json = std.json.encode(orig.render(.Draft2020_12) catch {
+        Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    })
+    let imported = Description.from_json_schema(draft_json)?
+    assert(imported.is_valid_json("{\"kind\":\"noop\"}"))
+    assert(imported.is_valid_json("{\"kind\":\"send\",\"to\":\"a@b.com\",\"cc\":[null,\"c@d.com\"]}"))
+    assert(!imported.is_valid_json("{\"kind\":\"send\",\"to\":\"bad\",\"cc\":[]}"))
+    assert(!imported.is_valid_json("{\"kind\":\"send\",\"to\":\"a@b.com\",\"cc\":[\"bad\"]}"))
+
+    // Recursive root "#" reference
+    let rec_schema = "{\"type\":\"object\",\"required\":[\"name\",\"children\"],\"properties\":{\"name\":{\"type\":\"string\",\"minLength\":1},\"children\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#\"}}}}"
+    let rec_desc = Description.from_json_schema(rec_schema)?
+    assert(rec_desc.is_valid_json("{\"name\":\"root\",\"children\":[{\"name\":\"child\",\"children\":[]}]}"))
+    assert(!rec_desc.is_valid_json("{\"name\":\"root\",\"children\":[{\"name\":\"\",\"children\":[]}]}"))
+
+    // Error cases
+    assert((try Description.from_json_schema("{not json")).is_err())
+    assert((try Description.from_json_schema("[]")).is_err())
+    match (try Description.from_json_schema("{\"$$ref\":\"https://example.com/a.json\"}")) {
+        .Ok(_) => assert(false),
+        .Err(err) => assert(err.issues[0].code == .UnsupportedProfile),
+    }
+    match (try Description.from_json_schema("{\"$$ref\":\"#/$$defs/Missing\"}")) {
+        .Ok(_) => assert(false),
+        .Err(err) => assert(err.issues[0].code == .UnsupportedProfile),
+    }
+}
+
+test "dynamic_record_and_tag_duplicates_rejected_at_every_entry_point" {
+    let model = Model.r#enum("app.Notice")
+        .tag("kind")
+        .variant("post", [Field.str("body").alias("text")])
+        .build()?
+    for raw in [
+        r#"{"kind":"post","body":"message","kind":"other"}"#,
+        r#"{"kind":"post","text":"message","text":0}"#,
+        r#"{"kind":"post","body":"message","body":0}"#,
+    ] {
+        let value = std.json.Value.parse(raw)?
+        assert !model.is_valid_value(value)
+        assert !model.is_valid_json(raw)
+    }
+}
+
+test "mistakes in numbers and references are found by the build" {
+    let form = Model.record("app.Form")
+    for bad in [
+        form.clone().field(Field.f64("v").min_exact("not-a-number")),
+        form.clone().field(Field.f64("v").default_exact("not-a-number")),
+        form.field(Field.list("children", TypeRef.named("app.Missing"))),
+        Model.value("Loop", TypeRef.nullable(TypeRef.named("Loop"))),
+    ] {
+        let .Err(err) = try bad.clone().build() else { assert(false); return }
+        assert err.issues[0].code == .UnsupportedProfile
+    }
+}
+
+test "dynamic_integer_rendering_retains_implicit_range" {
+    let desc = Model.record("app.Byte").field(Field.u8("v").min(-1).max(300)).build()?
+    let imported = Description.from_json_schema(std.json.encode(desc.render(.Draft2020_12)?))?
+    for raw in [r#"{"v":-1}"#, r#"{"v":0}"#, r#"{"v":255}"#, r#"{"v":300}"#] {
+        assert desc.is_valid_json(raw) == imported.is_valid_json(raw)
+    }
+}
+
+test "dynamic_omitted_defaults_still_run_field_rules" {
+    let desc = Model.record("app.Limit").field(Field.i32("size").min(1).default_int(0)).build()?
+    assert desc.is_valid_json(r#"{"size":1}"#)
+    match (try desc.validate_json("{}")) {
+        .Ok(_) => assert(false),
+        .Err(err) => {
+            assert err.issues[0].path == "/size"
+            assert err.issues[0].code == .Min
+        }
+    }
+}
+
+test "every integer type accepts exactly its range" {
+    for (signed, bits, below, low, high, above) in [
+        (true, 8u8, "-129", "-128", "127", "128"), (false, 8, "-1", "0", "255", "256"),
+        (true, 16, "-32769", "-32768", "32767", "32768"), (false, 16, "-1", "0", "65535", "65536"),
+        (true, 32, "-2147483649", "-2147483648", "2147483647", "2147483648"), (false, 32, "-1", "0", "4294967295", "4294967296"),
+        (true, 64, "-9223372036854775809", "-9223372036854775808", "9223372036854775807", "9223372036854775808"),
+        (false, 64, "-1", "0", "18446744073709551615", "18446744073709551616"),
+    ] {
+        let d = Model.value("app.N", .Int { signed, bits }).build()?
+        assert d.is_valid_json(low) && d.is_valid_json(high)
+        assert !d.is_valid_json(below) && !d.is_valid_json(above)
+        for bad in ["1e40", "-1e40", "1e999999999"] { assert !d.is_valid_json(bad) }
+    }
+}
+
+// --- Field rules ---
+
+priv fn bounded_map() -> Description fails { Error } {
+    let source = Model.value("Letters", TypeRef.map(.Str)).min_items(1).build()?
+    Model.record("Document").include(source).field(Field.model("grades", "Letters").min_items(2)).build()?
+}
+
+test "named map validation checks minProperties on each site" {
+    let d = bounded_map()?
+    assert d.is_valid_json(r#"{"grades":{"a":"A","b":"B"}}"#)
+    assert !d.is_valid_json(r#"{"grades":{}}"#)
+    assert !d.is_valid_json(r#"{"grades":{"a":"A"}}"#)
+}
+
+test "named map schema uses minProperties on each site" {
+    let doc = bounded_map()?.render(.Draft2020_12)?
+    let field = doc.get("properties")?.get("grades")?
+    assert field.get("$$ref")?.as_str().is_some()
+    assert field.get_view("minItems").is_none()
+    assert field.get("minProperties")?.as_u64() == .Some(2)
+}
+
+test "named map import retains minProperties on each site" {
+    let source = r##"{"type":"object","properties":{"grades":{"$ref":"#/$defs/Letters","minProperties":2}},"$defs":{"Letters":{"type":"object","additionalProperties":{"type":"string"},"minProperties":1}}}"##
+    let d = Description.from_json_schema(source)?
+    assert d.is_valid_json(r#"{"grades":{"a":"A","b":"B"}}"#)
+    assert !d.is_valid_json(r#"{"grades":{"a":"A"}}"#)
+}
+
+test "inherited string bounds stay local across fields" {
+    let value = Model.value("Name", .Str).min_len(1).build()?
+    let obj = Model.record("Document").include(value)
+        .field(Field.model("first", "Name").min_len(2))
+        .field(Field.model("last", "Name").min_len(3)).build()?
+    let doc = obj.render(.Draft2020_12)?
+    let imported = Description.from_json_schema(std.json.encode(doc))?
+    for d in [obj, imported] {
+        assert d.is_valid_json(r#"{"first":"aa","last":"bbb"}"#)
+        assert !d.is_valid_json(r#"{"first":"aa","last":"bb"}"#)
+        assert !d.is_valid_json(r#"{"first":"a","last":"bbb"}"#)
+    }
+}
+
+test "map aliases keep nullable and per-site bounds through Draft import" {
+    let source = r##"{
+        "type":"object","properties":{
+            "first":{"$ref":"#/$defs/A","minProperties":2},
+            "second":{"anyOf":[{"$ref":"#/$defs/A","maxProperties":1},{"type":"null"}]}
+        },
+        "$defs":{
+            "A":{"$ref":"#/$defs/B","maxProperties":3},
+            "B":{"type":"object","additionalProperties":{"type":"string"},"minProperties":1}
+        }
+    }"##
+    let d = Description.from_json_schema(source)?
+    let rendered = d.render(.Draft2020_12)?
+    let first = rendered.get("properties")?.get("first")?
+    assert first.get("minProperties")?.as_u64() == .Some(2)
+    assert first.get_view("minItems").is_none()
+    let second = rendered.get("properties")?.get("second")?.get("anyOf")?.at(0)?
+    assert second.get("maxProperties")?.as_u64() == .Some(1)
+    let imported = Description.from_json_schema_value(rendered)?
+    for model in [d, imported] {
+        assert model.is_valid_json(r#"{"first":{"a":"1","b":"2"},"second":{"a":"1"}}"#)
+        assert model.is_valid_json(r#"{"second":null}"#)
+        assert !model.is_valid_json(r#"{"first":{"a":"1"}}"#)
+        assert !model.is_valid_json(r#"{"first":{"a":"","b":"","c":"","d":""}}"#)
+        let .Err(err) = try model.validate_json(r#"{"second":{"a":"1","b":"2"}}"#) else {
+            assert(false)
+            return
+        }
+        assert err.issues.len() == 1
+        assert err.issues[0].path == "/second"
+        assert err.issues[0].code == .MaxItems
+    }
+}
+
+test "equal inherited uniqueness costs one check across alias and field" {
+    let source = r##"{
+        "type":"object","properties":{"tags":{"$ref":"#/$defs/A","uniqueItems":true}},
+        "$defs":{
+            "A":{"$ref":"#/$defs/B","uniqueItems":true},
+            "B":{"type":"array","items":{"type":"integer"},"uniqueItems":true}
+        }
+    }"##
+    let d = Description.from_json_schema(source)?
+    let raw = r#"{"tags":[1,2]}"#
+    let _ = d.validate_json_with(raw, Limits { max_unique_comparisons: 2 })?
+    let .Err(err) = try d.validate_json(r#"{"tags":[1,1]}"#) else { assert(false); return }
+    assert err.issues.len() == 1
+    assert err.issues[0].code == .UniqueItems
+    assert err.issues[0].path == "/tags/1"
+}
+
+test "count bounds cannot be reinterpreted when importing an incompatible reference" {
+    for schema in [
+        r##"{"$ref":"#/$defs/A","minProperties":1,"$defs":{"A":{"type":"array","items":{"type":"integer"}}}}"##,
+        r##"{"$ref":"#/$defs/M","minItems":1,"$defs":{"M":{"type":"object","additionalProperties":{"type":"integer"}}}}"##,
+        r##"{"$ref":"#/$defs/M","minProperties":1,"maxItems":2,"$defs":{"M":{"type":"object","additionalProperties":{"type":"integer"}}}}"##,
+    ] {
+        let .Err(err) = try Description.from_json_schema(schema) else { assert(false); return }
+        assert err.issues[0].code == .UnsupportedProfile
+    }
+    let .Err(strict) = try bounded_map()?.render(.LlmStrict) else { assert(false); return }
+    assert strict.issues[0].code == .UnsupportedProfile
+    assert strict.issues[0].path == "/grades"
+}
+
+test "defaults and alias inputs enforce base then field rules in declaration order" {
+    let name = Model.value("Name", .Str).min_len(2).build()?
+    let form = Model.record("Document").include(name)
+        .field(Field.model("first", "Name").rename("a~/b").alias("user").min_len(3).default_str("ab"))
+        .field(Field.model("last", "Name").min_len(4).patch())
+        .build()?
+    let .Err(def) = try form.validate_json("{}") else { assert(false); return }
+    assert def.issues.len() == 1
+    assert def.issues[0].path == "/a~0~1b"
+    assert def.issues[0].message == "Must contain at least 3 characters"
+    let .Err(err) = try form.validate_json(r#"{"last":"abc","user":"x"}"#) else { assert(false); return }
+    assert err.issues.len() == 2
+    assert err.issues[0].path == "/a~0~1b"
+    assert err.issues[0].message == "Must contain at least 2 characters"
+    assert err.issues[1].path == "/last"
+    assert err.issues[1].message == "Must contain at least 4 characters"
+    assert form.is_valid_json(r#"{"user":"abc","last":null}"#)
+    assert form.is_valid_json(r#"{"user":"abc"}"#)
+}
+
+test "alias-specific uniqueItems are checked when the base list omits uniqueness" {
+    let source = r##"{
+        "type":"object","properties":{"tags":{"$ref":"#/$defs/A","uniqueItems":true}},
+        "$defs":{
+            "A":{"$ref":"#/$defs/B","uniqueItems":true},
+            "B":{"type":"array","items":{"type":"integer"}}
+        }
+    }"##
+    let d = Description.from_json_schema(source)?
+    let _ = d.validate_json_with(r#"{"tags":[1,2]}"#, Limits { max_unique_comparisons: 2 })?
+    let .Err(err) = try d.validate_json(r#"{"tags":[2,2]}"#) else { assert(false); return }
+    assert err.issues.len() == 1
+    assert err.issues[0].code == .UniqueItems
+    assert err.issues[0].path == "/tags/1"
+}
+
+test "item rules on an alias are enforced after its target and never lost when rendering" {
+    let short = Constraints { min_len: .Some(2) }
+    let g = GraphBuilder.new()
+    for ts in [
+            TypeSchema { id: "Outer", name: "Outer", kind: .Value {
+                inner: .Named { id: "Base" }, format: .None,
+                constraints: shape.internal.with_item_constraints(Constraints {}, short),
+            } },
+            TypeSchema { id: "Base", name: "Base", kind: .Value {
+                inner: .Vec { item: Box.new(TypeRef.Str) }, format: .None,
+                constraints: Constraints { max_items: .Some(2) },
+            } },
+    ] { g.add_type(ts.clone()) }
+    let desc = g.finish(TypeRef.named("Outer"))?
+    assert desc.is_valid_json(r#"["ab"]"#)
+    let .Err(err) = try desc.validate_json(r#"["ab","c"]"#) else { assert(false); return }
+    assert err.issues.len() == 1 && err.issues[0].path == "/1" && err.issues[0].code == .MinLen
+    let .Err(refused) = try desc.render(.Draft2020_12) else { assert(false); return }
+    assert refused.issues[0].code == .UnsupportedProfile
+}

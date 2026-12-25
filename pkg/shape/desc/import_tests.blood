@@ -1,0 +1,573 @@
+namespace shape
+
+priv fn assert_payload_boundary(
+    desc: Description,
+    stage: str,
+    valid: str,
+    invalid: str,
+    path: str,
+    code: IssueCode,
+) needs { std.r#test.Asserts } {
+    std.r#test.assert_eq("${stage} accepts valid input", desc.is_valid_json(valid), true)
+    match (try desc.validate_json(invalid)) {
+        .Ok(_) => std.r#test.fail_msg("${stage} accepted invalid input"),
+        .Err(err) => {
+            assert err.issues.len() == 1
+            std.r#test.assert_eq("${stage} issue path", err.issues[0].path, path)
+            std.r#test.assert_eq("${stage} issue code", err.issues[0].code, code)
+        }
+    }
+}
+
+// Exercise the public string API, then require Draft rendering and re-import
+// to preserve the same accept/reject boundary and the failing instance path.
+priv fn assert_import_boundary(
+    schema: str,
+    valid: str,
+    invalid: str,
+    path: str,
+    code: IssueCode,
+) needs { std.r#test.Asserts } fails { Error } {
+    let original = Description.from_json_schema(schema)?
+    assert_payload_boundary(original, "import", valid, invalid, path, code)
+    let rendered = original.render(.Draft2020_12)?
+    assert check_draft_2020_12_valid(rendered)
+    let again = Description.from_json_schema(std.json.encode(rendered))?
+    assert_payload_boundary(again, "re-import", valid, invalid, path, code)
+}
+
+test "import_array_preserves_nullable_element_bounds" {
+    assert_import_boundary(
+        r#"{"type":"array","items":{"type":["string","null"],"minLength":2}}"#,
+        r#"[null,"ab"]"#, r#"[null,"a"]"#, "/1", .MinLen,
+    )?
+}
+
+test "import_map_preserves_value_bounds" {
+    assert_import_boundary(
+        r#"{"type":"object","additionalProperties":{"type":"number","multipleOf":0.1}}"#,
+        r#"{"a/b":0.3}"#, r#"{"a/b":0.25}"#, "/a~1b", .MultipleOf,
+    )?
+}
+
+test "import_nullable_root_preserves_bounds" {
+    assert_import_boundary(
+        r#"{"anyOf":[{"type":"null"},{"type":"integer","minimum":3}]}"#,
+        "null", "2", "", .Min,
+    )?
+}
+
+test "import_named_nullable_anyof_preserves_reference" {
+    assert_import_boundary(
+        r##"{"$defs":{"T":{"anyOf":[{"type":"string","maxLength":2},{"type":"null"}]}},"$ref":"#/$defs/T"}"##,
+        r#""ab""#, r#""abc""#, "", .MaxLen,
+    )?
+}
+
+test "import_nullable_reference_accepts_explicit_null" {
+    assert_import_boundary(
+        r##"{"type":"object","required":["n"],"properties":{"n":{"$ref":"#/$defs/N"}},"$defs":{"N":{"type":["integer","null"]}}}"##,
+        r#"{"n":null}"#, "{}", "/n", .Missing,
+    )?
+}
+
+test "import_numeric_ref_sibling_is_applied" {
+    assert_import_boundary(
+        r##"{"$ref":"#/$defs/X","maximum":9,"$defs":{"X":{"type":"number","minimum":1}}}"##,
+        "9", "10", "", .Max,
+    )?
+}
+
+test "import_array_ref_sibling_is_applied" {
+    assert_import_boundary(
+        r##"{"$ref":"#/$defs/X","maxItems":1,"$defs":{"X":{"type":"array","items":{"type":"boolean"}}}}"##,
+        "[true]", "[true,false]", "", .MaxItems,
+    )?
+}
+
+test "import_ref_resolves_pointer_escapes_before_matching_keys" {
+    assert_import_boundary(
+        r##"{"$ref":"#/$defs/a~1b","$defs":{"a~1b":{"type":"boolean"},"a/b":{"type":"string"}}}"##,
+        r#""ok""#, "true", "", .Decode,
+    )?
+}
+
+test "import_definition_named_root_stays_distinct" {
+    assert_import_boundary(
+        r##"{"type":"object","properties":{"a":{"$ref":"#/$defs/root"}},"$defs":{"root":{"type":"string"}}}"##,
+        r#"{"a":"ok"}"#, r#"{"a":{}}"#, "/a", .Decode,
+    )?
+}
+
+priv fn assert_import_error(schema: str, expected: IssueCode) needs { std.r#test.Asserts } {
+    match (try Description.from_json_schema(schema)) {
+        .Ok(_) => std.r#test.fail_msg("unexpectedly imported ${schema}"),
+        .Err(err) => {
+            assert err.issues.len() == 1
+            std.r#test.assert_eq(schema, err.issues[0].code, expected)
+        }
+    }
+}
+
+test "import_rejects_non_consuming_reference_cycles" {
+    // Check import itself so we never execute an unbounded recursive validator.
+    for schema in [
+        r##"{"$ref":"#"}"##,
+        r##"{"$ref":"#/$defs/A","$defs":{"A":{"$ref":"#/$defs/B"},"B":{"$ref":"#/$defs/A"}}}"##,
+    ] {
+        assert_import_error(schema, .UnsupportedProfile)
+    }
+}
+
+test "import_rejects_unrepresentable_validation_keywords" {
+    for schema in [
+        r#"{"type":"string","pattern":"^a"}"#,
+        r#"{"type":"integer","not":{"type":"integer"}}"#,
+        r#"{"type":"number","allOf":[{"minimum":3}]}"#,
+        r#"{"type":"object","properties":{"a":{"type":"string","const":"x"}}}"#,
+        r#"{"type":"array","items":{"type":"string","pattern":"^a"}}"#,
+        r#"{"type":"object","required":["x"],"properties":{}}"#,
+        r#"{"type":"object","properties":{"x":{"type":"boolean"}},"additionalProperties":{"type":"integer"}}"#,
+        r#"{"oneOf":[{"const":"a"},{"const":"a"}]}"#,
+        r#"{"oneOf":[{"type":"object","properties":{"x":{"type":"integer"}}}]}"#,
+    ] {
+        assert_import_error(schema, .UnsupportedProfile)
+    }
+}
+
+test "import_rejects_malformed_and_duplicate_schema_keywords" {
+    for schema in [
+        r#"{"type":"object","additionalProperties":3}"#,
+        r#"{"type":"object","properties":{"a":{"type":"string"}},"required":["a","a"]}"#,
+        r#"{"type":"integer","type":"string"}"#,
+    ] {
+        assert_import_error(schema, .Decode)
+    }
+}
+
+test "import_diagnostic_does_not_echo_schema_text" {
+    match (try Description.from_json_schema(r#"{"type":"private-input"}"#)) {
+        .Ok(_) => assert(false),
+        .Err(err) => {
+            assert err.issues[0].code == .UnsupportedProfile
+            assert !err.issues[0].message.contains("private-input")
+        }
+    }
+}
+
+test "import_default_is_an_annotation" {
+    assert_import_boundary(
+        r#"{"type":"object","properties":{"n":{"type":"integer","minimum":1,"default":0}}}"#,
+        "{}", r#"{"n":0}"#, "/n", .Min,
+    )?
+}
+
+test "import_unique_items_compares_number_values" {
+    assert_import_boundary(
+        r#"{"type":"array","items":{"type":"number"},"uniqueItems":true}"#,
+        "[1,1.1]", "[1,1.0]", "/1", .UniqueItems,
+    )?
+}
+
+test "import_unique_items_ignores_object_member_order" {
+    assert_import_boundary(
+        r#"{"type":"array","items":{"type":"object"},"uniqueItems":true}"#,
+        r#"[{"a":1},{"a":2}]"#, r#"[{"a":1,"b":2},{"b":2,"a":1}]"#, "/1", .UniqueItems,
+    )?
+}
+
+test "import_rejects_duplicate_record_members" {
+    let desc = Description.from_json_schema(r#"{"type":"object","properties":{"a":{"type":"integer"}}}"#)?
+    match (try desc.validate_json(r#"{"a":1,"a":false}"#)) {
+        .Ok(_) => assert(false),
+        .Err(err) => assert(err.issues[0].code == .Decode),
+    }
+}
+
+test "import_nested_ref_uses_declared_dictionary" {
+    for schema in [
+        r##"{"$defs":{"X":{"type":"number"}},"$ref":"#/definitions/X"}"##,
+        r##"{"definitions":{"X":{"type":"number"}},"$ref":"#/$defs/X"}"##,
+        r##"{"$defs":{"a/b":{"type":"string"}},"$ref":"#/$defs/a/b"}"##,
+    ] {
+        assert_import_error(schema, .UnsupportedProfile)
+    }
+}
+
+test "import_reserved_and_generated_names_do_not_replace_definitions" {
+    let schema = r##"{
+        "type":"object",
+        "properties":{
+            "item":{"type":"object","properties":{}},
+            "mail":{"type":"string","format":"email"},
+            "user":{"$ref":"#/$defs/shape.Email"},
+            "number":{"$ref":"#/$defs/root.item_1"}
+        },
+        "$defs":{"shape.Email":{"type":"boolean"},"root.item_1":{"type":"integer"}}
+    }"##
+    assert_import_boundary(schema,
+        r#"{"item":{},"mail":"a@b.com","user":true,"number":2}"#,
+        r#"{"mail":"bad"}"#, "/mail", .Format,
+    )?
+}
+
+test "import_nullable_recursive_root_binds_hash" {
+    let schema = r##"{"anyOf":[{"type":"object","required":["next"],"properties":{"next":{"$ref":"#"}}},{"type":"null"}]}"##
+    assert_import_boundary(schema, r#"{"next":{"next":null}}"#, r#"{"next":{}}"#, "/next/next", .Missing)?
+}
+
+test "import_named_definition_supports_percent_encoded_utf8" {
+    assert_import_boundary(
+        r##"{"definitions":{"café/a~b":{"type":"integer","maximum":2}},"$ref":"#/definitions/caf%c3%a9~1a~0b"}"##,
+        "2", "3", "", .Max,
+    )?
+}
+
+test "import_bounded_integer_length_accepts_integral_decimal_spelling" {
+    assert_import_boundary(r#"{"type":"string","minLength":2.0}"#, r#""aß""#, r#""ß""#, "", .MinLen)?
+}
+
+test "import_ambiguous_enum_branches_are_rejected" {
+    for schema in [
+        r#"{"oneOf":[{"type":"object","properties":{"kind":{"const":"x"}}}]}"#,
+        r#"{"oneOf":[{"type":"object","required":["kind"],"properties":{"kind":{"const":"x"}}},{"type":"object","required":["kind"],"properties":{"kind":{"const":"x"}}}]}"#,
+        r#"{"oneOf":[{"type":"object","required":["kind"],"properties":{"kind":{"const":"x"}}},{"type":"object","required":["kind"],"properties":{"kind":{"const":"y"}},"additionalProperties":false}]}"#,
+        r#"{"oneOf":[{"type":"object","properties":{"key":{"type":"object","properties":{}}},"required":["key"],"additionalProperties":false}]}"#,
+    ] {
+        assert_import_error(schema, .UnsupportedProfile)
+    }
+}
+
+test "import_nullable_nested_map_and_value_count" {
+    assert_import_boundary(
+        r#"{"type":"array","items":{"type":["object","null"],"minProperties":1,"additionalProperties":{"type":"boolean"}}}"#,
+        r#"[null,{"k":true}]"#, "[null,{}]", "/1", .MinItems,
+    )?
+}
+
+test "import_ref_siblings_cannot_hide_unsupported_references" {
+    for schema in [
+        r#"{"type":"string","$ref":"https://example.com/doc"}"#,
+        r##"{"type":"object","properties":{},"$ref":"#/$defs/Missing"}"##,
+        r##"{"enum":["a"],"$ref":"#/$defs/Missing"}"##,
+    ] {
+        assert_import_error(schema, .UnsupportedProfile)
+    }
+}
+
+test "import_distinct_scalar_items_fit_default_comparison_budget" {
+    // At 1,415 items, even a valid list exhausts the default budget with a pairwise scan.
+    let values: Vec<u64> = []
+    for i in 0..1415 {
+        values.push(i)
+    }
+    let schema = r#"{"type":"array","items":{"type":"integer"},"uniqueItems":true}"#
+    let desc = Description.from_json_schema(schema)?
+    assert desc.is_valid_json(std.json.encode(values))
+    match (try desc.validate_json_with("[0,1,2]", Limits { max_unique_comparisons: 1 })) {
+        .Ok(_) => assert(false),
+        .Err(err) => {
+            assert err.truncated
+            assert err.issues[0].code == .LimitExceeded
+        }
+    }
+}
+
+test "import_preserves_explicit_unsigned_upper_bound" {
+    assert_import_boundary(
+        r#"{"type":"integer","minimum":0,"maximum":18446744073709551615}"#,
+        "18446744073709551615", "18446744073709551616", "", .Decode,
+    )?
+}
+
+test "import_value_rejects_mismatched_property_buffers" {
+    let keys: Vec<str> = ["name"]
+    let empty: Vec<std.json.Value> = []
+    let obj = std.json.object()
+    obj.push("type", .Str { value: "object" })
+    obj.push("properties", .Object { keys: keys.items, values: empty.items })
+    match (try Description.from_json_schema_value(obj.finish())) {
+        .Ok(_) => assert(false),
+        .Err(err) => assert(err.issues[0].code == .Decode),
+    }
+}
+
+test "import_value_validation_rejects_mismatched_member_buffers" {
+    let desc = Description.from_json_schema(r#"{"type":"object","properties":{"name":{"type":"string"}}}"#)?
+    let keys: Vec<str> = ["name"]
+    let empty: Vec<std.json.Value> = []
+    let value = std.json.Value.Object { keys: keys.items, values: empty.items }
+    match (try desc.validate_value(value)) {
+        .Ok(_) => assert(false),
+        .Err(err) => assert(err.issues[0].code == .Decode),
+    }
+}
+
+test "import_size_limit_counts_utf8_bytes_before_parsing" {
+    let schema = std.bytes.Bytes.with_capacity(4_194_305)
+    schema.push_str(r#"{"type":"string","title":"é"}"#)
+    while schema.len() + 32 <= 4_194_304 {
+        schema.push_str("                                ")
+    }
+    while schema.len() < 4_194_304 {
+        schema.push_byte(0x20)
+    }
+    assert (try Description.from_json_schema(schema.to_str()?)).is_ok()
+    schema.push_byte(0x20)
+    match (try Description.from_json_schema(schema.to_str()?)) {
+        .Ok(_) => assert(false),
+        .Err(err) => assert(err.issues[0].code == .LimitExceeded),
+    }
+}
+
+test "import_recursive_containers_count_depth_without_counting_refs" {
+    let schema = r##"{"type":"object","properties":{"children":{"type":"array","items":{"$ref":"#"}}}}"##
+    let desc = Description.from_json_schema(schema)?
+    let input = r#"{"children":[{}]}"#
+    assert (try desc.validate_json_with(input, Limits { max_depth: 3 })).is_ok()
+    match (try desc.validate_json_with(input, Limits { max_depth: 2 })) {
+        .Ok(_) => assert(false),
+        .Err(err) => {
+            assert err.truncated
+            assert err.issues[0].path == "/children/0"
+            assert err.issues[0].code == .LimitExceeded
+        }
+    }
+}
+
+test "import_external_enum_round_trip_preserves_variant_payload" {
+    let original = Model.r#enum("app.Event")
+        .deny_unknown_fields()
+        .unit("cancel")
+        .variant("send", [Field.str("body").non_empty()])
+        .build()?
+    let schema = std.json.encode(original.render(.Draft2020_12)?)
+    assert_import_boundary(schema,
+        r#"{"send":{"body":"hello"}}"#, r#"{"send":{"body":""}}"#, "/send/body", .MinLen,
+    )?
+    let desc = Description.from_json_schema(schema)?
+    assert desc.is_valid_json(r#""cancel""#)
+    assert !desc.is_valid_json(r#""send""#)
+    assert !desc.is_valid_json(r#"{"send":{"body":"hello","other":1}}"#)
+}
+
+test "import_unique_items_compares_nested_values_and_reports_later_indices" {
+    let schema = r#"{"type":"array","uniqueItems":true,"items":{"type":"object"}}"#
+    let desc = Description.from_json_schema(schema)?
+    let input = r#"[{"a":[-0,1e2],"b":"1"},{"b":"1","a":[0,100]},{"a":[0,100],"b":1},{"a":[0.0,100.0],"b":"1"}]"#
+    match (try desc.validate_json(input)) {
+        .Ok(_) => assert(false),
+        .Err(err) => {
+            assert err.issues.len() == 2
+            assert err.issues[0].code == .UniqueItems
+            assert err.issues[0].path == "/1"
+            assert err.issues[1].code == .UniqueItems
+            assert err.issues[1].path == "/3"
+        }
+    }
+}
+
+test "import_unsigned_range_retains_exclusive_maximum" {
+    assert_import_boundary(
+        r#"{"type":"integer","minimum":0,"exclusiveMaximum":18446744073709551615}"#,
+        "18446744073709551614", "18446744073709551615", "", .Lt,
+    )?
+}
+
+test "import_preserves_explicit_negative_and_unsigned_extremes_or_rejects_range" {
+    let schema = r#"{"type":"integer","minimum":-1,"maximum":18446744073709551615}"#
+    match (try Description.from_json_schema(schema)) {
+        .Ok(desc) => {
+            assert desc.is_valid_json("-1")
+            assert desc.is_valid_json("18446744073709551615")
+        }
+        .Err(err) => assert(err.issues[0].code == .UnsupportedProfile),
+    }
+}
+
+test "import_checks_explicit_schema_dialect" {
+    assert_import_error(r#"{"$schema":12,"type":"integer"}"#, .Decode)
+    assert_import_error(r##"{"$schema":"http://json-schema.org/draft-07/schema#","type":"integer"}"##, .UnsupportedProfile)
+}
+
+test "import_strict_follows_local_aliases_to_the_record_root" {
+    let schema = r##"{"$ref":"#/$defs/First","$defs":{"First":{"$ref":"#/$defs/T0"},"##
+    for i in 0..32 {
+        schema.push("\"T${i}\":{\"$$ref\":\"#/$$defs/T${i + 1}\"},")
+    }
+    schema.push(r#""T32":{"type":"object","properties":{"a":{"type":"boolean"}}}}}"#)
+    let desc = Description.from_json_schema(schema)?
+    assert desc.is_valid_json(r#"{"a":true}"#)
+    match (try desc.render(.LlmStrict)) {
+        .Ok(strict) => {
+            assert check_llm_strict_valid(strict)
+            assert strict.get("type")?.as_str() == .Some("object")
+        }
+        .Err(err) => std.r#test.fail_msg(err.issues[0].message),
+    }
+}
+
+test "import_unique_items_reports_full_pointer_at_depth_limit" {
+    let schema = r#"{"type":"array","uniqueItems":true,"items":{"type":"object"}}"#
+    let desc = Description.from_json_schema(schema)?
+    let input = r#"[{"nested":[[]]},{}]"#
+    assert (try desc.validate_json_with(input, Limits { max_depth: 4 })).is_ok()
+    match (try desc.validate_json_with(input, Limits { max_depth: 3 })) {
+        .Ok(_) => assert(false),
+        .Err(err) => {
+            assert err.truncated
+            assert err.issues.len() == 1
+            assert err.issues[0].code == .LimitExceeded
+            assert err.issues[0].path == "/0/nested/0"
+        }
+    }
+}
+
+test "import_aliases_check_target_before_each_sibling_constraint" {
+    let schema = r##"{
+        "$ref":"#/$defs/Short",
+        "minLength":6,
+        "$defs":{
+            "Short":{"$ref":"#/$defs/Mail","maxLength":8},
+            "Mail":{"type":["string","null"],"format":"email"}
+        }
+    }"##
+    let desc = Description.from_json_schema(schema)?
+    assert desc.is_valid_json("null")
+    assert desc.is_valid_json(r#""a@b.co""#)
+    let invalid = [r#""x""#, r#""a@b.c""#, r#""longer@example.com""#]
+    let codes: Vec<IssueCode> = [.Format, .MinLen, .MaxLen]
+    for i in 0..invalid.len() {
+        match (try desc.validate_json(invalid[i])) {
+            .Ok(_) => assert(false),
+            .Err(err) => {
+                assert err.issues.len() == 1
+                assert err.issues[0].code == codes[i]
+                assert err.issues[0].path == ""
+            }
+        }
+    }
+}
+
+test "import_keeps_annotations_of_a_nullable_branch" {
+    let schema = r##"{"type":"object","properties":{
+        "inner":{"anyOf":[{"type":"string","title":"T","description":"KEEP","deprecated":true,"readOnly":true,"writeOnly":true},{"type":"null"}]},
+        "both":{"title":"OUTER","deprecated":false,"readOnly":false,"writeOnly":false,"anyOf":[{"type":"null"},{"type":"integer","title":"INNER","description":"KEEP","deprecated":true,"readOnly":true,"writeOnly":true}]},
+        "link":{"anyOf":[{"$ref":"#/$defs/Name","description":"KEEP"},{"type":"null"}]},
+        "nested":{"anyOf":[{"title":"T","anyOf":[{"type":"boolean","title":"X","description":"KEEP"},{"type":"null"}]},{"type":"null"}]}
+    },"$defs":{"Name":{"type":"string"}}}"##
+    let first = Description.from_json_schema(schema)?
+    let again = Description.from_json_schema_value(first.render(.Draft2020_12)?)?
+    for d in [first, again] {
+        let props = d.render(.Draft2020_12)?.get("properties")?
+        let inner = props.get("inner")?
+        assert inner.get("title")?.as_str() == .Some("T")
+        assert inner.get("description")?.as_str() == .Some("KEEP")
+        for key in ["deprecated", "readOnly", "writeOnly"] { assert inner.get(key)?.as_bool() == .Some(true) }
+        let both = props.get("both")?
+        assert both.get("title")?.as_str() == .Some("OUTER")
+        assert both.get("description")?.as_str() == .Some("KEEP")
+        for key in ["deprecated", "readOnly", "writeOnly"] { assert both.get_view(key).is_none() }
+        assert props.get("link")?.get("description")?.as_str() == .Some("KEEP")
+        assert props.get("nested")?.get("title")?.as_str() == .Some("T")
+        assert props.get("nested")?.get("description")?.as_str() == .Some("KEEP")
+    }
+}
+
+test "import_keeps_examples" {
+    let schema = r#"{"type":"object","examples":[{}],"properties":{
+        "a":{"type":"string","examples":["x",1]},
+        "inner":{"anyOf":[{"type":"string","examples":["in"]},{"type":"null"}]},
+        "outer":{"examples":["out"],"anyOf":[{"type":"string","examples":["in"]},{"type":"null"}]}
+    }}"#
+    let first = Description.from_json_schema(schema)?
+    let again = Description.from_json_schema_value(first.render(.Draft2020_12)?)?
+    for d in [first, again] {
+        let root = d.render(.Draft2020_12)?
+        let props = root.get("properties")?
+        assert std.json.encode(root.get("examples")?) == "[{}]"
+        assert std.json.encode(props.get("a")?.get("examples")?) == r#"["x",1]"#
+        assert std.json.encode(props.get("inner")?.get("examples")?) == r#"["in"]"#
+        assert std.json.encode(props.get("outer")?.get("examples")?) == r#"["out"]"#
+    }
+    let .Err(err) = try Description.from_json_schema(r#"{"type":"string","examples":"x"}"#) else { assert(false); return }
+    assert err.issues[0].message == "examples must be an array"
+}
+
+test "import_keeps_annotations_of_a_nullable_branch_without_a_field" {
+    let branch = r#"{"anyOf":[{"type":"string","description":"KEEP"},{"type":"null"}]}"#
+    let schemas = [
+        branch,
+        "{\"type\":\"array\",\"items\":$branch}",
+        "{\"type\":\"object\",\"additionalProperties\":$branch}",
+        "{\"$$ref\":\"#/$$defs/A\",\"$$defs\":{\"A\":$branch}}",
+    ]
+    for schema in schemas {
+        let first = Description.from_json_schema(schema)?
+        let rendered = first.render(.Draft2020_12)?
+        assert std.json.encode(rendered).split("KEEP").len() == 2
+        let again = Description.from_json_schema_value(rendered)?
+        assert std.json.encode(again.render(.Draft2020_12)?).split("KEEP").len() == 2
+    }
+}
+
+test "import_does_not_repeat_annotations_that_a_definition_keeps" {
+    for branch in [
+        r#"{"type":"string","format":"email","description":"KEEP"}"#,
+        r#"{"enum":["a"],"description":"KEEP"}"#,
+        r#"{"type":"object","properties":{},"description":"KEEP"}"#,
+        r#"{"oneOf":[{"const":"a"},{"const":"b"}],"description":"KEEP"}"#,
+    ] {
+        for schema in [
+            "{\"type\":\"object\",\"properties\":{\"a\":{\"anyOf\":[$branch,{\"type\":\"null\"}]}}}",
+            "{\"type\":\"array\",\"items\":{\"anyOf\":[$branch,{\"type\":\"null\"}]}}",
+        ] {
+            let rendered = Description.from_json_schema(schema)?.render(.Draft2020_12)?
+            assert std.json.encode(rendered).split("KEEP").len() == 2
+        }
+    }
+}
+
+test "import_keeps_the_default_of_a_nullable_branch" {
+    let schema = r##"{"type":"object","properties":{
+        "text":{"anyOf":[{"type":"string","default":"x"},{"type":"null"}]},
+        "outer":{"default":null,"anyOf":[{"type":"null"},{"type":"string","default":"x"}]},
+        "mail":{"anyOf":[{"type":"string","format":"email","default":"a@b.co"},{"type":"null"}]},
+        "link":{"anyOf":[{"$ref":"#/$defs/Size","default":7},{"type":"null"}]},
+        "nested":{"anyOf":[{"anyOf":[{"type":"boolean","default":true},{"type":"null"}]},{"type":"null"}]},
+        "plain":{"anyOf":[{"type":"string"},{"type":"null"}]}
+    },"$defs":{"Size":{"type":"integer","minimum":9}}}"##
+    let first = Description.from_json_schema(schema)?
+    let again = Description.from_json_schema_value(first.render(.Draft2020_12)?)?
+    for d in [first, again] {
+        let props = d.render(.Draft2020_12)?.get("properties")?
+        for (key, want) in [("text", r#""x""#), ("outer", "null"), ("mail", r#""a@b.co""#), ("link", "7"), ("nested", "true")] {
+            assert std.json.encode(props.get(key)?.get("default")?) == want
+        }
+        assert props.get("plain")?.get_view("default").is_none()
+        // As with an outer default, a missing key stays missing, and a sent value is checked.
+        assert d.is_valid_json("{}")
+        assert !d.is_valid_json(r#"{"link":7}"#)
+    }
+}
+
+test "import_treats_the_default_of_a_nullable_branch_like_an_outer_one" {
+    // A default of another type is only a label in JSON Schema, wherever it is written.
+    let inner = Description.from_json_schema(r#"{"type":"object","properties":{"n":{"anyOf":[{"type":"integer","default":"x"},{"type":"null"}]}}}"#)?
+    let outer = Description.from_json_schema(r#"{"type":"object","properties":{"n":{"default":"x","anyOf":[{"type":"integer"},{"type":"null"}]}}}"#)?
+    assert inner == outer
+    assert inner.render(.Draft2020_12)? == outer.render(.Draft2020_12)?
+}
+
+test "an imported integer range must fit an i64 or a u64" {
+    for (limits, ok) in [
+        (r#""minimum":-9223372036854775808"#, true), (r#""minimum":-9223372036854775809"#, false),
+        (r#""exclusiveMinimum":-9223372036854775809"#, true), (r#""exclusiveMinimum":-9223372036854775810"#, false),
+        (r#""minimum":0,"maximum":18446744073709551615"#, true), (r#""minimum":0,"maximum":18446744073709551616"#, false),
+        (r#""minimum":0,"exclusiveMaximum":18446744073709551616"#, true), (r#""minimum":0,"exclusiveMaximum":18446744073709551617"#, false),
+        (r#""minimum":-1,"maximum":9223372036854775807"#, true), (r#""minimum":-1,"maximum":9223372036854775808"#, false),
+    ] {
+        let schema = "{\"type\":\"integer\",$limits}"
+        assert (try Description.from_json_schema(schema)).is_ok() == ok
+    }
+}

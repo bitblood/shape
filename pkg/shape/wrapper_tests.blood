@@ -1,0 +1,229 @@
+namespace shape_wrapper_tests
+
+@derive(shape.Schema)
+@shape.Schema(transparent)
+pub struct Handle {
+    @shape.Str(min_len: 2, max_len: 16, starts_with: "@")
+    priv text: str
+}
+
+@derive(shape.Schema)
+@shape.Schema(transparent)
+pub struct LongHandle {
+    @shape.Str(min_len: 4, max_len: 16, starts_with: "@")
+    priv text: str
+}
+
+@derive(shape.Schema)
+@shape.Schema(transparent)
+pub struct ShortHandle {
+    @shape.Str(min_len: 2, max_len: 3, starts_with: "@")
+    priv text: str
+}
+
+@derive(shape.Schema)
+pub struct Contacts {
+    @shape.Schema(alias: "user", rename: "a/b~c")
+    pub primary: LongHandle
+    pub short: ShortHandle
+    pub regular: Handle
+}
+
+test "wrapper types preserve independent constraints and canonical paths" {
+    let bad = r#"{"user":"@ab","short":"@abc","regular":"@abc"}"#
+    let .Err(err) = try shape.parse<Contacts>(bad) else { assert(false); return }
+    assert err.issues.len() == 2
+    assert err.issues[0].path == "/a~1b~0c"
+    assert err.issues[0].message == "Must contain at least 4 characters"
+    assert err.issues[1].path == "/short"
+    assert err.issues[1].message == "Must contain at most 3 characters"
+    let desc = shape.describe<Contacts>()?
+    let .Err(runtime) = try desc.validate_json(bad) else { assert(false); return }
+    assert runtime == err
+    let valid = r#"{"a/b~c":"@abc","short":"@ab","regular":"@a"}"#
+    let value = shape.parse<Contacts>(valid)?
+    assert desc.is_valid_json(valid)
+    assert std.json.encode(value) == valid
+    let type_bad = r#"{"user":"@abc","short":"@ab","regular":"@"}"#
+    let .Err(base) = try shape.parse<Contacts>(type_bad) else { assert(false); return }
+    assert base.issues.len() == 1
+    assert base.issues[0].path == "/regular"
+    assert base.issues[0].message == "Must contain at least 2 characters"
+}
+
+@derive(shape.Schema, Copy)
+@shape.Schema(transparent)
+pub struct Age {
+    @shape.Number(min: 18, lt: 100)
+    pub years: i8
+}
+
+@derive(shape.Schema, Copy)
+@shape.Schema(transparent)
+pub struct Price {
+    @shape.Decimal(gt: "0", multiple_of: "0.25")
+    pub amount: f64
+}
+
+@derive(shape.Schema, Copy)
+pub struct Order {
+    pub age: Age
+    pub price: Price
+}
+
+@budget(max_heap_allocs: 0)
+priv fn scalar_success() -> bool {
+    shape.is_valid(Order {age: Age { years: 18 }, price: Price { amount: 0.25 }})
+}
+
+test "integer and exact decimal wrappers agree across typed, described and imported models" {
+    assert scalar_success()
+    let desc = shape.describe<Order>()?
+    let schema = desc.render(.Draft2020_12)?
+    let age = schema.get("$$defs")?.get("shape_wrapper_tests.Age")?
+    assert age.get("minimum")?.as_u64() == .Some(18)
+    assert age.get("exclusiveMaximum")?.as_u64() == .Some(100)
+    let external = shape.Description.from_json_schema(std.json.encode(schema))?
+    for (raw, accepted) in [
+        (r#"{"age":18,"price":0.25}"#, true),
+        (r#"{"age":99,"price":0.5}"#, true),
+        (r#"{"age":17,"price":0.25}"#, false),
+        (r#"{"age":100,"price":0.25}"#, false),
+        (r#"{"age":18,"price":0.05}"#, false),
+        (r#"{"age":18,"price":0.23}"#, false),
+        (r#"{"age":18,"price":0}"#, false),
+    ] {
+        assert (try shape.parse<Order>(raw)).is_ok() == accepted
+        assert desc.is_valid_json(raw) == accepted
+        assert external.is_valid_json(raw) == accepted
+    }
+}
+
+@derive(shape.Schema)
+@shape.Schema(transparent)
+pub struct Tags {
+    @shape.List(unique_items: true, min_items: 2)
+    pub entries: Vec<str>
+}
+
+@derive(shape.Schema)
+@shape.Schema(transparent)
+pub struct Directory {
+    @shape.List(max_items: 2)
+    pub entries: Map<str, Handle>
+}
+
+@derive(shape.Schema)
+pub struct Group {
+    pub tags: Tags
+    pub members: Directory
+}
+
+test "uniqueness spends its budget once and map elements retain their constraints" {
+    let raw = r#"{"tags":["a","b"],"members":{"main":"@bob"}}"#
+    let _ = shape.parse_with<Group>(raw, shape.Limits { max_unique_comparisons: 2 })?
+    let .Err(limited) = try shape.parse_with<Group>(raw, shape.Limits { max_unique_comparisons: 1 }) else {
+        assert(false)
+        return
+    }
+    assert limited.issues[0].code == .LimitExceeded
+    assert limited.truncated
+    let bad = r#"{"tags":["a","a"],"members":{"a/b":"bad"}}"#
+    let .Err(err) = try shape.parse<Group>(bad) else { assert(false); return }
+    assert err.issues.len() == 2
+    assert err.issues[0].path == "/tags/1"
+    assert err.issues[0].code == .UniqueItems
+    assert err.issues[1].path == "/members/a~1b"
+    assert err.issues[1].code == .StartsWith
+    let counts = r#"{"tags":["a"],"members":{"a":"@a","b":"@b","c":"@c"}}"#
+    let .Err(size) = try shape.parse<Group>(counts) else { assert(false); return }
+    assert size.issues.len() == 2
+    assert size.issues[0].code == .MinItems
+    assert size.issues[1].code == .MaxItems
+    let desc = shape.describe<Group>()?
+    let .Err(runtime) = try desc.validate_json(counts) else { assert(false); return }
+    assert runtime == size
+}
+
+@derive(shape.Schema)
+pub struct Changes {
+    pub display: Option<LongHandle>
+    pub handle: std.FieldPatch<ShortHandle>
+}
+
+@derive(shape.Schema)
+pub struct WithDefault {
+    pub handle: LongHandle = LongHandle { text: "@me" }
+}
+
+test "only present options patches and default values run wrapper constraints" {
+    let _ = shape.parse<Changes>("{}")?
+    let _ = shape.parse<Changes>(r#"{"display":null,"handle":null}"#)?
+    let _ = shape.parse<Changes>(r#"{"display":"@αβγ","handle":"@αβ"}"#)?
+    let bad = r#"{"display":"@αβ","handle":"@αβγ"}"#
+    let .Err(err) = try shape.parse<Changes>(bad) else { assert(false); return }
+    assert err.issues.len() == 2
+    assert err.issues[0].path == "/display"
+    assert err.issues[0].code == .MinLen
+    assert err.issues[1].path == "/handle"
+    assert err.issues[1].code == .MaxLen
+    let .Err(d) = try shape.parse<WithDefault>("{}") else { assert(false); return }
+    assert d.issues[0].path == "/handle"
+    assert d.issues[0].code == .MinLen
+}
+
+@derive(shape.Schema)
+@shape.Schema(transparent)
+pub struct Mailbox {
+    @shape.Str(min_len: 10, max_len: 40)
+    pub address: shape.Email
+}
+
+pub fn work_mail(mail: Mailbox) -> bool { mail.address.value.ends_with("@example.org") }
+pub fn can_signup(input: Signup) -> bool { input.email.address.value != "guest@example.org" }
+
+@derive(shape.Schema)
+@shape.Schema(check: can_signup, message: "Guest signups are closed")
+pub struct Signup {
+    @shape.Schema(check: work_mail, message: "Use a work address")
+    pub email: Mailbox
+}
+
+test "format then text rules then field and parent checks" {
+    for (email, code, path) in [
+        ("x", shape.IssueCode.Format, "/email"),
+        ("a@b.org", .MinLen, "/email"),
+        ("member@other.org", .Custom, "/email"),
+        ("guest@example.org", .Custom, ""),
+    ] {
+        let raw = "{\"email\":\"${email}\"}"
+        let .Err(err) = try shape.parse<Signup>(raw) else { assert(false); return }
+        assert err.issues.len() == 1
+        assert err.issues[0].code == code
+        assert err.issues[0].path == path
+        if code == .Custom {
+            let expected = if path == "" { "Guest signups are closed" } else { "Use a work address" }
+            assert err.issues[0].message == expected
+        }
+    }
+    let _ = shape.parse<Signup>(r#"{"email":"member@example.org"}"#)?
+}
+
+test "tape_wrapper_aliases_and_lengths" (seed: u64, mut t: std.Tape) {
+    let n = t.uint_span(0, 20)
+    let user = ""
+    for i in 0..n { user = if i == 0 { "@" } else { "${user}a" } }
+    let key = if t.bool() { "user" } else { "a/b~c" }
+    let raw = "{\"${key}\":\"${user}\",\"short\":\"@ab\",\"regular\":\"@a\"}"
+    let parsed = try shape.parse<Contacts>(raw)
+    let value = std.json.decode<Contacts>(raw)?
+    let validated = try shape.Validate.validate(value)
+    assert parsed.is_ok() == (n >= 4 && n <= 16)
+    assert parsed.is_ok() == validated.is_ok()
+    if parsed is .Err(err) {
+        let .Err(separate) = validated else { assert(false); return }
+        assert err == separate
+    }
+    let desc = shape.describe<Contacts>()?
+    assert desc.is_valid_json(raw) == parsed.is_ok()
+}

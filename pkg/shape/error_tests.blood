@@ -1,0 +1,499 @@
+namespace shape
+
+// --- Errors, limits and context ---
+
+test "issue_code_json_round_trip" {
+    let codes: Vec<IssueCode> = [
+        .Decode,
+        .Missing,
+        .Min,
+        .Gt,
+        .Max,
+        .Lt,
+        .MultipleOf,
+        .Finite,
+        .MinLen,
+        .MaxLen,
+        .StartsWith,
+        .EndsWith,
+        .MinItems,
+        .MaxItems,
+        .UniqueItems,
+        .Format,
+        .Custom,
+        .InvalidLimits,
+        .LimitExceeded,
+        .UnsupportedProfile,
+    ]
+    let expected: Vec<str> = [
+        "\"decode\"",
+        "\"missing\"",
+        "\"min\"",
+        "\"gt\"",
+        "\"max\"",
+        "\"lt\"",
+        "\"multiple_of\"",
+        "\"finite\"",
+        "\"min_len\"",
+        "\"max_len\"",
+        "\"starts_with\"",
+        "\"ends_with\"",
+        "\"min_items\"",
+        "\"max_items\"",
+        "\"unique_items\"",
+        "\"format\"",
+        "\"custom\"",
+        "\"invalid_limits\"",
+        "\"limit_exceeded\"",
+        "\"unsupported_profile\"",
+    ]
+    assert(codes.len() == 20)
+    for i in 0..codes.len() {
+        let encoded = std.json.encode(codes[i])
+        assert(encoded == expected[i])
+        let decoded = std.json.decode<IssueCode>(encoded) catch {
+            std.json.Bad { .. } => {
+                assert(false)
+                IssueCode.Decode
+            }
+        }
+        assert(decoded == codes[i])
+    }
+}
+
+test "issue_and_error_json_omit_absent_fields" {
+    let minimal = Error.single("/username", .MinLen, "too short")
+    let raw = std.json.encode(minimal)
+    assert(!raw.contains("\"at\""))
+    assert(!raw.contains("\"field\""))
+    let round = std.json.decode<Error>(raw) catch {
+        std.json.Bad { .. } => {
+            assert(false)
+            Error.single("", .Decode, "fail")
+        }
+    }
+    assert(round == minimal)
+
+    let with_diag = Issue {
+        path: "",
+        code: .Missing,
+        message: "missing required field",
+        at: .Some(12),
+        field: .Some("email"),
+    }
+    let raw_diag = std.json.encode(with_diag)
+    assert(raw_diag.contains("\"at\":12"))
+    assert(raw_diag.contains("\"field\":\"email\""))
+    let round_diag = std.json.decode<Issue>(raw_diag) catch {
+        std.json.Bad { .. } => {
+            assert(false)
+            Issue { path: "", code: .Decode, message: "x" }
+        }
+    }
+    assert(round_diag == with_diag)
+}
+
+test "limits_validation_boundaries" {
+    assert((try Limits.validate(Limits.default())).is_ok())
+    assert((try Limits.validate(Limits { max_depth: 128 })).is_ok())
+
+    let bad_cases: Vec<Limits> = [
+        Limits { max_input_bytes: 0 },
+        Limits { max_depth: 0 },
+        Limits { max_depth: 129 },
+        Limits { max_issues: 0 },
+        Limits { max_path_bytes: 0 },
+        Limits { max_unique_comparisons: 0 },
+    ]
+    for i in 0..bad_cases.len() {
+        let res = try Limits.validate(bad_cases[i])
+        match res {
+            .Ok(_v) => assert(false),
+            .Err(err) => {
+                assert(err.issues.len() == 1)
+                assert(err.issues[0].path == "")
+                assert(err.issues[0].code == .InvalidLimits)
+                assert(!err.truncated)
+            }
+        }
+    }
+}
+
+test "rfc6901_pointer_escaping_and_empty_keys" {
+    let ctx = Context.new(Limits.default()) catch {
+        Error { .. } => {
+            assert(false)
+            return
+        }
+    }
+    assert(ctx.push_key("contacts"))
+    assert(ctx.push_key("a/b~c"))
+    assert(ctx.push_index(1))
+    assert(ctx.push_key("email"))
+    ctx.record(.Format, "bad email")
+    ctx.pop_segment()
+    ctx.pop_segment()
+    ctx.pop_segment()
+    ctx.pop_segment()
+
+    assert(ctx.push_key("m"))
+    assert(ctx.push_key(""))
+    ctx.record(.Custom, "empty key under m")
+    ctx.pop_segment()
+    ctx.pop_segment()
+
+    assert(ctx.push_key(""))
+    ctx.record(.Custom, "empty key at root")
+    ctx.pop_segment()
+
+    match (try ctx.finish()) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 3)
+            assert(err.issues[0].path == "/contacts/a~1b~0c/1/email")
+            assert(err.issues[1].path == "/m/")
+            assert(err.issues[2].path == "/")
+            assert(!err.truncated)
+        }
+    }
+}
+
+test "limit_boundaries_exact_cap_vs_cap_plus_one" {
+    // max_issues: exact cap -> truncated == false; cap + 1 -> truncated == true
+    let c1 = Context.new(Limits { max_issues: 2 }) catch {
+        Error { .. } => {
+            assert(false)
+            return
+        }
+    }
+    c1.record(.Min, "a")
+    c1.record(.Max, "b")
+    assert(!c1.stopped())
+    match (try c1.finish()) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 2)
+            assert(!err.truncated)
+        }
+    }
+
+    let c2 = Context.new(Limits { max_issues: 2 }) catch {
+        Error { .. } => {
+            assert(false)
+            return
+        }
+    }
+    c2.record(.Min, "a")
+    c2.record(.Max, "b")
+    c2.record(.Format, "c")
+    assert(c2.stopped())
+    match (try c2.finish()) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 2)
+            assert(err.truncated)
+        }
+    }
+
+    // max_depth: cap succeeds, cap + 1 records limit_exceeded at deepest fitting pointer
+    let c3 = Context.new(Limits { max_depth: 2 }) catch {
+        Error { .. } => {
+            assert(false)
+            return
+        }
+    }
+    assert(c3.enter_container())
+    assert(c3.push_key("a"))
+    assert(c3.enter_container())
+    assert(c3.push_key("b"))
+    assert(!c3.enter_container())
+    assert(c3.stopped())
+    match (try c3.finish()) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].code == .LimitExceeded)
+            assert(err.issues[0].path == "/a/b")
+            assert(err.truncated)
+        }
+    }
+
+    // max_path_bytes: "/a/b" is 4 bytes, pushing "c" (+2 = 6 > 5) stops at "/a/b"
+    let c4 = Context.new(Limits { max_path_bytes: 5 }) catch {
+        Error { .. } => {
+            assert(false)
+            return
+        }
+    }
+    assert(c4.push_key("a"))
+    assert(c4.push_key("b"))
+    assert(!c4.push_key("c"))
+    assert(c4.stopped())
+    match (try c4.finish()) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].code == .LimitExceeded)
+            assert(err.issues[0].path == "/a/b")
+            assert(err.truncated)
+        }
+    }
+
+    // max_unique_comparisons: cap succeeds, cap + 1 stops
+    let c5 = Context.new(Limits { max_unique_comparisons: 2 }) catch {
+        Error { .. } => {
+            assert(false)
+            return
+        }
+    }
+    assert(c5.push_key("tags"))
+    assert(c5.charge_comparison())
+    assert(c5.charge_comparison())
+    assert(!c5.charge_comparison())
+    assert(c5.stopped())
+    match (try c5.finish()) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].code == .LimitExceeded)
+            assert(err.issues[0].path == "/tags")
+            assert(err.truncated)
+        }
+    }
+}
+
+test "from_json_bad_maps_missing_and_respects_path_budget" {
+    let missing_bad = std.json.Bad {
+        at: 10,
+        field: .Some("email"),
+        expected: "str",
+        found: .Missing,
+    }
+    let e1 = Error.from_json_bad(missing_bad, 4096)
+    assert(e1.issues.len() == 1)
+    assert(e1.issues[0].path == "")
+    assert(e1.issues[0].code == .Missing)
+    assert(e1.issues[0].at == .Some(10))
+    assert(e1.issues[0].field == .Some("email"))
+
+    // Field too long for budget -> dropped to None
+    let e2 = Error.from_json_bad(missing_bad, 4)
+    assert(e2.issues[0].field == .None)
+
+    let syntax_bad = std.json.Bad {
+        at: 3,
+        field: .Some("age"),
+        expected: "u8",
+        found: .Str,
+    }
+    let e3 = Error.from_json_bad(syntax_bad, 4096)
+    assert(e3.issues[0].code == .Decode)
+    assert(e3.issues[0].path == "")
+    assert(e3.issues[0].at == .Some(3))
+    assert(e3.issues[0].field == .Some("age"))
+}
+
+test "context_overflow_beyond_16_segments" {
+    let ctx = Context.new(Limits.default()) catch {
+        Error { .. } => {
+            assert(false)
+            return
+        }
+    }
+    for i in 0..20 {
+        assert(ctx.push_index(i))
+    }
+    ctx.record(.Custom, "deep")
+    for _i in 0..20 {
+        ctx.pop_segment()
+    }
+    match (try ctx.finish()) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].path == "/0/1/2/3/4/5/6/7/8/9/10/11/12/13/14/15/16/17/18/19")
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_visit() -> bool {
+    let ctx = Context.new(Limits.default()) catch {
+        Error { .. } => return false
+    }
+    if !ctx.enter_container() {
+        return false
+    }
+    if !ctx.push_key("username") {
+        return false
+    }
+    ctx.pop_segment()
+    if !ctx.push_key("age") {
+        return false
+    }
+    ctx.pop_segment()
+    if !ctx.push_key("tags") {
+        return false
+    }
+    if !ctx.enter_container() {
+        return false
+    }
+    if !ctx.push_index(0) {
+        return false
+    }
+    ctx.pop_segment()
+    ctx.leave_container()
+    ctx.pop_segment()
+    ctx.leave_container()
+    (try ctx.finish()).is_ok()
+}
+
+test "shallow_valid_visit_allocates_zero_heap" {
+    assert(run_zero_alloc_visit())
+}
+
+test "tape_escaped_segment_len_matches_output" (seed: u64, mut t: std.Tape) {
+    let n = t.uint_span(0, 24)
+    let raw = std.bytes.Bytes.new()
+    for _i in 0..n {
+        let kind = t.pick(4)
+        if kind == 0 {
+            raw.push_byte(0x7e) // '~'
+        } else if kind == 1 {
+            raw.push_byte(0x2f) // '/'
+        } else if kind == 2 {
+            raw.push_byte(0x61) // 'a'
+        } else {
+            raw.push_byte(0x30) // '0'
+        }
+    }
+    let seg = raw.to_str() catch {
+        std.Malformed { .. } => "a"
+    }
+    let out = std.bytes.Bytes.new()
+    shape.internal.escape_pointer_segment(seg, mut out)
+    assert(out.len() == shape.internal.escaped_segment_len(seg))
+}
+
+// --- Messages ---
+
+@derive(Schema)
+pub struct MessageExample {
+    @Str(min_len: 3)
+    pub name: str
+    @Number(min: 18)
+    pub age: u8
+    @Decimal(multiple_of: "0.25")
+    pub price: f64
+    @List(min_items: 1)
+    pub tags: Vec<str>
+    pub email: Email
+}
+
+test "typed, described and imported models explain the same rules" {
+    let raw = r#"{"name":"Zo","age":17,"price":0.3,"tags":[],"email":"private-input"}"#
+    let .Err(typed) = try parse<MessageExample>(raw) else { assert(false); return }
+    assert typed.issues.len() == 5
+    assert typed.issues[0].message == "Must contain at least 3 characters"
+    assert typed.issues[1].message == "Must be greater than or equal to 18"
+    assert typed.issues[2].message == "Must be a multiple of 0.25"
+    assert typed.issues[3].message == "Must contain at least 1 item"
+    assert typed.issues[4].message == "Must be a valid email address"
+    assert !std.json.encode(typed).contains("private-input")
+    let desc = describe<MessageExample>()?
+    let .Err(dynamic) = try desc.validate_json(raw) else { assert(false); return }
+    assert dynamic == typed
+    let imported = Description.from_json_schema(std.json.encode(desc.render(.Draft2020_12)?))?
+    let .Err(external) = try imported.validate_json(raw) else { assert(false); return }
+    assert external == typed
+}
+
+test "JSON type errors describe the expected and received kinds without copying values" {
+    let desc = describe<MessageExample>()?
+    for (raw, message) in [
+        (r#"{"name":true}"#, "Expected a string, received a boolean"),
+        (r#"{"name":"Ada","age":"private-input"}"#, "Expected an integer, received a string"),
+        (r#"{"name":"Ada","age":256}"#, "Must be an integer between 0 and 255"),
+        (r#"{"name":"Ada","age":-1}"#, "Must be an integer between 0 and 255"),
+        ("{}", "This field is required"),
+    ] {
+        let .Err(typed) = try parse<MessageExample>(raw) else { assert(false); return }
+        assert typed.issues[0].message == message
+        let .Err(dynamic) = try desc.validate_json(raw) else { assert(false); return }
+        assert dynamic.issues[0].message == message
+    }
+}
+
+test "character and collection limits use the right units and quotes" {
+    let ctx = Context.new(Limits.default())?
+    shape.internal.check_str_max_len("éé", 1, mut ctx)
+    shape.internal.check_str_min_len("", 1, mut ctx)
+    shape.internal.check_items_max(3, 2, mut ctx)
+    shape.internal.check_items_min(1, 2, mut ctx)
+    shape.internal.check_str_starts_with("x", "P-", mut ctx)
+    shape.internal.check_str_ends_with("x", ".com", mut ctx)
+    let .Err(err) = try ctx.finish() else { assert(false); return }
+    assert err.issues[0].message == "Must contain at most 1 character"
+    assert err.issues[1].message == "Must contain at least 1 character"
+    assert err.issues[2].message == "Must contain at most 2 items"
+    assert err.issues[3].message == "Must contain at least 2 items"
+    assert err.issues[4].message == r#"Must start with "P-""#
+    assert err.issues[5].message == r#"Must end with ".com""#
+}
+
+test "numeric messages retain signs, precision and inclusive or exclusive boundaries" {
+    let ctx = Context.new(Limits.default())?
+    shape.internal.check_i64_spec(-5, shape.internal.IntRange { has_gt: true, gt: -5 }, mut ctx)
+    shape.internal.check_u64_spec(std.u64.MAX, shape.internal.UintRange { has_max: true, max: std.u64.MAX - 1 }, mut ctx)
+    let most = shape.internal.parse_exact_decimal("0.12345678901234567890123456789012345678")?
+    shape.internal.check_f64_spec(1.0, shape.internal.FloatRange { lt: shape.internal.FloatBound { set: true, neg: most.val.neg, hi: most.val.hi, lo: most.val.lo, exp: most.val.exp } }, mut ctx)
+    shape.internal.check_u64_spec(4, shape.internal.UintRange { has_mul: true, mul: 3 }, mut ctx)
+    let .Err(err) = try ctx.finish() else { assert(false); return }
+    assert err.issues[0].message == "Must be greater than -5"
+    assert err.issues[1].message == "Must be less than or equal to 18446744073709551614"
+    assert err.issues[2].message == "Must be less than 0.12345678901234567890123456789012345678"
+    assert err.issues[3].message == "Must be a multiple of 3"
+}
+
+test "small enums list the choices while large enums keep errors short" {
+    let schema = Description.from_json_schema(r#"{"type":"string","enum":["new","done"]}"#)?
+    let .Err(err) = try schema.validate_json(r#""private-input""#) else { assert(false); return }
+    assert err.issues[0].message == r#"Must be one of "new", "done""#
+    let large = Model.r#enum("Status").variant("a", []).variant("b", []).variant("c", [])
+        .variant("d", []).variant("e", []).variant("f", []).build()?
+    let .Err(many) = try large.validate_json(r#""private-input""#) else { assert(false); return }
+    assert many.issues[0].message == "Must be one of the allowed values"
+}
+
+test "exact numeric messages handle normalization, exponents and negative fractions" {
+    for (literal, text) in [
+        ("0.00", "0"), ("-1.2300", "-1.23"), ("-0.01", "-0.01"),
+        ("12e2", "1200"), ("1e-300", "1e-300"), ("1e300", "1e300"),
+    ] {
+        let n = shape.internal.parse_exact_decimal(literal)?
+        assert decimal_text(n.val) == text
+    }
+    let model = Model.record("Example").field(Field.f64("amount").gt_exact("-1.25")).build()?
+    let .Err(err) = try model.validate_json(r#"{"amount":-2}"#) else { assert(false); return }
+    assert err.issues[0].message == "Must be greater than -1.25"
+}
+
+test "decoder messages ignore private codec text and keep byte offsets" {
+    let bad = std.json.Bad { at: 4, expected: "private-codec-text", found: .Str }
+    let err = Error.from_json_bad(bad, 4096)
+    assert err.issues[0].message == "The JSON value does not match the expected format"
+    assert err.issues[0].at == .Some(4)
+    let .Err(missing) = try parse<MessageExample>("") else { assert(false); return }
+    assert missing.issues[0].message == "Unexpected end of JSON input"
+    let .Err(duplicate) = try parse<MessageExample>(r#"{"age":1,"age":1}"#) else { assert(false); return }
+    assert duplicate.issues[0].message == "Provide each field only once"
+}
+
+test "one-byte limits use the singular in both validation paths" {
+    let limits = Limits { max_input_bytes: 1 }
+    let desc = describe<MessageExample>()?
+    let .Err(typed) = try parse_with<MessageExample>("{}", limits) else { assert(false); return }
+    let .Err(dynamic) = try desc.validate_json_with("{}", limits) else { assert(false); return }
+    assert typed.issues[0].message == "Input must contain at most 1 byte"
+    assert typed == dynamic
+}

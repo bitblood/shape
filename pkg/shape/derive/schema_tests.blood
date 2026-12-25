@@ -1,0 +1,702 @@
+namespace shape
+
+// --- shape.Schema ---
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+priv struct BaselineAddr {
+    street_name: str
+    zip_code: str
+}
+
+@derive(Schema, Eq)
+@Schema(rename_all: "camelCase", deny_unknown_fields)
+priv struct SchemaAddr {
+    @Str(min_len: 1)
+    street_name: str
+    @Str(min_len: 3, max_len: 10)
+    zip_code: str
+}
+
+@derive(Schema, Eq)
+@Schema(transparent, format: "e164-phone", check: is_schema_e164)
+priv struct SchemaPhone {
+    value: str
+}
+
+priv fn is_schema_e164(p: SchemaPhone) -> bool {
+    p.value.starts_with("+") && p.value.len() >= 8
+}
+
+@derive(Schema, Eq)
+@Schema(rename_all: "camelCase", deny_unknown_fields)
+priv struct UserPatch {
+    @Str(min_len: 1)
+    @Schema(alias: "user_id")
+    id: str
+
+    @Str(min_len: 3, max_len: 16)
+    display_name: std.FieldPatch<str>
+
+    email: std.FieldPatch<Email>
+    phone: std.FieldPatch<SchemaPhone>
+
+    @Schema(omit_empty)
+    note: Option<str>
+}
+
+@derive(Copy, Schema, Eq)
+priv struct AllPatch {
+    @Number(min: 10)
+    score: std.FieldPatch<u8>
+}
+
+@derive(Copy, Schema, Eq)
+priv struct DefaultChecked {
+    @Number(min: 10)
+    count: u8 = 5
+}
+
+@derive(Schema, Eq)
+priv struct SchemaTree {
+    @Str(min_len: 1)
+    label: str
+    children: Vec<SchemaTree> = []
+}
+
+test "ordinary_schema_matches_std_json_baseline" {
+    let raw = "{\"streetName\":\"Main\",\"zipCode\":\"1000\"}"
+    let b = std.json.decode<BaselineAddr>(raw) catch {
+        std.json.Bad { .. } => {
+            assert(false)
+            BaselineAddr { street_name: "", zip_code: "" }
+        }
+    }
+    let s = parse<SchemaAddr>(raw) catch {
+        Error { .. } => {
+            assert(false)
+            SchemaAddr { street_name: "", zip_code: "" }
+        }
+    }
+    assert(s.street_name == b.street_name)
+    assert(s.zip_code == b.zip_code)
+    assert(std.json.encode(s) == std.json.encode(b))
+    assert(Core.check(s))
+    assert(Validate.check(s))
+    assert(is_valid(s))
+
+    let bad = SchemaAddr { street_name: "", zip_code: "1" }
+    assert(!Core.check(bad))
+    assert(!Validate.check(bad))
+    assert(!is_valid(bad))
+
+    // Unknown field rejected identically
+    assert((try std.json.decode<SchemaAddr>("{\"streetName\":\"Main\",\"zipCode\":\"1000\",\"extra\":1}")).is_err())
+}
+
+test "field_patch_exhaustive_3_state_round_trip_and_validation" {
+    // 1. All-unchanged record encodes to "{}" and decodes back to .Unchanged
+    let empty_p = parse<AllPatch>("{}") catch {
+        Error { .. } => {
+            assert(false)
+            AllPatch { score: .Clear }
+        }
+    }
+    assert(empty_p.score == .Unchanged)
+    assert(std.json.encode(empty_p) == "{}")
+    let empty_rt = parse<AllPatch>(std.json.encode(empty_p)) catch {
+        Error { .. } => {
+            assert(false)
+            AllPatch { score: .Clear }
+        }
+    }
+    assert(empty_rt == empty_p)
+
+    // 2. Explicit null decodes to .Clear, encodes to {"score":null}, survives round-trip, skips validator
+    let clear_p = parse<AllPatch>("{\"score\":null}") catch {
+        Error { .. } => {
+            assert(false)
+            AllPatch { score: .Unchanged }
+        }
+    }
+    assert(clear_p.score == .Clear)
+    assert(std.json.encode(clear_p) == "{\"score\":null}")
+    let clear_rt = parse<AllPatch>(std.json.encode(clear_p)) catch {
+        Error { .. } => {
+            assert(false)
+            AllPatch { score: .Unchanged }
+        }
+    }
+    assert(clear_rt == clear_p)
+
+    // 3. Valid .Set survives decode -> encode -> decode
+    let set_p = parse<AllPatch>("{\"score\":42}") catch {
+        Error { .. } => {
+            assert(false)
+            AllPatch { score: .Unchanged }
+        }
+    }
+    assert(set_p.score == .Set { value: 42 })
+    assert(std.json.encode(set_p) == "{\"score\":42}")
+    let set_rt = parse<AllPatch>(std.json.encode(set_p)) catch {
+        Error { .. } => {
+            assert(false)
+            AllPatch { score: .Unchanged }
+        }
+    }
+    assert(set_rt == set_p)
+
+    // 4. Invalid .Set fails validation (not decode)
+    match (try parse<AllPatch>("{\"score\":5}")) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].path == "/score")
+            assert(err.issues[0].code == .Min)
+        }
+    }
+
+    // 5. Mixed record: alias, rename_all, omit_empty, FieldPatch<Email>, FieldPatch<SchemaPhone>
+    let mixed_raw = "{\"user_id\":\"u1\",\"displayName\":\"Ada\",\"email\":null,\"phone\":\"+38640123456\"}"
+    let mixed = parse<UserPatch>(mixed_raw) catch {
+        Error { .. } => {
+            assert(false)
+            UserPatch {
+                id: "",
+                display_name: .Unchanged,
+                email: .Unchanged,
+                phone: .Unchanged,
+                note: .None,
+            }
+        }
+    }
+    assert(mixed.id == "u1")
+    assert(mixed.display_name == .Set { value: "Ada" })
+    assert(mixed.email == .Clear)
+    assert(mixed.phone == .Set { value: SchemaPhone { value: "+38640123456" } })
+    assert(mixed.note == .None)
+    let encoded = std.json.encode(mixed)
+    assert(encoded == "{\"id\":\"u1\",\"displayName\":\"Ada\",\"email\":null,\"phone\":\"+38640123456\"}")
+    let rt = parse<UserPatch>(encoded) catch {
+        Error { .. } => {
+            assert(false)
+            mixed.clone()
+        }
+    }
+    assert(rt == mixed)
+
+    // 6. Duplicate canonical + alias collision rejected
+    assert((try std.json.decode<UserPatch>("{\"id\":\"1\",\"user_id\":\"2\"}")).is_err())
+    // 7. Unknown field rejected
+    assert((try std.json.decode<UserPatch>("{\"id\":\"1\",\"bogus\":true}")).is_err())
+    // 8. Missing required field -> Missing
+    match (try parse<UserPatch>("{}")) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].code == .Missing)
+            assert(err.issues[0].field == .Some("id"))
+        }
+    }
+}
+
+test "populated_defaults_are_validated_and_recursive_schema_works" {
+    // Default count = 5 violates min: 10 during shape.parse
+    match (try parse<DefaultChecked>("{}")) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].path == "/count")
+            assert(err.issues[0].code == .Min)
+        }
+    }
+
+    // Recursive SchemaTree works for parse, encode, validate, describe, Draft & LlmStrict
+    let raw = "{\"label\":\"root\",\"children\":[{\"label\":\"leaf\",\"children\":[]}]}"
+    let tree = parse<SchemaTree>(raw) catch {
+        Error { .. } => {
+            assert(false)
+            SchemaTree { label: "", children: [] }
+        }
+    }
+    assert(std.json.encode(tree) == raw)
+    let s1 = json_schema<SchemaTree>() catch {
+        Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+    assert(std.json.encode(s1).contains("\"$$ref\":\"#\""))
+    let s2 = json_schema_with<SchemaTree>(.LlmStrict) catch {
+        Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+    assert(std.json.encode(s2).contains("\"$$ref\":\"#\""))
+}
+
+// --- shape.Validate ---
+
+@derive(std.Json)
+priv struct ManualPin {
+    code: str
+}
+
+impl Validate for ManualPin {
+    fn validate_into(x: ManualPin, mut ctx: Context) {
+        if x.code.len() != 4 {
+            ctx.record(.Custom, "pin must be 4 chars")
+        }
+    }
+    fn validate(x: ManualPin) fails { Error } {
+        validate_with(x, Limits.default())?
+    }
+    fn check(x: ManualPin) -> bool {
+        x.code.len() == 4
+    }
+}
+
+impl Describe for ManualPin {
+    fn describe_ref(mut _g: GraphBuilder) -> TypeRef { .Str }
+}
+
+priv fn is_corp_email(e: Email) -> bool {
+    e.value.ends_with("@corp.example")
+}
+
+priv fn is_e164_phone(p: ValPhone) -> bool {
+    p.value.starts_with("+") && p.value.len() >= 8
+}
+
+@derive(Schema)
+@Schema(transparent, format: "e164-phone", check: is_e164_phone)
+priv struct ValPhone {
+    value: str
+}
+
+@derive(Schema)
+@Schema(transparent, check: WorkValEmail.is_corp)
+priv struct WorkValEmail {
+    @Str(max_len: 32)
+    value: Email
+}
+
+priv fn WorkValEmail.is_corp(w: WorkValEmail) -> bool {
+    w.value.value.ends_with("@corp.example")
+}
+
+@derive(Schema)
+@Schema(check: ValRecord.is_ok, message: "username cannot match email")
+priv struct ValRecord {
+    @Str(min_len: 3, max_len: 16)
+    username: str
+
+    @Number(min: 18, max: 120)
+    age: u8
+
+    @Str(max_len: 32)
+    @Schema(check: is_corp_email, message: "must be corp email")
+    email: Email
+
+    phone: Option<ValPhone>
+    pin: ManualPin
+    tags: Vec<str>
+}
+
+priv fn ValRecord.is_ok(r: ValRecord) -> bool {
+    r.username != r.email.value
+}
+
+@derive(Copy, Schema)
+priv enum ExtAction {
+    Ping,
+    Move {
+        @Number(min: 1)
+        steps: u8
+    },
+}
+
+@derive(Schema)
+@Schema(tag: "type")
+priv enum TagAction {
+    Idle,
+    Run {
+        @Str(min_len: 1)
+        cmd: str
+    },
+}
+
+@derive(Schema)
+priv struct ValNode {
+    @Str(min_len: 1)
+    name: str
+    children: Vec<ValNode> = []
+}
+
+@derive(Schema)
+priv struct ValPatch {
+    @Str(min_len: 3)
+    nick: std.FieldPatch<str>
+}
+
+@derive(Schema)
+priv struct FastScalar {
+    @Str(min_len: 3, max_len: 32)
+    name: str
+    @Number(min: 18, max: 120, multiple_of: 2)
+    age: u8
+    @Decimal(min: "0.0", max: "1.0", multiple_of: "0.1")
+    ratio: f64
+}
+
+test "derive_validate_ordering_siblings_and_manual_impl" {
+    // 1. Invalid email suppresses field max_len and field check, and suppresses model check
+    let bad_email = ValRecord {
+        username: "ab",
+        age: 17,
+        email: Email { value: "not-an-email-at-all-exceeding-32-characters-easily" },
+        phone: .Some(ValPhone { value: "123" }),
+        pin: ManualPin { code: "12" },
+        tags: [],
+    }
+    match (try Validate.validate(bad_email)) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 5)
+            assert(err.issues[0].path == "/username")
+            assert(err.issues[0].code == .MinLen)
+            assert(err.issues[1].path == "/age")
+            assert(err.issues[1].code == .Min)
+            assert(err.issues[2].path == "/email")
+            assert(err.issues[2].code == .Format)
+            assert(err.issues[3].path == "/phone")
+            assert(err.issues[3].code == .Format)
+            assert(err.issues[4].path == "/pin")
+            assert(err.issues[4].code == .Custom)
+        }
+    }
+
+    // 2. Valid email exceeding max_len emits MaxLen and suppresses is_corp_email check
+    let long_email = ValRecord {
+        username: "ada",
+        age: 30,
+        email: Email { value: "very.long.local.part.here@other.example.com" },
+        phone: .None,
+        pin: ManualPin { code: "1234" },
+        tags: [],
+    }
+    match (try Validate.validate(long_email)) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].path == "/email")
+            assert(err.issues[0].code == .MaxLen)
+        }
+    }
+
+    // 3. Valid email within max_len failing is_corp_email emits Custom with custom message
+    let non_corp = ValRecord {
+        username: "ada",
+        age: 30,
+        email: Email { value: "ada@other.example" },
+        phone: .None,
+        pin: ManualPin { code: "1234" },
+        tags: [],
+    }
+    match (try Validate.validate(non_corp)) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].path == "/email")
+            assert(err.issues[0].code == .Custom)
+            assert(err.issues[0].message == "must be corp email")
+        }
+    }
+
+    // 4. All fields valid, model check fails
+    let same = ValRecord {
+        username: "a@corp.example",
+        age: 30,
+        email: Email { value: "a@corp.example" },
+        phone: .Some(ValPhone { value: "+38640123456" }),
+        pin: ManualPin { code: "1234" },
+        tags: [],
+    }
+    assert(!Validate.check(same))
+    assert(!is_valid(same))
+    match (try Validate.validate(same)) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].path == "")
+            assert(err.issues[0].code == .Custom)
+            assert(err.issues[0].message == "username cannot match email")
+        }
+    }
+
+    // 5. Completely valid record
+    let ok = ValRecord {
+        username: "ada",
+        age: 30,
+        email: Email { value: "ada@corp.example" },
+        phone: .Some(ValPhone { value: "+38640123456" }),
+        pin: ManualPin { code: "1234" },
+        tags: [],
+    }
+    assert(Validate.check(ok))
+    assert(is_valid(ok))
+}
+
+test "derive_validate_enums_recursion_patch_and_work_email" {
+    // External payload variant path: /Move/steps
+    let e_bad = ExtAction.Move { steps: 0 }
+    match (try Validate.validate(e_bad)) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].path == "/Move/steps")
+            assert(err.issues[0].code == .Min)
+        }
+    }
+    assert(is_valid(ExtAction.Ping))
+
+    // Internal tagged payload variant path: /cmd (no synthetic variant segment)
+    let t_bad = TagAction.Run { cmd: "" }
+    match (try Validate.validate(t_bad)) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].path == "/cmd")
+            assert(err.issues[0].code == .MinLen)
+        }
+    }
+    assert(is_valid(TagAction.Idle))
+
+    // Recursive Vec<ValNode>
+    let tree = ValNode {
+        name: "root",
+        children: [ValNode { name: "", children: [] }],
+    }
+    match (try Validate.validate(tree)) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].path == "/children/0/name")
+            assert(err.issues[0].code == .MinLen)
+        }
+    }
+
+    // FieldPatch skips Unchanged/Clear, validates Set
+    assert(is_valid(ValPatch { nick: .Unchanged }))
+    assert(is_valid(ValPatch { nick: .Clear }))
+    assert(is_valid(ValPatch { nick: .Set { value: "ada" } }))
+    match (try Validate.validate(ValPatch { nick: .Set { value: "ab" } })) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].path == "/nick")
+            assert(err.issues[0].code == .MinLen)
+        }
+    }
+
+    // Transparent wrapper around built-in Email
+    assert(is_valid(WorkValEmail { value: Email { value: "ada@corp.example" } }))
+    match (try Validate.validate(WorkValEmail { value: Email { value: "bad" } })) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].path == "")
+            assert(err.issues[0].code == .Format)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_derived_validate() -> bool {
+    let rec = FastScalar { name: "alice", age: 30, ratio: 0.3 }
+    is_valid(rec)
+}
+
+test "derived_shallow_scalar_validate_allocates_zero_heap" {
+    assert(run_zero_alloc_derived_validate())
+}
+
+// --- shape.Describe ---
+
+priv fn is_desc_phone(p: DescPhone) -> bool { p.value.starts_with("+") }
+
+@derive(Schema)
+@Schema(transparent, format: "e164-phone", check: is_desc_phone, title: "Phone")
+priv struct DescPhone {
+    value: str
+}
+
+@derive(Schema)
+@Schema(transparent)
+priv struct DescWorkEmail {
+    @Str(max_len: 120)
+    value: Email
+}
+
+/// A contact record with doc comments.
+@derive(Schema)
+@Schema(title: "Contact", deny_unknown_fields)
+priv struct DescContact {
+    /// Doc comment for username.
+    @Str(min_len: 3, max_len: 32)
+    username: str
+
+    /// Age in whole years.
+    @Number(min: 18, max: 120)
+    age: u8 = 21
+
+    @Str(max_len: 120)
+    @Schema(alias: "mail")
+    email: Email
+
+    @Str(max_len: 120)
+    backup_email: Option<Email>
+
+    work_email: DescWorkEmail
+    phone: Option<DescPhone>
+
+    @Schema(read_only)
+    id: str = "init"
+}
+
+@derive(Copy, Schema)
+@Schema(tag: "type", deny_unknown_fields)
+priv enum DescEvent {
+    Ping,
+    Click {
+        x: i32
+        y: i32
+    },
+}
+
+@derive(Schema)
+priv struct DescNode {
+    name: str
+    children: Vec<DescNode>
+}
+
+test "derive_describe_metadata_constraints_and_defaults" {
+    let d = describe<DescContact>() catch {
+        Error { .. } => {
+            assert(false)
+            return
+        }
+    }
+    let .Some(root_ts) = d.find_def("shape.DescContact") else {
+        assert(false)
+        return
+    }
+    assert(root_ts.metadata.title == .Some("Contact"))
+    match root_ts.kind {
+        .Record { fields, deny_unknown_fields } => {
+            assert(deny_unknown_fields)
+            assert(fields.len() == 7)
+            // username: doc comment preserved, min_len/max_len
+            assert(fields[0].name == "username")
+            assert(fields[0].constraints.min_len == .Some(3))
+            assert(fields[0].constraints.max_len == .Some(32))
+            assert(fields[0].metadata.description.is_some())
+            // age: doc comment is the description, literal default 21
+            assert(fields[1].metadata.description == .Some("Age in whole years."))
+            assert(fields[1].presence == .Defaulted)
+            assert(fields[1].default_value == .Literal { value: .Number { value: std.json.Number { text: "21" } } })
+            // email: alias + max_len
+            assert(fields[2].alias == .Some("mail"))
+            assert(fields[2].constraints.max_len == .Some(120))
+            // backup_email: optional nullable
+            assert(fields[3].ty is .Nullable { .. })
+            assert(fields[3].presence == .Optional)
+            // id: read_only
+            assert(fields[6].metadata.read_only)
+        }
+        _ => assert(false),
+    }
+
+    // Byte-identical JSON between describe().render() and json_schema_with()
+    let d_draft = d.render(.Draft2020_12) catch {
+        Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+    let j_draft = json_schema<DescContact>() catch {
+        Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+    let raw_draft = std.json.encode(d_draft)
+    assert(raw_draft == std.json.encode(j_draft))
+    assert(raw_draft.contains("\"$$ref\":\"#/$$defs/shape.Email\",\"maxLength\":120"))
+    assert(raw_draft.contains("\"format\":\"e164-phone\""))
+
+    let d_strict = d.render(.LlmStrict) catch {
+        Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+    let j_strict = json_schema_with<DescContact>(.LlmStrict) catch {
+        Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+    assert(std.json.encode(d_strict) == std.json.encode(j_strict))
+}
+
+test "derive_describe_tagged_enum_and_recursive_node" {
+    let ev_schema = json_schema<DescEvent>() catch {
+        Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+    let ev_raw = std.json.encode(ev_schema)
+    assert(ev_raw.contains("\"oneOf\""))
+    assert(ev_raw.contains("\"const\":\"Ping\""))
+    assert(ev_raw.contains("\"const\":\"Click\""))
+
+    let node_draft = json_schema<DescNode>() catch {
+        Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+    assert(std.json.encode(node_draft).contains("\"$$ref\":\"#\""))
+
+    let node_strict = json_schema_with<DescNode>(.LlmStrict) catch {
+        Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+    assert(std.json.encode(node_strict).contains("\"$$ref\":\"#\""))
+}
+
+@derive(Copy, Schema)
+priv struct DescOmitted {
+    @Schema(omit_empty) left_out: Option<u8>
+    written_as_null: Option<u8>
+}
+
+// Both keys may be missing, but only one of them is left out when the value is written.
+test "a description says which empty values are left out" {
+    assert std.json.encode(DescOmitted { left_out: .None, written_as_null: .None }) == r#"{"written_as_null":null}"#
+    let derived = describe<DescOmitted>()?
+    let built = Model.record("app.Omitted")
+        .field(Field.u8("left_out").omit_empty().optional())
+        .field(Field.u8("written_as_null").optional())
+        .build()?
+    for d in [derived, built] {
+        let .Record { fields, .. } = d.defs[0].kind else { assert false; return }
+        assert fields[0].omit_empty && fields[0].presence == .Optional
+        assert !fields[1].omit_empty && fields[1].presence == .Optional
+    }
+}

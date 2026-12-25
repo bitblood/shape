@@ -1,0 +1,1182 @@
+namespace shape
+
+// --- Generators for the rule annotations ---
+
+// Generators for the rule annotations. A slot is a field's position in declaration
+// order, counted across all enum variants. `parse_target` numbers fields the same way.
+
+// What a field is checked against: the options of a rule annotation, or a third-party type.
+priv enum SlotCheck {
+    Rule { rule: RuleKind, bounds: ParsedBounds }
+    ThirdParty { custom: CustomField, uses: ThirdPartyUses, self_ty: std.meta.Ty }
+}
+
+priv struct SlotRule {
+    slot: u64
+    name: str
+    carrier: FieldCarrier
+    kind: TargetKind
+    // Set when the rule applies to each item of the collection in the field.
+    item: Option<ItemTarget>
+    check: SlotCheck
+}
+
+// Read the rules on `fields`. `None` marks a field this annotation does not check.
+priv fn read_slot_rules(
+    s: std.meta.Schema,
+    rule: RuleKind,
+    fields: Vec<std.meta.Field>,
+    first_slot: u64,
+    allow_patch: bool,
+) -> Vec<Option<SlotRule>> fails { std.meta.Refused } {
+    let out: Vec<Option<SlotRule>> = []
+    for i in 0..fields.len() {
+        let f = fields[i]
+        if f.attrs.len() == 0 {
+            out.push(.None)
+            continue
+        }
+        let (carrier, inner) = unwrap_field_carrier(s, f.ty, allow_patch, f.name)?
+        let (kind, ord) = classify_unwrapped_ty(s, inner, f.name)?
+        // `@shape.List` is about the collection. Every other rule is about its items.
+        let item: Option<ItemTarget> = if rule == .List { .None } else { item_target(s, inner, kind, f.name)? }
+        let checked = match item { .Some(it) => it.kind, .None => kind }
+        if item.is_some() && (checked == .Vec || checked == .Map) {
+            fail std.meta.Refused {
+                field: f.name.clone(),
+                reason: "${rule_name(rule)} reaches only one collection level; move the inner collection to a `transparent` type and put the rule on its field",
+            }
+        }
+        let bounds = parse_rule(rule, f.attrs, checked, ord, f.name)?
+        if rule == .List {
+            if item_target(s, inner, kind, f.name)? is .Some(each) { refuse_empty_list_rule(bounds.list, each, f.name)? }
+        }
+        out.push(.Some(SlotRule { slot: first_slot + i, name: f.name.clone(), carrier, kind, item, check: .Rule { rule, bounds } }))
+    }
+    out
+}
+
+priv fn refuse_misplaced(rule: RuleKind, attrs: Vec<std.meta.AttrArg>, loc: str) fails { std.meta.Refused } {
+    if attrs.len() > 0 {
+        fail std.meta.Refused {
+            field: loc.clone(),
+            reason: "${rule_name(rule)} goes on a field; move it to the field it checks",
+        }
+    }
+}
+
+// Run `body` only when the field holds a value, which `body` reads as the local `bind`.
+priv fn when_present(
+    mut b: std.meta.Builder,
+    option_enum: std.meta.Def,
+    patch_enum: std.meta.Def,
+    carrier: FieldCarrier,
+    field: std.meta.Expr,
+    bind: str,
+    body: std.meta.Expr,
+) -> std.meta.Expr {
+    let (ty, variant) = match carrier {
+        .Plain => return body,
+        .Option => (option_enum, "Some"),
+        .FieldPatch => (patch_enum, "Set"),
+    }
+    let present = std.meta.push_pat(mut b, .Variant {
+        ty,
+        variant,
+        fields: [std.meta.PatField { name: "value", pat: std.meta.bind_pat(mut b, bind) }],
+    })
+    let absent = std.meta.wild_pat(mut b)
+    let nothing = std.meta.unit(mut b)
+    std.meta.match_expr(mut b, field, [
+        std.meta.arm(mut b, present, body),
+        std.meta.arm(mut b, absent, nothing),
+    ])
+}
+
+// First definitions in every annotation's `uses:` list. The check helpers follow.
+priv const USE_OPTION: u64 = 0
+priv const USE_PATCH: u64 = 1
+priv const USE_NO_CONSTRAINTS: u64 = 2
+priv const USE_CONSTRAINTS: u64 = 3
+priv const USE_OPTIONS: u64 = 4
+priv const USE_VEC_ITEM: u64 = 5
+priv const USE_MAP_ITEM: u64 = 6
+priv const USE_CHECKS: u64 = 7
+
+// Definitions that every generated check can name.
+@derive(Copy)
+priv struct CheckUses {
+    option_enum: std.meta.Def
+    patch_enum: std.meta.Def
+    vec_item: std.meta.Def
+    map_item: std.meta.Def
+    no_constraints: std.meta.Def
+}
+
+// Parameters of the generated function that a check is written into.
+@derive(Copy)
+priv struct CheckArgs {
+    model: std.meta.Expr
+    slot: std.meta.Expr
+    // `index` and `key` name the item, so only `validate_item` reads them.
+    index: std.meta.Expr
+    key: std.meta.Expr
+    ctx: std.meta.Expr
+}
+
+priv fn mk_value_check(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    check: SlotCheck,
+    kind: TargetKind,
+    value: std.meta.Expr,
+    args: CheckArgs,
+) -> std.meta.Expr {
+    let ctx = args.ctx
+    let checks: Vec<std.meta.Expr> = []
+    match check {
+        .ThirdParty { custom, uses, self_ty } => {
+            let plain = std.meta.field_expr(mut b, value, custom.value)
+            return mk_rules_call(mut b, uses.check_fn, custom, self_ty, [
+                std.meta.read_arg(args.slot),
+                std.meta.read_arg(plain),
+                std.meta.inout_arg(ctx),
+            ])
+        }
+        .Rule { rule, bounds } => match rule {
+            .Str => emit_text_checks(mut b, text_uses(s.uses, USE_CHECKS), kind, bounds.text, value, ctx, mut checks),
+            .Number | .Decimal => {
+                emit_number_checks(mut b, number_uses(s.uses, USE_CHECKS), kind, bounds.num, value, ctx, mut checks)
+            }
+            .List => emit_list_checks(mut b, list_uses(s.uses, USE_CHECKS), kind, bounds.list, value, ctx, mut checks),
+        },
+    }
+    std.meta.block_stmts(mut b, checks)
+}
+
+// Look through the carrier around the field and, for an item rule, read the item and look
+// through the carrier around that too.
+priv fn mk_slot_check(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    u: CheckUses,
+    r: SlotRule,
+    field: std.meta.Expr,
+    args: CheckArgs,
+) -> std.meta.Expr {
+    let value = if r.carrier == .Plain { field } else { std.meta.local(mut b, "_present") }
+    let body = if r.item is .Some(item) {
+        let held = std.meta.local(mut b, "_item")
+        let each = if item.carrier == .Plain { held } else { std.meta.local(mut b, "_present_item") }
+        let check = mk_value_check(s, mut b, r.check, item.kind, each, args)
+        let inner = when_present(mut b, u.option_enum, u.patch_enum, item.carrier, held, "_present_item", check)
+        let (read, at) = if r.kind == .Map { (u.map_item, args.key) } else { (u.vec_item, args.index) }
+        let found = std.meta.fn_call(mut b, read, [std.meta.read_arg(value), std.meta.read_arg(at)])
+        when_present(mut b, u.option_enum, u.patch_enum, .Option, found, "_item", inner)
+    } else {
+        mk_value_check(s, mut b, r.check, r.kind, value, args)
+    }
+    when_present(mut b, u.option_enum, u.patch_enum, r.carrier, field, "_present", body)
+}
+
+priv fn count_init(mut b: std.meta.Builder, name: str, v: Option<u64>) -> std.meta.FieldInit {
+    let n = match v { .Some(limit) => limit.to_i64(), .None => -1 }
+    std.meta.FieldInit { name: name.clone(), value: mk_i64_lit(mut b, n) }
+}
+
+priv fn text_init(mut b: std.meta.Builder, name: str, v: Option<str>) -> std.meta.FieldInit {
+    std.meta.FieldInit { name: name.clone(), value: std.meta.str_lit(mut b, v ?? "") }
+}
+
+priv fn decimal_init(mut b: std.meta.Builder, name: str, v: Option<DecimalValue>) -> std.meta.FieldInit {
+    let text = match v { .Some(d) => d.raw.clone(), .None => "" }
+    std.meta.FieldInit { name: name.clone(), value: std.meta.str_lit(mut b, text) }
+}
+
+priv fn mk_slot_constraints(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    rule: RuleKind,
+    c: ParsedBounds,
+) -> std.meta.Expr {
+    let fields: Vec<std.meta.FieldInit> = match rule {
+        .Str => [
+            count_init(mut b, "min_len", c.text.min_len),
+            count_init(mut b, "max_len", c.text.max_len),
+            text_init(mut b, "starts_with", c.text.starts_with),
+            text_init(mut b, "ends_with", c.text.ends_with),
+        ],
+        .Number | .Decimal => [
+            decimal_init(mut b, "min", c.num.min),
+            decimal_init(mut b, "gt", c.num.gt),
+            decimal_init(mut b, "max", c.num.max),
+            decimal_init(mut b, "lt", c.num.lt),
+            decimal_init(mut b, "multiple_of", c.num.multiple_of),
+        ],
+        .List => [
+            count_init(mut b, "min_items", c.list.min_items),
+            count_init(mut b, "max_items", c.list.max_items),
+            std.meta.FieldInit { name: "unique_items", value: std.meta.bool_lit(mut b, c.list.unique_items) },
+        ],
+    }
+    let options = std.meta.push_expr(mut b, .StructInit { ty: s.uses[USE_OPTIONS], type_args: [], fields })
+    let args: Vec<std.meta.CallArg> = [std.meta.read_arg(options)]
+    if rule == .List {
+        args.push(std.meta.read_arg(std.meta.bool_lit(mut b, c.list.unique_items_ord)))
+    }
+    std.meta.fn_call(mut b, s.uses[USE_CONSTRAINTS], args)
+}
+
+priv fn mk_slot_match(
+    mut b: std.meta.Builder,
+    slot: std.meta.Expr,
+    cases: Vec<(u64, std.meta.Expr)>,
+    otherwise: std.meta.Expr,
+) -> std.meta.Expr {
+    if cases.len() == 0 {
+        return otherwise
+    }
+    let arms: Vec<std.meta.MatchArm> = []
+    for i in 0..cases.len() {
+        let (number, body) = cases[i]
+        let pat = std.meta.push_pat(mut b, .U64 { value: number })
+        arms.push(std.meta.arm(mut b, pat, body))
+    }
+    let rest = std.meta.wild_pat(mut b)
+    arms.push(std.meta.arm(mut b, rest, otherwise))
+    std.meta.match_expr(mut b, slot, arms)
+}
+
+// Read the rules of a struct as one group, or those of an enum as one group per variant.
+priv fn read_rules(s: std.meta.Schema, rule: RuleKind) -> Vec<Vec<Option<SlotRule>>> fails { std.meta.Refused } {
+    refuse_misplaced(rule, std.meta.def_attrs(s, s.target), "")?
+    match s.defs[s.target.id].shape {
+        .Struct { fields, .. } => [read_slot_rules(s, rule, fields, 0, true)?],
+        .Enum { variants, .. } => {
+            let groups: Vec<Vec<Option<SlotRule>>> = []
+            let first_slot: u64 = 0
+            for v in variants {
+                refuse_misplaced(rule, v.attrs, v.name)?
+                groups.push(read_slot_rules(s, rule, v.fields, first_slot, false)?)
+                first_slot += v.fields.len()
+            }
+            groups
+        }
+        _ => fail std.meta.Refused { field: "", reason: "derive target must be a concrete struct or enum" },
+    }
+}
+
+// Body of `validate_slot`, or of `validate_item` when `of_items` is set.
+priv fn mk_checks_body(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    u: CheckUses,
+    groups: Vec<Vec<Option<SlotRule>>>,
+    of_items: bool,
+    args: CheckArgs,
+) -> std.meta.Expr {
+    let nothing = std.meta.unit(mut b)
+    let .Enum { variants, .. } = s.defs[s.target.id].shape else {
+        let cases: Vec<(u64, std.meta.Expr)> = []
+        for rule_or_none in groups[0] {
+            if rule_or_none is .Some(r) {
+                if r.item.is_some() == of_items {
+                    let field = std.meta.field_expr(mut b, args.model, r.name)
+                    cases.push((r.slot, mk_slot_check(s, mut b, u, r, field, args)))
+                }
+            }
+        }
+        return mk_slot_match(mut b, args.slot, cases, nothing)
+    }
+    let arms: Vec<std.meta.MatchArm> = []
+    for vi in 0..variants.len() {
+        let cases: Vec<(u64, std.meta.Expr)> = []
+        let pats: Vec<std.meta.PatField> = []
+        for i in 0..groups[vi].len() {
+            let pat = std.meta.wild_pat(mut b)
+            if groups[vi][i] is .Some(r) {
+                if r.item.is_some() == of_items {
+                    let bind = std.meta.numbered("_payload_", r.slot)
+                    pat = std.meta.bind_pat(mut b, bind)
+                    let field = std.meta.local(mut b, bind)
+                    cases.push((r.slot, mk_slot_check(s, mut b, u, r, field, args)))
+                }
+            }
+            pats.push(std.meta.PatField { name: variants[vi].fields[i].name.clone(), pat })
+        }
+        if cases.len() > 0 {
+            let variant = variants[vi].name.clone()
+            let pat = std.meta.push_pat(mut b, .Variant { ty: s.target, variant, fields: pats })
+            let body = mk_slot_match(mut b, args.slot, cases, nothing)
+            arms.push(std.meta.arm(mut b, pat, body))
+        }
+    }
+    if arms.len() == 0 {
+        return nothing
+    }
+    if arms.len() < variants.len() {
+        let rest = std.meta.wild_pat(mut b)
+        arms.push(std.meta.arm(mut b, rest, nothing))
+    }
+    std.meta.match_expr(mut b, args.model, arms)
+}
+
+// Build the functions that every rule trait has. Rules about whole collections have no
+// `validate_item`.
+priv fn build_check_fns(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    u: CheckUses,
+    groups: Vec<Vec<Option<SlotRule>>>,
+    has_items: bool,
+) -> Vec<std.meta.ImplFn> {
+    let p0 = std.meta.param(mut b, 0)
+    let p1 = std.meta.param(mut b, 1)
+    let p2 = std.meta.param(mut b, 2)
+
+    // fn validate_slot(model, slot, mut ctx)
+    let field_args = CheckArgs { model: p0, slot: p1, index: p2, key: p2, ctx: p2 }
+    let fns: Vec<std.meta.ImplFn> = [std.meta.ImplFn {
+        name: "validate_slot",
+        overflow: .Default,
+        body: mk_checks_body(s, mut b, u, groups, false, field_args),
+    }]
+    if has_items {
+        // fn validate_item(model, slot, index, key, mut ctx)
+        let key = std.meta.param(mut b, 3)
+        let ctx = std.meta.param(mut b, 4)
+        let item_args = CheckArgs { model: p0, slot: p1, index: p2, key, ctx }
+        fns.push(std.meta.ImplFn {
+            name: "validate_item",
+            overflow: .Default,
+            body: mk_checks_body(s, mut b, u, groups, true, item_args),
+        })
+    }
+
+    // fn slot_constraints(slot)
+    let limits: Vec<(u64, std.meta.Expr)> = []
+    for group in groups {
+        for rule_or_none in group {
+            let .Some(r) = rule_or_none else { continue }
+            let limit = match r.check {
+                .Rule { rule, bounds } => mk_slot_constraints(s, mut b, rule, bounds),
+                .ThirdParty { custom, uses, self_ty } => {
+                    mk_rules_call(mut b, uses.constraints_fn, custom, self_ty, [std.meta.read_arg(p0)])
+                }
+            }
+            limits.push((r.slot, limit))
+        }
+    }
+    let unlimited = std.meta.fn_call(mut b, u.no_constraints, [])
+    fns.push(std.meta.ImplFn {
+        name: "slot_constraints",
+        overflow: .Default,
+        body: mk_slot_match(mut b, p0, limits, unlimited),
+    })
+    fns
+}
+
+priv fn build_rule_plan(s: std.meta.Schema, rule: RuleKind) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let groups = read_rules(s, rule)?
+    let b = std.meta.builder(s)
+    let u = CheckUses {
+        option_enum: s.uses[USE_OPTION],
+        patch_enum: s.uses[USE_PATCH],
+        vec_item: s.uses[USE_VEC_ITEM],
+        map_item: s.uses[USE_MAP_ITEM],
+        no_constraints: s.uses[USE_NO_CONSTRAINTS],
+    }
+    let fns = build_check_fns(s, mut b, u, groups, rule != .List)
+    std.meta.emit(b, fns)
+}
+
+priv fn rule_plan(s: std.meta.Schema, rule: RuleKind) -> std.meta.DerivePlan {
+    build_rule_plan(s, rule) catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}
+
+@budget(max_steps: 2_000_000)
+priv fn derive_str(s: std.meta.Schema) -> std.meta.DerivePlan { rule_plan(s, .Str) }
+
+@budget(max_steps: 2_000_000)
+priv fn derive_number(s: std.meta.Schema) -> std.meta.DerivePlan { rule_plan(s, .Number) }
+
+@budget(max_steps: 2_000_000)
+priv fn derive_decimal(s: std.meta.Schema) -> std.meta.DerivePlan { rule_plan(s, .Decimal) }
+
+@budget(max_steps: 2_000_000)
+priv fn derive_list(s: std.meta.Schema) -> std.meta.DerivePlan { rule_plan(s, .List) }
+
+// --- Third-party annotations ---
+
+// Generators for third-party annotations, and what Core needs to know about their types.
+
+/// What a field's third-party type says about itself.
+@derive(Copy)
+priv struct CustomType {
+    // The author's rules struct, which takes the model as its type argument.
+    rules: std.meta.Def
+    // What stands in for the model in `shape.Link<Rules<..>>`.
+    placeholder: std.meta.Ty
+    // The plain value's type, and the field that holds it.
+    base: std.meta.Ty
+    value: u64
+}
+
+priv fn custom_refusal(reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: "", reason: reason.clone() }
+}
+
+priv fn link_argument(s: std.meta.Schema, ty: std.meta.Ty) -> Option<std.meta.Ty> {
+    let .Named { def, args } = s.types[ty.id] else { return .None }
+    let (path, targs) = named_path_and_args(s, def, args)
+    if path == "shape.Link" && targs.len() == 1 { .Some(targs[0]) } else { .None }
+}
+
+priv fn is_plain_base(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    match s.types[ty.id] {
+        .Str => true,
+        .Scalar { kind } => match kind {
+            .I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 | .U64 | .F32 | .F64 => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+// Read the type behind `def`. `None` means it has no `shape.Link`, so it is not third-party.
+priv fn read_custom_type(s: std.meta.Schema, def: std.meta.Def) -> Option<CustomType> fails { std.meta.Refused } {
+    let .Struct { fields, .. } = s.defs[def.id].shape else { return .None }
+    let link: Option<std.meta.Ty> = .None
+    let value: Option<u64> = .None
+    let others: u64 = 0
+    for i in 0..fields.len() {
+        if link_argument(s, fields[i].ty) is .Some(rules) {
+            if link.is_some() { fail custom_refusal("a third-party type has exactly one `shape.Link`") }
+            link = .Some(rules)
+        } else {
+            value = .Some(i)
+            others += 1
+        }
+    }
+    let .Some(rules_ty) = link else { return .None }
+    let name = s.defs[def.id].path.clone()
+    if others != 1 {
+        fail custom_refusal("`${name}` must hold one value next to its `shape.Link`")
+    }
+    let .Some(at) = value else { return .None }
+    let held = fields[at]
+    if held.private || !is_plain_base(s, held.ty) {
+        fail custom_refusal("`${name}.${held.name}` must be a public `str` or number")
+    }
+    let wants_model = "the `shape.Link` of `${name}` must name a rules struct with one type parameter, as in `shape.Link<PasswordRules<PasswordOptions>>`"
+    let .Named { def: rules, args } = s.types[rules_ty.id] else { fail custom_refusal(wants_model) }
+    let (_path, rule_args) = named_path_and_args(s, rules, args)
+    if rule_args.len() != 1 { fail custom_refusal(wants_model) }
+    .Some(CustomType { rules, placeholder: rule_args[0], base: held.ty, value: at })
+}
+
+priv fn custom_type_of(s: std.meta.Schema, ty: std.meta.Ty, loc: str) -> Option<CustomType> fails { std.meta.Refused } {
+    let .Named { def, .. } = s.types[ty.id] else { return .None }
+    read_custom_type(s, def) catch {
+        std.meta.Refused { reason, .. } => fail std.meta.Refused { field: loc.clone(), reason },
+    }
+}
+
+// Whether a third-party type appears anywhere in the type arguments of `ty`, or is `ty`.
+priv fn holds_custom_type(s: std.meta.Schema, ty: std.meta.Ty, loc: str) -> bool fails { std.meta.Refused } {
+    let .Named { def, args } = s.types[ty.id] else { return false }
+    if custom_type_of(s, ty, loc)?.is_some() { return true }
+    let (_path, targs) = named_path_and_args(s, def, args)
+    for arg in targs {
+        if holds_custom_type(s, arg, loc)? { return true }
+    }
+    false
+}
+
+// The type and value name of a field that Shape can connect to third-party rules.
+priv fn field_custom_type(
+    s: std.meta.Schema,
+    unwrapped: std.meta.Ty,
+    kind: TargetKind,
+    item: Option<ItemTarget>,
+    loc: str,
+) -> Option<CustomField> fails { std.meta.Refused } {
+    let held = match item {
+        .Some(it) if it.kind == .Custom => it.ty,
+        _ if kind == .Custom => unwrapped,
+        _ => {
+            if holds_custom_type(s, unwrapped, loc)? {
+                fail std.meta.Refused {
+                    field: loc.clone(),
+                    reason: "a third-party type can be a field, an `Option`, a `std.FieldPatch`, or an item of one `Vec` or `Map`; move deeper nesting to a `transparent` type or a model of its own",
+                }
+            }
+            return .None
+        }
+    }
+    let .Some(custom) = custom_type_of(s, held, loc)? else { return .None }
+    let .Named { def, .. } = s.types[held.id] else { return .None }
+    let .Struct { fields, .. } = s.defs[def.id].shape else { return .None }
+    .Some(CustomField { rules: custom.rules, base: custom.base, value: fields[custom.value].name.clone() })
+}
+
+// --- `impl shape.ThirdPartyRules`, which Core writes for every model ---
+
+/// Shape's helpers that call the author's rules.
+@derive(Copy)
+priv struct ThirdPartyUses {
+    pub check_fn: std.meta.Def
+    pub constraints_fn: std.meta.Def
+}
+
+// Call one of Shape's helpers with the author's rules, made for this model.
+priv fn mk_rules_call(
+    mut b: std.meta.Builder,
+    callee: std.meta.Def,
+    custom: CustomField,
+    self_ty: std.meta.Ty,
+    move args: Vec<std.meta.CallArg>,
+) -> std.meta.Expr {
+    let rules = std.meta.push_ty(mut b, .Named { def: custom.rules, args: [self_ty] })
+    std.meta.push_expr(mut b, .Call { callee, type_args: [rules, custom.base], has_member: false, member: "", args })
+}
+
+// `None` marks a field without a third-party type.
+priv fn third_party_rules(fields: Vec<ParsedField>, uses: ThirdPartyUses, self_ty: std.meta.Ty) -> Vec<Option<SlotRule>> {
+    let out: Vec<Option<SlotRule>> = []
+    for f in fields {
+        let .Some(custom) = f.custom.clone() else {
+            out.push(.None)
+            continue
+        }
+        let check: SlotCheck = .ThirdParty { custom, uses, self_ty }
+        out.push(.Some(SlotRule { slot: f.slot, name: f.name.clone(), carrier: f.carrier, kind: f.target_kind, item: f.item, check }))
+    }
+    out
+}
+
+/// Build `impl shape.ThirdPartyRules` for `derive_core`. Models without third-party fields get
+/// one that does nothing.
+priv fn build_third_party_fns(
+    s: std.meta.Schema,
+    parsed: ParsedTarget,
+    mut b: std.meta.Builder,
+    checks: CheckUses,
+    uses: ThirdPartyUses,
+    self_ty: std.meta.Ty,
+) -> Vec<std.meta.ImplFn> {
+    let groups: Vec<Vec<Option<SlotRule>>> = [third_party_rules(v.fields, uses, self_ty) for v in parsed.variants]
+    if parsed.variants.len() == 0 { groups.push(third_party_rules(parsed.fields, uses, self_ty)) }
+    build_check_fns(s, mut b, checks, groups, true)
+}
+
+// --- Derives an annotation package uses ---
+
+priv fn custom_value_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let .Some(custom) = read_custom_type(s, s.target)? else {
+        fail custom_refusal("shape.CustomValue needs a `shape.Link` field, such as `pub link: shape.Link<PasswordRules<PasswordOptions>> = shape.Link {}`")
+    }
+    let .Struct { fields, .. } = s.defs[s.target.id].shape else { fail custom_refusal("shape.CustomValue needs a struct") }
+    let held = fields[custom.value]
+    // Without this, code outside the package could not build a value.
+    for f in fields {
+        if link_argument(s, f.ty).is_some() && (f.private || f.default is .Required) {
+            fail std.meta.Refused { field: f.name.clone(), reason: "make the link public and give it a default: `= shape.Link {}`" }
+        }
+    }
+    let json = s.uses[0]
+    let b = std.meta.builder(s)
+    let p0 = std.meta.param(mut b, 0)
+    let p1 = std.meta.param(mut b, 1)
+    let p2 = std.meta.param(mut b, 2)
+    let plain = std.meta.field_expr(mut b, p0, held.name)
+    let write = std.meta.trait_call(mut b, json, "to_json", [
+        std.meta.read_arg(plain),
+        std.meta.inout_arg(p1),
+        std.meta.inout_arg(p2),
+    ])
+    let fns: Vec<std.meta.ImplFn> = [std.meta.ImplFn { name: "to_json", overflow: .Default, body: write }]
+    let reads: Vec<(str, Vec<std.meta.CallArg>)> = [
+        ("from_json", [std.meta.read_arg(p0), std.meta.inout_arg(p1)]),
+        ("from_json_at", [std.meta.read_arg(p0), std.meta.inout_arg(p1), std.meta.read_arg(p2)]),
+        ("absent", []),
+    ]
+    for i in 0..reads.len() {
+        let (name, args) = reads[i].clone()
+        let read = std.meta.trait_call_typed(mut b, json, name, [custom.base], args)
+        let value = std.meta.push_expr(mut b, .Propagate { value: read })
+        let body = std.meta.push_expr(mut b, .StructInit {
+            ty: s.target,
+            type_args: [],
+            fields: [std.meta.FieldInit { name: held.name.clone(), value }],
+        })
+        fns.push(std.meta.ImplFn { name: name.clone(), overflow: .Default, body })
+    }
+    let self_ty = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+    std.meta.items(b, [.Impl { trait_def: json, self_type: self_ty, fns }])
+}
+
+/// Generator behind `@derive(shape.CustomValue)`.
+priv fn derive_custom_value(s: std.meta.Schema) -> std.meta.DerivePlan {
+    custom_value_plan(s) catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}
+
+// `Int` holds 128 bits, so a negative value fills the high half with ones.
+priv fn mk_int_option(mut b: std.meta.Builder, value: i64) -> std.meta.Expr {
+    let high: i64 = if value < 0 { -1 } else { 0 }
+    let low = value.to_u64()
+    std.meta.push_expr(mut b, .Lit { lit: .Int { high, low } })
+}
+
+// One option as an expression of its declared type.
+priv fn mk_option_value(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    ty: std.meta.Ty,
+    value: std.meta.AttrValue,
+    loc: str,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    match value {
+        .Bool { value: v } => std.meta.bool_lit(mut b, v),
+        .Int { value: v } => mk_int_option(mut b, v),
+        .Str { value: v } => std.meta.str_lit(mut b, v),
+        .Variant { name } => {
+            let .Named { def, .. } = s.types[ty.id] else {
+                fail std.meta.Refused { field: loc.clone(), reason: "unsupported option type" }
+            }
+            std.meta.enum_unit(mut b, def, name)
+        }
+        .Fn { .. } => fail std.meta.Refused { field: loc.clone(), reason: "an option cannot be a function" },
+    }
+}
+
+// A value for an option that has no default, in the arm no field reaches.
+priv fn mk_unused_option(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    ty: std.meta.Ty,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    match s.types[ty.id] {
+        .Bool => std.meta.bool_lit(mut b, false),
+        .Str => std.meta.str_lit(mut b, ""),
+        .Scalar { .. } => mk_int_option(mut b, 0),
+        .Named { def, .. } => {
+            let .Enum { variants, .. } = s.defs[def.id].shape else { fail custom_refusal("unsupported option type") }
+            if variants.len() == 0 { fail custom_refusal("unsupported option type") }
+            std.meta.enum_unit(mut b, def, variants[0].name)
+        }
+        _ => fail custom_refusal("unsupported option type"),
+    }
+}
+
+/// What an annotation's `uses:` list says: the options struct, then the types it checks.
+priv struct AnnotationUses {
+    name: str
+    options: std.meta.Def
+    fields: Vec<std.meta.Field>
+    types: Vec<std.meta.Def>
+}
+
+priv fn read_annotation_uses(s: std.meta.Schema) -> AnnotationUses fails { std.meta.Refused } {
+    let name = "@${s.defs[s.trait_def.id].path}"
+    let wanted = "${name} must list its options struct and then its field types in `uses:`"
+    if s.uses.len() < 2 { fail custom_refusal(wanted) }
+    let .Struct { fields, .. } = s.defs[s.uses[0].id].shape else { fail custom_refusal(wanted) }
+    let types: Vec<std.meta.Def> = []
+    for i in 1..s.uses.len() {
+        if read_custom_type(s, s.uses[i])?.is_none() {
+            fail custom_refusal("`${s.defs[s.uses[i].id].path}` has no `shape.Link`, so ${name} cannot check it")
+        }
+        types.push(s.uses[i])
+    }
+    AnnotationUses { name, options: s.uses[0], fields: fields.clone(), types }
+}
+
+priv fn is_annotated_type(s: std.meta.Schema, a: AnnotationUses, ty: std.meta.Ty) -> bool {
+    let .Named { def, .. } = s.types[ty.id] else { return false }
+    for t in a.types {
+        if t.id == def.id { return true }
+    }
+    false
+}
+
+// Whether `ty` belongs to this annotation: it shares its rules struct with a listed type, or its
+// link names the options struct. Nothing else shows it. A generator sees declarations, but not
+// the impl that says `M: Password`.
+priv fn has_rules_of(s: std.meta.Schema, a: AnnotationUses, found: CustomType) -> bool fails { std.meta.Refused } {
+    if s.types[found.placeholder.id] is .Named { def, .. } {
+        if def.id == a.options.id { return true }
+    }
+    let (found_path, _args) = named_path_and_args(s, found.rules, [])
+    for t in a.types {
+        let .Some(listed) = read_custom_type(s, t)? else { continue }
+        let (listed_path, _args) = named_path_and_args(s, listed.rules, [])
+        if listed_path == found_path { return true }
+    }
+    false
+}
+
+// A type of this annotation that `uses:` forgets would get no options from here.
+priv fn refuse_unlisted_type(
+    s: std.meta.Schema,
+    a: AnnotationUses,
+    ty: std.meta.Ty,
+    loc: str,
+) fails { std.meta.Refused } {
+    let .Named { def, .. } = s.types[ty.id] else { return }
+    let .Some(found) = custom_type_of(s, ty, loc)? else { return }
+    if has_rules_of(s, a, found)? {
+        fail std.meta.Refused { field: loc.clone(), reason: "add `${s.defs[def.id].path}` to the `uses:` of ${a.name}, which holds its rules" }
+    }
+}
+
+priv fn mk_options(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    a: AnnotationUses,
+    attrs: Vec<std.meta.AttrArg>,
+    reachable: bool,
+    loc: str,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let inits: Vec<std.meta.FieldInit> = []
+    for arg in attrs {
+        // The compiler also accepts the trait's function names as keys. They mean nothing here.
+        if !(for f in a.fields { if f.name == arg.key { break true } } else { false }) {
+            fail std.meta.Refused { field: loc.clone(), reason: "${a.name} has no option `${arg.key}`" }
+        }
+    }
+    for f in a.fields {
+        if std.meta.attr(attrs, f.name)? is .Some(value) {
+            inits.push(std.meta.FieldInit { name: f.name.clone(), value: mk_option_value(s, mut b, f.ty, value, loc)? })
+        } else if f.default is .Required {
+            if reachable {
+                fail std.meta.Refused { field: loc.clone(), reason: "this type needs ${a.name}(${f.name}: ..)" }
+            }
+            inits.push(std.meta.FieldInit { name: f.name.clone(), value: mk_unused_option(s, mut b, f.ty)? })
+        }
+    }
+    std.meta.push_expr(mut b, .StructInit { ty: a.options, type_args: [], fields: inits })
+}
+
+priv fn push_field_options(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    a: AnnotationUses,
+    fields: Vec<std.meta.Field>,
+    first_slot: u64,
+    allow_patch: bool,
+    mut cases: Vec<(u64, std.meta.Expr)>,
+) fails { std.meta.Refused } {
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let (_carrier, inner) = unwrap_field_carrier(s, f.ty, allow_patch, f.name)?
+        let (kind, _ord) = classify_unwrapped_ty(s, inner, f.name)?
+        let held = match item_target(s, inner, kind, f.name)? { .Some(item) => item.ty, .None => inner }
+        if !is_annotated_type(s, a, held) {
+            refuse_unlisted_type(s, a, held, f.name)?
+            if f.attrs.len() > 0 {
+                let names: Vec<str> = [s.defs[t.id].path.clone() for t in a.types]
+                fail std.meta.Refused { field: f.name.clone(), reason: "${a.name} is only for ${std.text.join(names, " or ")} fields" }
+            }
+            continue
+        }
+        cases.push((first_slot + i, mk_options(s, mut b, a, f.attrs, true, f.name)?))
+    }
+}
+
+priv fn refuse_misplaced_custom(a: AnnotationUses, attrs: Vec<std.meta.AttrArg>, loc: str) fails { std.meta.Refused } {
+    if attrs.len() > 0 {
+        fail std.meta.Refused { field: loc.clone(), reason: "${a.name} goes on a field; move it to the field it checks" }
+    }
+}
+
+priv fn options_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let a = read_annotation_uses(s)?
+    refuse_misplaced_custom(a, std.meta.def_attrs(s, s.target), "")?
+    let b = std.meta.builder(s)
+    let cases: Vec<(u64, std.meta.Expr)> = []
+    match s.defs[s.target.id].shape {
+        .Struct { fields, .. } => push_field_options(s, mut b, a, fields, 0, true, mut cases)?,
+        .Enum { variants, .. } => {
+            let first_slot: u64 = 0
+            for v in variants {
+                refuse_misplaced_custom(a, v.attrs, v.name)?
+                push_field_options(s, mut b, a, v.fields, first_slot, false, mut cases)?
+                first_slot += v.fields.len()
+            }
+        }
+        _ => fail custom_refusal("derive target must be a concrete struct or enum"),
+    }
+    let slot = std.meta.param(mut b, 0)
+    let unused = mk_options(s, mut b, a, [], false, "")?
+    let body = mk_slot_match(mut b, slot, cases, unused)
+    std.meta.emit_one(b, "options", .Default, body)
+}
+
+/// Generator for an annotation: `@deriver(shape.derive_options, attrs: O, uses: [O, FieldType])`
+/// on a trait with the one function `fn options(slot: u64) -> O`.
+@budget(max_steps: 2_000_000)
+pub fn derive_options(s: std.meta.Schema) -> std.meta.DerivePlan {
+    options_plan(s) catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}
+
+// --- Checks that generated code calls ---
+
+pub fn shape.internal.widen_i8(v: i8) -> i64 { v.to_i64() }
+pub fn shape.internal.widen_i16(v: i16) -> i64 { v.to_i64() }
+pub fn shape.internal.widen_i32(v: i32) -> i64 { v.to_i64() }
+pub fn shape.internal.widen_u8(v: u8) -> u64 { v.to_u64() }
+pub fn shape.internal.widen_u16(v: u16) -> u64 { v.to_u64() }
+pub fn shape.internal.widen_u32(v: u32) -> u64 { v.to_u64() }
+
+/// Definitions the generated number checks call.
+priv struct NumberUses {
+    int_range_ty: std.meta.Def
+    uint_range_ty: std.meta.Def
+    float_bound_ty: std.meta.Def
+    float_range_ty: std.meta.Def
+    check_i64_fn: std.meta.Def
+    check_u64_fn: std.meta.Def
+    check_f32_fn: std.meta.Def
+    check_f64_fn: std.meta.Def
+    widen_i8_fn: std.meta.Def
+    widen_i16_fn: std.meta.Def
+    widen_i32_fn: std.meta.Def
+    widen_u8_fn: std.meta.Def
+    widen_u16_fn: std.meta.Def
+    widen_u32_fn: std.meta.Def
+}
+
+priv fn number_uses(uses: Vec<std.meta.Def>, at: u64) -> NumberUses {
+    NumberUses {
+        int_range_ty: uses[at + 0],
+        uint_range_ty: uses[at + 1],
+        float_bound_ty: uses[at + 2],
+        float_range_ty: uses[at + 3],
+        check_i64_fn: uses[at + 4],
+        check_u64_fn: uses[at + 5],
+        check_f32_fn: uses[at + 6],
+        check_f64_fn: uses[at + 7],
+        widen_i8_fn: uses[at + 8],
+        widen_i16_fn: uses[at + 9],
+        widen_i32_fn: uses[at + 10],
+        widen_u8_fn: uses[at + 11],
+        widen_u16_fn: uses[at + 12],
+        widen_u32_fn: uses[at + 13],
+    }
+}
+
+priv fn mk_i64_lit(mut b: std.meta.Builder, v: i64) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .LitI64 { value: v })
+}
+
+priv fn mk_u64_lit(mut b: std.meta.Builder, v: u64) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .LitU64 { value: v })
+}
+
+priv fn mk_float_bound_expr(mut b: std.meta.Builder, u: NumberUses, d: Option<DecimalValue>) -> std.meta.Expr {
+    let v = if d is .Some(dec) { dec.val } else { DecVal { neg: false, hi: 0, lo: 0, exp: 0 } }
+    std.meta.push_expr(mut b, .StructInit {
+        ty: u.float_bound_ty,
+        type_args: [],
+        fields: [
+            std.meta.FieldInit { name: "set", value: std.meta.bool_lit(mut b, d.is_some()) },
+            std.meta.FieldInit { name: "neg", value: std.meta.bool_lit(mut b, v.neg) },
+            std.meta.FieldInit { name: "hi", value: mk_u64_lit(mut b, v.hi) },
+            std.meta.FieldInit { name: "lo", value: mk_u64_lit(mut b, v.lo) },
+            std.meta.FieldInit { name: "exp", value: mk_i64_lit(mut b, v.exp) },
+        ],
+    })
+}
+
+priv fn emit_number_checks(
+    mut b: std.meta.Builder,
+    u: NumberUses,
+    kind: TargetKind,
+    nb: NumBounds,
+    val_expr: std.meta.Expr,
+    ctx_expr: std.meta.Expr,
+    mut stmts: Vec<std.meta.Expr>,
+) {
+    match kind {
+        .Int { signed, bits } => {
+            if signed {
+                let widened = match bits {
+                    8 => std.meta.fn_call(mut b, u.widen_i8_fn, [std.meta.read_arg(val_expr)]),
+                    16 => std.meta.fn_call(mut b, u.widen_i16_fn, [std.meta.read_arg(val_expr)]),
+                    32 => std.meta.fn_call(mut b, u.widen_i32_fn, [std.meta.read_arg(val_expr)]),
+                    _ => val_expr,
+                }
+                let min_v = match nb.min { .Some(d) => decimal_to_i64(d) ?? 0, .None => 0 }
+                let gt_v = match nb.gt { .Some(d) => decimal_to_i64(d) ?? 0, .None => 0 }
+                let max_v = match nb.max { .Some(d) => decimal_to_i64(d) ?? 0, .None => 0 }
+                let lt_v = match nb.lt { .Some(d) => decimal_to_i64(d) ?? 0, .None => 0 }
+                let mul_v = match nb.multiple_of { .Some(d) => decimal_to_u64(d) ?? 0, .None => 0 }
+                let range = std.meta.push_expr(mut b, .StructInit {
+                    ty: u.int_range_ty,
+                    type_args: [],
+                    fields: [
+                        std.meta.FieldInit { name: "has_min", value: std.meta.bool_lit(mut b, nb.min.is_some()) },
+                        std.meta.FieldInit { name: "min", value: mk_i64_lit(mut b, min_v) },
+                        std.meta.FieldInit { name: "has_gt", value: std.meta.bool_lit(mut b, nb.gt.is_some()) },
+                        std.meta.FieldInit { name: "gt", value: mk_i64_lit(mut b, gt_v) },
+                        std.meta.FieldInit { name: "has_max", value: std.meta.bool_lit(mut b, nb.max.is_some()) },
+                        std.meta.FieldInit { name: "max", value: mk_i64_lit(mut b, max_v) },
+                        std.meta.FieldInit { name: "has_lt", value: std.meta.bool_lit(mut b, nb.lt.is_some()) },
+                        std.meta.FieldInit { name: "lt", value: mk_i64_lit(mut b, lt_v) },
+                        std.meta.FieldInit { name: "has_mul", value: std.meta.bool_lit(mut b, nb.multiple_of.is_some()) },
+                        std.meta.FieldInit { name: "mul", value: mk_u64_lit(mut b, mul_v) },
+                    ],
+                })
+                stmts.push(std.meta.fn_call(mut b, u.check_i64_fn, [
+                    std.meta.read_arg(widened),
+                    std.meta.read_arg(range),
+                    std.meta.inout_arg(ctx_expr),
+                ]))
+            } else {
+                let widened = match bits {
+                    8 => std.meta.fn_call(mut b, u.widen_u8_fn, [std.meta.read_arg(val_expr)]),
+                    16 => std.meta.fn_call(mut b, u.widen_u16_fn, [std.meta.read_arg(val_expr)]),
+                    32 => std.meta.fn_call(mut b, u.widen_u32_fn, [std.meta.read_arg(val_expr)]),
+                    _ => val_expr,
+                }
+                let min_v = match nb.min { .Some(d) => decimal_to_u64(d) ?? 0, .None => 0 }
+                let gt_v = match nb.gt { .Some(d) => decimal_to_u64(d) ?? 0, .None => 0 }
+                let max_v = match nb.max { .Some(d) => decimal_to_u64(d) ?? 0, .None => 0 }
+                let lt_v = match nb.lt { .Some(d) => decimal_to_u64(d) ?? 0, .None => 0 }
+                let mul_v = match nb.multiple_of { .Some(d) => decimal_to_u64(d) ?? 0, .None => 0 }
+                let range = std.meta.push_expr(mut b, .StructInit {
+                    ty: u.uint_range_ty,
+                    type_args: [],
+                    fields: [
+                        std.meta.FieldInit { name: "has_min", value: std.meta.bool_lit(mut b, nb.min.is_some()) },
+                        std.meta.FieldInit { name: "min", value: mk_u64_lit(mut b, min_v) },
+                        std.meta.FieldInit { name: "has_gt", value: std.meta.bool_lit(mut b, nb.gt.is_some()) },
+                        std.meta.FieldInit { name: "gt", value: mk_u64_lit(mut b, gt_v) },
+                        std.meta.FieldInit { name: "has_max", value: std.meta.bool_lit(mut b, nb.max.is_some()) },
+                        std.meta.FieldInit { name: "max", value: mk_u64_lit(mut b, max_v) },
+                        std.meta.FieldInit { name: "has_lt", value: std.meta.bool_lit(mut b, nb.lt.is_some()) },
+                        std.meta.FieldInit { name: "lt", value: mk_u64_lit(mut b, lt_v) },
+                        std.meta.FieldInit { name: "has_mul", value: std.meta.bool_lit(mut b, nb.multiple_of.is_some()) },
+                        std.meta.FieldInit { name: "mul", value: mk_u64_lit(mut b, mul_v) },
+                    ],
+                })
+                stmts.push(std.meta.fn_call(mut b, u.check_u64_fn, [
+                    std.meta.read_arg(widened),
+                    std.meta.read_arg(range),
+                    std.meta.inout_arg(ctx_expr),
+                ]))
+            }
+        }
+        .Float { bits } => {
+            let range = std.meta.push_expr(mut b, .StructInit {
+                ty: u.float_range_ty,
+                type_args: [],
+                fields: [
+                    std.meta.FieldInit { name: "min", value: mk_float_bound_expr(mut b, u, nb.min) },
+                    std.meta.FieldInit { name: "gt", value: mk_float_bound_expr(mut b, u, nb.gt) },
+                    std.meta.FieldInit { name: "max", value: mk_float_bound_expr(mut b, u, nb.max) },
+                    std.meta.FieldInit { name: "lt", value: mk_float_bound_expr(mut b, u, nb.lt) },
+                    std.meta.FieldInit { name: "mul", value: mk_float_bound_expr(mut b, u, nb.multiple_of) },
+                ],
+            })
+            let fn_def = if bits == 32 { u.check_f32_fn } else { u.check_f64_fn }
+            stmts.push(std.meta.fn_call(mut b, fn_def, [
+                std.meta.read_arg(val_expr),
+                std.meta.read_arg(range),
+                std.meta.inout_arg(ctx_expr),
+            ]))
+        }
+        _ => {}
+    }
+}
+
+// Definitions the generated text checks call.
+@derive(Copy)
+priv struct TextUses {
+    min_fn: std.meta.Def
+    max_fn: std.meta.Def
+    starts_fn: std.meta.Def
+    ends_fn: std.meta.Def
+}
+
+priv fn text_uses(uses: Vec<std.meta.Def>, at: u64) -> TextUses {
+    TextUses { min_fn: uses[at], max_fn: uses[at + 1], starts_fn: uses[at + 2], ends_fn: uses[at + 3] }
+}
+
+priv fn mk_check_call(
+    mut b: std.meta.Builder,
+    check: std.meta.Def,
+    value: std.meta.Expr,
+    limit: std.meta.Expr,
+    ctx: std.meta.Expr,
+) -> std.meta.Expr {
+    std.meta.fn_call(mut b, check, [std.meta.read_arg(value), std.meta.read_arg(limit), std.meta.inout_arg(ctx)])
+}
+
+priv fn emit_text_checks(
+    mut b: std.meta.Builder,
+    u: TextUses,
+    kind: TargetKind,
+    bounds: TextBounds,
+    val_expr: std.meta.Expr,
+    ctx_expr: std.meta.Expr,
+    mut stmts: Vec<std.meta.Expr>,
+) {
+    let text = match kind {
+        .BuiltinFormat { .. } => std.meta.field_expr(mut b, val_expr, "value"),
+        _ => val_expr,
+    }
+    if bounds.min_len is .Some(v) {
+        let limit = mk_u64_lit(mut b, v)
+        stmts.push(mk_check_call(mut b, u.min_fn, text, limit, ctx_expr))
+    }
+    if bounds.max_len is .Some(v) {
+        let limit = mk_u64_lit(mut b, v)
+        stmts.push(mk_check_call(mut b, u.max_fn, text, limit, ctx_expr))
+    }
+    if bounds.starts_with is .Some(prefix) {
+        let affix = std.meta.str_lit(mut b, prefix)
+        stmts.push(mk_check_call(mut b, u.starts_fn, text, affix, ctx_expr))
+    }
+    if bounds.ends_with is .Some(suffix) {
+        let affix = std.meta.str_lit(mut b, suffix)
+        stmts.push(mk_check_call(mut b, u.ends_fn, text, affix, ctx_expr))
+    }
+}
+
+// Definitions the generated collection checks call.
+@derive(Copy)
+priv struct ListUses {
+    min_fn: std.meta.Def
+    max_fn: std.meta.Def
+    unique_ord_fn: std.meta.Def
+    unique_eq_fn: std.meta.Def
+    vec_len_fn: std.meta.Def
+    vec_view_fn: std.meta.Def
+    map_len_fn: std.meta.Def
+}
+
+priv fn list_uses(uses: Vec<std.meta.Def>, at: u64) -> ListUses {
+    ListUses {
+        min_fn: uses[at],
+        max_fn: uses[at + 1],
+        unique_ord_fn: uses[at + 2],
+        unique_eq_fn: uses[at + 3],
+        vec_len_fn: uses[at + 4],
+        vec_view_fn: uses[at + 5],
+        map_len_fn: uses[at + 6],
+    }
+}
+
+priv fn emit_list_checks(
+    mut b: std.meta.Builder,
+    u: ListUses,
+    kind: TargetKind,
+    bounds: ListBounds,
+    val_expr: std.meta.Expr,
+    ctx_expr: std.meta.Expr,
+    mut stmts: Vec<std.meta.Expr>,
+) {
+    let len_fn = if kind == .Map { u.map_len_fn } else { u.vec_len_fn }
+    if bounds.min_items is .Some(v) {
+        let len = std.meta.fn_call(mut b, len_fn, [std.meta.read_arg(val_expr)])
+        let limit = mk_u64_lit(mut b, v)
+        stmts.push(mk_check_call(mut b, u.min_fn, len, limit, ctx_expr))
+    }
+    if bounds.max_items is .Some(v) {
+        let len = std.meta.fn_call(mut b, len_fn, [std.meta.read_arg(val_expr)])
+        let limit = mk_u64_lit(mut b, v)
+        stmts.push(mk_check_call(mut b, u.max_fn, len, limit, ctx_expr))
+    }
+    if bounds.unique_items {
+        let items = std.meta.fn_call(mut b, u.vec_view_fn, [std.meta.read_arg(val_expr)])
+        let unique_fn = if bounds.unique_items_ord { u.unique_ord_fn } else { u.unique_eq_fn }
+        stmts.push(std.meta.fn_call(mut b, unique_fn, [std.meta.read_arg(items), std.meta.inout_arg(ctx_expr)]))
+    }
+}
+
+// --- Text and list limits that no value can meet ---
+
+// Text and list limits that no value can meet.
+
+// Shortest and longest text of a built-in format, in characters. All of them are ASCII.
+priv fn format_length(id: u8) -> (u64, Option<u64>) {
+    match builtin_format_name(id) {
+        "email" => (3, .Some(254)),
+        "uuid" => (36, .Some(36)),
+        "date" => (10, .Some(10)),
+        "date-time" => (20, .None),
+        "ipv4" => (7, .Some(15)),
+        "ipv6" => (2, .Some(45)),
+        "hostname" => (1, .Some(253)),
+        "uri" => (2, .None),
+        _ => (0, .None),
+    }
+}
+
+priv fn count_chars(bytes: [u8]) -> u64 {
+    let count: u64 = 0
+    for i in 0..bytes.len() {
+        // Every byte of UTF-8 that does not continue a character starts one.
+        if bytes[i] & 0xc0 != 0x80 { count += 1 }
+    }
+    count
+}
+
+// Characters of the shortest text with this start and this end. The two may overlap.
+priv fn affix_length(starts_with: str, ends_with: str) -> u64 {
+    let head = std.bytes.of_str(starts_with)
+    let tail = std.bytes.of_str(ends_with)
+    let shared = if head.len() < tail.len() { head.len() } else { tail.len() }
+    while shared > 0 {
+        let skipped = head.len() - shared
+        let same = for i in 0..shared { if head[skipped + i] != tail[i] { break false } } else { true }
+        if same { break }
+        shared -= 1
+    }
+    count_chars(head) + count_chars(tail) - count_chars(tail[0..shared])
+}
+
+priv fn refuse_empty_text_rule(b: TextBounds, kind: TargetKind, loc: str) fails { std.meta.Refused } {
+    let affixes = affix_length(b.starts_with ?? "", b.ends_with ?? "")
+    if b.max_len is .Some(most) {
+        if affixes > most {
+            fail std.meta.Refused { field: loc.clone(), reason: "`starts_with` and `ends_with` need ${affixes} characters, more than `max_len`" }
+        }
+    }
+    let .BuiltinFormat { id } = kind else { return }
+    let (shortest, longest) = format_length(id)
+    let name = builtin_format_name(id)
+    if b.max_len is .Some(most) {
+        if most < shortest {
+            fail std.meta.Refused { field: loc.clone(), reason: "the shortest `${name}` has ${shortest} characters, more than `max_len`" }
+        }
+    }
+    let .Some(limit) = longest else { return }
+    if affixes > limit || (b.min_len ?? 0) > limit {
+        fail std.meta.Refused { field: loc.clone(), reason: "the longest `${name}` has ${limit} characters, fewer than this rule needs" }
+    }
+}
+
+// A list of distinct small values has a longest length: two for `bool`, 256 for `u8`.
+priv fn refuse_empty_list_rule(b: ListBounds, item: ItemTarget, loc: str) fails { std.meta.Refused } {
+    let .Some(least) = b.min_items else { return }
+    if !b.unique_items { return }
+    let values: u64 = match item.kind {
+        .Bool => 2,
+        .Int { bits: 8, .. } => 256,
+        .Int { bits: 16, .. } => 65_536,
+        _ => return,
+    }
+    let distinct = if item.carrier == .Plain { values } else { values + 1 }
+    if least > distinct {
+        fail std.meta.Refused { field: loc.clone(), reason: "the item type has only ${distinct} different values, fewer than `min_items`" }
+    }
+}

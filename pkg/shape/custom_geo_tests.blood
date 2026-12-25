@@ -1,0 +1,75 @@
+namespace shape_fixture_geo
+
+// A second third-party package: a number type, and options of every supported kind.
+
+@derive(Copy, Eq)
+pub enum Axis { Latitude, Longitude }
+
+/// Options of `@shape_fixture_geo.Degrees(..)`. `axis` has no default, so every field must set it.
+pub struct DegreesOptions {
+    pub axis: Axis
+    pub lowest: i32 = -180
+    pub whole: bool = false
+    pub label: str = "This coordinate of a place on the map"
+}
+
+/// Checks a `shape_fixture_geo.DegreesF64` or `shape_fixture_geo.DegreesI16` field.
+@deriver(shape.derive_options, attrs: DegreesOptions, uses: [DegreesOptions, DegreesF64, DegreesI16])
+pub trait Degrees {
+    fn options(slot: u64) -> DegreesOptions
+}
+
+/// An angle on the map.
+@derive(shape.CustomValue, Copy, Eq)
+pub struct DegreesF64 {
+    pub value: f64
+    pub link: shape.Link<DegreesRules<bool>> = shape.Link {}
+}
+
+@derive(Copy)
+pub struct DegreesRules<M> {}
+
+impl<M: Degrees> shape.FieldRules<f64> for DegreesRules<M> {
+    fn check(slot: u64, value: f64, mut ctx: shape.Context) {
+        check_degrees(value, Degrees.options<M>(slot), mut ctx)
+    }
+    fn constraints(slot: u64) -> shape.Constraints {
+        let rules = Degrees.options<M>(slot)
+        shape.Constraints { min: .Some("${lower_limit(rules)}"), max: .Some("${upper_limit(rules)}") }
+    }
+}
+
+/// A whole angle on the map. One annotation can serve several types.
+@derive(shape.CustomValue, Copy, Eq)
+pub struct DegreesI16 {
+    pub value: i16
+    pub link: shape.Link<WholeDegreesRules<bool>> = shape.Link {}
+}
+
+@derive(Copy)
+pub struct WholeDegreesRules<M> {}
+
+// This one declares no constraints.
+impl<M: Degrees> shape.FieldRules<i16> for WholeDegreesRules<M> {
+    fn check(slot: u64, value: i16, mut ctx: shape.Context) {
+        check_degrees(value.to_f64(), Degrees.options<M>(slot), mut ctx)
+    }
+}
+
+priv fn upper_limit(rules: DegreesOptions) -> i32 { if rules.axis == .Latitude { 90 } else { 180 } }
+
+priv fn lower_limit(rules: DegreesOptions) -> i32 {
+    if rules.lowest > -upper_limit(rules) { rules.lowest } else { -upper_limit(rules) }
+}
+
+pub fn check_degrees(value: f64, rules: DegreesOptions, mut ctx: shape.Context) {
+    if value < lower_limit(rules).to_f64() {
+        ctx.record(.Min, "${rules.label} must be at least ${lower_limit(rules)}")
+    }
+    if value > upper_limit(rules).to_f64() {
+        ctx.record(.Max, "${rules.label} must be at most ${upper_limit(rules)}")
+    }
+    if rules.whole && value.floor() != value {
+        ctx.record(.Custom, "${rules.label} must be a whole number")
+    }
+}

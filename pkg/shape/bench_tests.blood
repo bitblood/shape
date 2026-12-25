@@ -1,0 +1,126 @@
+namespace shape_bench
+
+@derive(shape.Schema)
+pub struct BenchContact {
+    @shape.Str(min_len: 3, max_len: 32)
+    pub username: str
+
+    @shape.Number(min: 18, max: 120)
+    pub age: u8
+
+    @shape.Str(max_len: 120)
+    pub email: shape.Email
+
+    @shape.List(min_items: 1, max_items: 8, unique_items: true)
+    pub tags: Vec<str>
+}
+
+priv fn build_large_description(n: u64) -> shape.Description fails { shape.Error } {
+    let g = shape.GraphBuilder.new()
+    let _root = g.begin_type("app.Root")
+    for i in 0..n {
+        let _ok = g.begin_type("app.Model${i}")
+    }
+    // Add leaves in reverse order to exercise first-visit reordering
+    let rev = n
+    while rev > 0 {
+        rev -= 1
+        let id = "app.Model${rev}"
+        let fields: Vec<shape.FieldSchema> = [
+            shape.FieldSchema {
+                name: "id",
+                wire_name: "id",
+                ty: .Int { signed: false, bits: 64 },
+                presence: .Required,
+            },
+            shape.FieldSchema {
+                name: "label",
+                wire_name: "label",
+                ty: shape.TypeRef.nullable(.Str),
+                presence: .Optional,
+            },
+        ]
+        g.add_type(move shape.TypeSchema {
+            id: id,
+            name: "Model${rev}",
+            kind: .Record { fields: fields, deny_unknown_fields: true },
+        })
+    }
+    let root_fields: Vec<shape.FieldSchema> = []
+    for i in 0..n {
+        root_fields.push(move shape.FieldSchema {
+            name: "m${i}",
+            wire_name: "m${i}",
+            ty: .Named { id: "app.Model${i}" },
+            presence: .Required,
+        })
+    }
+    g.add_type(move shape.TypeSchema {
+        id: "app.Root",
+        name: "Root",
+        kind: .Record { fields: root_fields, deny_unknown_fields: true },
+    })
+    g.finish(move shape.TypeRef.Named { id: "app.Root" })?
+}
+
+pub fn bench_parse_contact(mut b: std.perf.Bencher) -> u64 {
+    let raw = "{\"username\":\"ada_lovelace\",\"age\":32,\"email\":\"ada@example.com\",\"tags\":[\"admin\",\"eng\",\"core\"]}"
+    let acc: u64 = 0u64
+    while b.step() {
+        let c = shape.parse<BenchContact>(raw) catch {
+            shape.Error { .. } => BenchContact {
+                username: "",
+                age: 0,
+                email: shape.Email { value: "" },
+                tags: [],
+            }
+        }
+        acc = acc.wrapping_add(c.age.to_u64())
+    }
+    acc
+}
+
+pub fn bench_validate_contact(mut b: std.perf.Bencher) -> u64 {
+    let c = BenchContact {
+        username: "ada_lovelace",
+        age: 32,
+        email: shape.Email { value: "ada@example.com" },
+        tags: ["admin", "eng", "core"],
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        let ok = shape.is_valid(c)
+        if ok {
+            acc = acc.wrapping_add(1u64)
+        }
+    }
+    acc
+}
+
+pub fn bench_describe_and_render_draft_120(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let desc = build_large_description(120) catch { shape.Error { .. } => return 0 }
+        let doc = desc.render(.Draft2020_12) catch {
+            shape.Error { .. } => std.json.Value.Null
+        }
+        if doc is .Object { keys, .. } {
+            acc = acc.wrapping_add(keys.len())
+        }
+    }
+    acc
+}
+
+pub fn bench_render_strict_120(mut b: std.perf.Bencher) -> u64 {
+    let desc = build_large_description(120) catch { shape.Error { .. } => return 0 }
+    let acc: u64 = 0u64
+    while b.step() {
+        let doc = desc.render(.LlmStrict) catch {
+            shape.Error { .. } => std.json.Value.Null
+        }
+        if doc is .Object { keys, .. } {
+            acc = acc.wrapping_add(keys.len())
+        }
+    }
+    acc
+}

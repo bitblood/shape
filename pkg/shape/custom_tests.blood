@@ -1,0 +1,436 @@
+namespace shape_custom_tests
+
+// Models that use two packages Shape knows nothing about: `shape_fixture_password` in custom_password_tests.blood
+// and `shape_fixture_geo` in custom_geo_tests.blood.
+
+priv fn issues<T: std.Json + shape.Validate>(raw: str, limits: shape.Limits = shape.Limits.default()) -> str {
+    try {
+        let _value = shape.parse_with<T>(raw, limits)?
+        "ok"
+    } catch {
+        shape.Error { issues, .. } => {
+            let out: Vec<str> = []
+            for i in issues { out.push("${i.path} ${i.code}: ${i.message}") }
+            std.text.join(out, "\n")
+        }
+    }
+}
+
+priv fn paths<T: std.Json + shape.Validate>(raw: str) -> str {
+    try {
+        let _value = shape.parse<T>(raw)?
+        "ok"
+    } catch {
+        shape.Error { issues, .. } => std.text.join([i.path.clone() for i in issues], " ")
+    }
+}
+
+priv fn schema_of<T: shape.Describe>() -> str fails { shape.Error } {
+    std.json.encode(shape.json_schema<T>()?)
+}
+
+// --- The model from the spec ---
+
+@derive(shape.Schema, shape_fixture_password.Password)
+pub struct Signup {
+    @shape_fixture_password.Password(min_len: 16, require_number: true)
+    pub password: shape_fixture_password.PasswordStr
+
+    @shape.List(max_items: 5)
+    @shape_fixture_password.Password(min_len: 16)
+    pub old_passwords: Vec<shape_fixture_password.PasswordStr>
+}
+
+test "a third-party annotation checks a field and each item of a list" {
+    assert issues<Signup>(r#"{"password":"0123456789abcdef","old_passwords":["abcdefghijklmnop"]}"#) == "ok"
+    assert issues<Signup>(r#"{"password":"short","old_passwords":["abcdefghijklmnop","tiny"]}"#) ==
+        "/password IssueCode.MinLen: Use at least 16 characters\n/password IssueCode.Custom: Add a number\n/old_passwords/1 IssueCode.MinLen: Use at least 16 characters"
+    // One character below each limit, and exactly on it.
+    assert paths<Signup>(r#"{"password":"0123456789abcde","old_passwords":[]}"#) == "/password"
+    assert paths<Signup>(r#"{"password":"0123456789abcdef","old_passwords":["abcdefghijklmno"]}"#) == "/old_passwords/0"
+}
+
+test "collection rules come before third-party item rules" {
+    assert paths<Signup>(r#"{"password":"0123456789abcdef","old_passwords":["x","abcdefghijklmnop","abcdefghijklmnop","abcdefghijklmnop","abcdefghijklmnop","y"]}"#) ==
+        "/old_passwords /old_passwords/0 /old_passwords/5"
+}
+
+test "declared constraints appear on the field and under items" {
+    let schema = schema_of<Signup>()?
+    assert schema.contains(r#""password":{"type":"string","minLength":16}"#)
+    assert schema.contains(r#""old_passwords":{"type":"array","items":{"type":"string","minLength":16},"maxItems":5}"#)
+}
+
+// --- Two packages, every option, slots between built-in fields ---
+
+@derive(shape.Schema, shape_fixture_password.Password, shape_fixture_geo.Degrees)
+pub struct Place {
+    @shape.Str(min_len: 2)
+    pub name: str
+    @shape_fixture_geo.Degrees(axis: .Latitude)
+    pub lat: shape_fixture_geo.DegreesF64
+    pub plain: bool
+    @shape_fixture_geo.Degrees(axis: .Longitude, lowest: -10, whole: true, label: "Longitude")
+    pub long: shape_fixture_geo.DegreesF64
+    @shape.Number(min: 1)
+    pub floor: i8
+    @shape_fixture_password.Password(min_len: 3)
+    pub door: shape_fixture_password.PasswordStr
+    pub gate: shape_fixture_password.PasswordStr
+}
+
+test "two packages check one model and every option has an effect" {
+    let good = r#"{"name":"Hut","lat":-90,"plain":true,"long":-10,"floor":1,"door":"abc","gate":"12345678"}"#
+    assert issues<Place>(good) == "ok"
+    let bad = r#"{"name":"H","lat":90.5,"plain":true,"long":-10.5,"floor":0,"door":"ab","gate":"1234567"}"#
+    assert issues<Place>(bad) == std.text.join([
+        "/name IssueCode.MinLen: Must contain at least 2 characters",
+        "/lat IssueCode.Max: This coordinate of a place on the map must be at most 90",
+        "/long IssueCode.Min: Longitude must be at least -10",
+        "/long IssueCode.Custom: Longitude must be a whole number",
+        "/floor IssueCode.Min: Must be greater than or equal to 1",
+        "/door IssueCode.MinLen: Use at least 3 characters",
+        "/gate IssueCode.MinLen: Use at least 8 characters",
+    ], "\n")
+}
+
+test "fields of one type keep their own options in the schema" {
+    let schema = schema_of<Place>()?
+    assert schema.contains(r#""door":{"type":"string","minLength":3}"#)
+    assert schema.contains(r#""gate":{"type":"string","minLength":8}"#)
+    assert schema.contains(r#""lat":{"type":"number","minimum":-90,"maximum":90}"#)
+    assert schema.contains(r#""long":{"type":"number","minimum":-10,"maximum":180}"#)
+}
+
+test "a non-finite number fails before third-party rules see it" {
+    let place = Place {
+        name: "Hut", lat: shape_fixture_geo.DegreesF64 { value: 0.0 / 0.0 }, plain: true, long: shape_fixture_geo.DegreesF64 { value: 1.0 / 0.0 },
+        floor: 1, door: shape_fixture_password.PasswordStr { value: "abc" }, gate: shape_fixture_password.PasswordStr { value: "12345678" },
+    }
+    let found = try { shape.validate_with(place, shape.Limits.default())?; [] } catch {
+        shape.Error { issues, .. } => [(i.path.clone(), i.code) for i in issues]
+    }
+    assert found == [("/lat", shape.IssueCode.Finite), ("/long", shape.IssueCode.Finite)]
+}
+
+// --- Defaults without an annotation ---
+
+@derive(shape.Schema, shape_fixture_password.Password)
+pub struct Unannotated {
+    pub one: shape_fixture_password.PasswordStr
+    pub many: Vec<shape_fixture_password.PasswordStr>
+}
+
+test "a field without the annotation gets the package's defaults" {
+    assert paths<Unannotated>(r#"{"one":"12345678","many":["12345678"]}"#) == "ok"
+    assert paths<Unannotated>(r#"{"one":"1234567","many":["12345678","1234567"]}"#) == "/one /many/1"
+    assert schema_of<Unannotated>()?.contains(r#""items":{"type":"string","minLength":8}"#)
+}
+
+// --- Carriers ---
+
+@derive(shape.Schema, shape_fixture_password.Password)
+pub struct Carriers {
+    @shape_fixture_password.Password(min_len: 2)
+    pub maybe: Option<shape_fixture_password.PasswordStr>
+    @shape_fixture_password.Password(min_len: 3)
+    pub patch: std.FieldPatch<shape_fixture_password.PasswordStr>
+    @shape_fixture_password.Password(min_len: 4)
+    pub list: Option<Vec<shape_fixture_password.PasswordStr>>
+    @shape_fixture_password.Password(min_len: 5)
+    pub patch_list: std.FieldPatch<Vec<shape_fixture_password.PasswordStr>>
+    @shape_fixture_password.Password(min_len: 6)
+    pub gaps: Option<Vec<Option<shape_fixture_password.PasswordStr>>>
+    @shape_fixture_password.Password(min_len: 7)
+    pub by_name: Option<Map<str, shape_fixture_password.PasswordStr>>
+    @shape.List(min_items: 1)
+    @shape_fixture_password.Password(min_len: 8)
+    pub sized: std.FieldPatch<Map<str, shape_fixture_password.PasswordStr>>
+    @shape_fixture_password.Password(min_len: 9)
+    pub map_gaps: Option<Map<str, Option<shape_fixture_password.PasswordStr>>>
+}
+
+test "third-party rules skip missing and null values" {
+    assert paths<Carriers>("{}") == "ok"
+    assert paths<Carriers>(r#"{"maybe":null,"patch":null,"list":null,"patch_list":null,"gaps":null,"by_name":null,"sized":null,"map_gaps":null}"#) == "ok"
+    assert paths<Carriers>(r#"{"list":[],"patch_list":[],"gaps":[null],"by_name":{},"map_gaps":{"a":null}}"#) == "ok"
+}
+
+test "third-party rules reach the value inside every carrier" {
+    assert paths<Carriers>(r#"{"maybe":"12","patch":"123","list":["1234"],"patch_list":["12345"],"gaps":[null,"123456"],"by_name":{"a":"1234567"},"sized":{"a":"12345678"},"map_gaps":{"a":"123456789"}}"#) == "ok"
+    assert paths<Carriers>(r#"{"maybe":"1"}"#) == "/maybe"
+    assert paths<Carriers>(r#"{"patch":"12"}"#) == "/patch"
+    assert paths<Carriers>(r#"{"list":["123","1234","123"]}"#) == "/list/0 /list/2"
+    assert paths<Carriers>(r#"{"patch_list":["12345","1234"]}"#) == "/patch_list/1"
+    assert paths<Carriers>(r#"{"gaps":[null,"12345"]}"#) == "/gaps/1"
+    assert paths<Carriers>(r#"{"by_name":{"a":"1234567","b/c":"123456"}}"#) == "/by_name/b~1c"
+    assert paths<Carriers>(r#"{"sized":{}}"#) == "/sized"
+    assert paths<Carriers>(r#"{"sized":{"a":"1234567"}}"#) == "/sized/a"
+    assert paths<Carriers>(r#"{"map_gaps":{"a":null,"b":"12345678"}}"#) == "/map_gaps/b"
+}
+
+@derive(shape.Schema, shape_fixture_password.Password)
+pub struct Listed {
+    @shape.List(min_items: 1, unique_items: true)
+    @shape_fixture_password.Password(min_len: 2)
+    pub list: Vec<shape_fixture_password.PasswordStr>
+    @shape.List(max_items: 1)
+    pub by_name: Map<str, shape_fixture_password.PasswordStr>
+}
+
+test "@shape.List rules and third-party rules both apply" {
+    assert paths<Listed>(r#"{"list":["ab","cd"],"by_name":{"a":"12345678"}}"#) == "ok"
+    assert paths<Listed>(r#"{"list":[],"by_name":{}}"#) == "/list"
+    assert paths<Listed>(r#"{"list":["ab","ab","c"],"by_name":{"a":"1","b":"12345678"}}"#) ==
+        "/list/1 /list/2 /by_name /by_name/a"
+    assert schema_of<Listed>()?.contains(r#""additionalProperties":{"type":"string","minLength":8},"maxProperties":1"#)
+}
+
+// --- Enums, nesting and wrappers ---
+
+@derive(shape.Schema, shape_fixture_password.Password, shape_fixture_geo.Degrees)
+pub enum Access {
+    Open,
+    Code {
+        pub note: str
+        @shape_fixture_password.Password(min_len: 4)
+        pub code: shape_fixture_password.PasswordStr
+    }
+    Codes {
+        @shape_fixture_password.Password(min_len: 5)
+        pub codes: Vec<shape_fixture_password.PasswordStr>
+        @shape_fixture_geo.Degrees(axis: .Latitude)
+        pub lat: shape_fixture_geo.DegreesF64
+        @shape_fixture_password.Password(min_len: 6)
+        pub spare: Option<shape_fixture_password.PasswordStr>
+    }
+}
+
+@derive(shape.Schema, shape_fixture_password.Password)
+@shape.Schema(tag: "kind")
+pub enum Tagged {
+    Pin {
+        @shape_fixture_password.Password(min_len: 4)
+        pub pin: shape_fixture_password.PasswordStr
+    }
+    Pins {
+        @shape_fixture_password.Password(min_len: 6)
+        pub pins: Vec<shape_fixture_password.PasswordStr>
+    }
+}
+
+test "enum payloads use the options of their own variant" {
+    assert paths<Access>(r#""Open""#) == "ok"
+    assert paths<Access>(r#"{"Code":{"note":"","code":"1234"}}"#) == "ok"
+    assert paths<Access>(r#"{"Code":{"note":"","code":"123"}}"#) == "/Code/code"
+    assert paths<Access>(r#"{"Codes":{"codes":["12345"],"lat":0,"spare":"123456"}}"#) == "ok"
+    assert paths<Access>(r#"{"Codes":{"codes":["12345","1234"],"lat":91,"spare":"12345"}}"#) ==
+        "/Codes/codes/1 /Codes/lat /Codes/spare"
+    assert paths<Tagged>(r#"{"kind":"Pin","pin":"123"}"#) == "/pin"
+    assert paths<Tagged>(r#"{"kind":"Pin","pin":"1234"}"#) == "ok"
+    assert paths<Tagged>(r#"{"kind":"Pins","pins":["123456","12345"]}"#) == "/pins/1"
+}
+
+@derive(shape.Schema, shape_fixture_password.Password)
+@shape.Schema(transparent)
+pub struct Strong {
+    @shape_fixture_password.Password(min_len: 12)
+    pub value: shape_fixture_password.PasswordStr
+}
+
+@derive(shape.Schema, shape_fixture_password.Password)
+@shape.Schema(transparent)
+pub struct Row {
+    @shape_fixture_password.Password(min_len: 3)
+    pub values: Vec<shape_fixture_password.PasswordStr>
+}
+
+@derive(shape.Schema)
+pub struct Nested {
+    pub account: Signup
+    pub strong: Strong
+    pub spares: Vec<Strong>
+    pub grid: Vec<Row>
+    pub children: Vec<Nested>
+}
+
+test "a model that only nests third-party models needs no extra derive" {
+    let account = r#"{"password":"0123456789abcdef","old_passwords":["x"]}"#
+    let child = "{\"account\":$account,\"strong\":\"123456789012\",\"spares\":[],\"grid\":[],\"children\":[]}"
+    let raw = "{\"account\":$account,\"strong\":\"short\",\"spares\":[\"123456789012\",\"short\"],\"grid\":[[\"abc\"],[\"abc\",\"ab\"]],\"children\":[$child]}"
+    assert paths<Nested>(raw) ==
+        "/account/old_passwords/0 /strong /spares/1 /grid/1/1 /children/0/account/old_passwords/0"
+}
+
+test "a transparent wrapper describes the rules it carries" {
+    assert schema_of<Strong>()?.contains(r#""type":"string","minLength":12"#)
+    assert schema_of<Row>()?.contains(r#""items":{"type":"string","minLength":3}"#)
+    let wrapper = shape.describe<Strong>()?
+    assert wrapper.defs[0].has_model_check
+}
+
+// --- A bundle ---
+
+/// One derive for every model of an application.
+@deriver(expand_derives: [shape.Schema, shape_fixture_password.Password, shape_fixture_geo.Degrees])
+pub trait Record {}
+
+@derive(Record)
+pub struct Bundled {
+    @shape_fixture_password.Password(min_len: 4)
+    pub code: shape_fixture_password.PasswordStr
+    @shape_fixture_geo.Degrees(axis: .Latitude)
+    pub lat: Option<shape_fixture_geo.DegreesF64>
+    @shape.Str(min_len: 2)
+    pub name: str
+}
+
+test "a bundle can include third-party annotations" {
+    assert paths<Bundled>(r#"{"code":"1234","lat":1,"name":"ab"}"#) == "ok"
+    assert paths<Bundled>(r#"{"code":"123","lat":91,"name":"a"}"#) == "/code /lat /name"
+}
+
+// --- With @shape.Schema options ---
+
+@derive(shape.Schema, shape_fixture_password.Password)
+@shape.Schema(check: Renamed.differ, message: "Choose a new password")
+pub struct Renamed {
+    @shape.Schema(rename: "new/password", check: not_common, message: "This password is too common")
+    @shape_fixture_password.Password(min_len: 4)
+    pub fresh: shape_fixture_password.PasswordStr
+    // The default breaks the rule on purpose.
+    @shape_fixture_password.Password(min_len: 4)
+    pub old: shape_fixture_password.PasswordStr = shape_fixture_password.PasswordStr { value: "" }
+}
+
+pub fn not_common(p: shape_fixture_password.PasswordStr) -> bool { p.value != "pass" && p.value != "abc" }
+
+pub fn Renamed.differ(r: Renamed) -> bool { r.fresh != r.old }
+
+test "names, defaults and Blood checks work on a third-party field" {
+    assert issues<Renamed>(r#"{"new/password":"word","old":"door"}"#) == "ok"
+    // The field check waits for the third-party rules, and the model check for every field.
+    assert issues<Renamed>(r#"{"new/password":"abc","old":"door"}"#) == "/new~1password IssueCode.MinLen: Use at least 4 characters"
+    assert issues<Renamed>(r#"{"new/password":"pass","old":"door"}"#) == "/new~1password IssueCode.Custom: This password is too common"
+    assert issues<Renamed>(r#"{"new/password":"word"}"#) == "/old IssueCode.MinLen: Use at least 4 characters"
+    assert issues<Renamed>(r#"{"new/password":"word","old":"word"}"#) == " IssueCode.Custom: Choose a new password"
+}
+
+test "a third-party value is plain text in JSON" {
+    let v = shape.parse<Bundled>(r#"{"code":"a\"é1","lat":null,"name":"ab"}"#)?
+    assert v.code == shape_fixture_password.PasswordStr { value: "a\"é1" }
+    assert std.json.encode(v) == r#"{"code":"a\"é1","lat":null,"name":"ab"}"#
+    assert issues<Bundled>(r#"{"code":7,"name":"ab"}"#).contains("IssueCode.Decode")
+    assert issues<Bundled>(r#"{"name":"ab"}"#).contains("IssueCode.Missing")
+}
+
+// --- Descriptions ---
+
+test "a runtime description enforces declared constraints and marks the rest" {
+    let d = shape.describe<Signup>()?
+    let .Record { fields, .. } = d.defs[0].kind else { assert false; return }
+    // Like a `check` option: some rules may run only in Blood.
+    assert fields[0].has_field_check && fields[1].has_field_check
+    for raw in [
+        r#"{"password":"0123456789abcdef","old_passwords":[]}"#,
+        r#"{"password":"0123456789abcde","old_passwords":[]}"#,
+        r#"{"password":"0123456789abcdef","old_passwords":["abcdefghijklmnop","x"]}"#,
+        r#"{"password":"0123456789abcdef","old_passwords":["1","2","3","4","5","6"]}"#,
+        r#"{"password":7,"old_passwords":[]}"#,
+    ] {
+        assert d.is_valid_json(raw) == (paths<Signup>(raw) == "ok")
+    }
+    // `require_number` has no JSON Schema form, so only typed parsing refuses this.
+    let no_number = r#"{"password":"abcdefghijklmnop","old_passwords":[]}"#
+    assert d.is_valid_json(no_number)
+    assert issues<Signup>(no_number) == "/password IssueCode.Custom: Add a number"
+}
+
+test "description, parsing and validation agree on third-party limits" {
+    let d = shape.describe<Carriers>()?
+    let places = shape.describe<Access>()?
+    for raw in [
+        "{}", r#"{"maybe":"1"}"#, r#"{"maybe":"12"}"#, r#"{"patch":"12"}"#, r#"{"patch":"123"}"#,
+        r#"{"list":["123"]}"#, r#"{"gaps":[null,"12345"]}"#, r#"{"gaps":[null,"123456"]}"#,
+        r#"{"by_name":{"a":"123456"}}"#, r#"{"sized":{}}"#, r#"{"map_gaps":{"a":null,"b":"1"}}"#,
+    ] {
+        assert d.is_valid_json(raw) == (paths<Carriers>(raw) == "ok")
+        assert shape.is_valid(std.json.decode<Carriers>(raw)?) == (paths<Carriers>(raw) == "ok")
+    }
+    for raw in [
+        r#""Open""#, r#"{"Code":{"note":"","code":"123"}}"#, r#"{"Code":{"note":"","code":"1234"}}"#,
+        r#"{"Codes":{"codes":["1234"],"lat":0}}"#, r#"{"Codes":{"codes":["12345"],"lat":-90.5}}"#,
+        r#"{"Codes":{"codes":["12345"],"lat":-90}}"#,
+    ] {
+        assert places.is_valid_json(raw) == (paths<Access>(raw) == "ok")
+    }
+}
+
+// --- Messages, limits and allocations ---
+
+test "no message contains a submitted value" {
+    let secret = "hunter2zz"
+    for text in [
+        issues<Signup>("{\"password\":\"$secret\",\"old_passwords\":[\"$secret\"]}"),
+        issues<Carriers>("{\"map_gaps\":{\"a\":\"hunter2z\"},\"by_name\":{\"a\":\"hunter\"}}"),
+        issues<Place>("{\"name\":\"Hut\",\"lat\":123.25,\"plain\":true,\"long\":-55.5,\"floor\":1,\"door\":\"abc\",\"gate\":\"hunter\"}"),
+    ] {
+        assert text.contains("IssueCode")
+        assert !text.contains("hunter") && !text.contains("123.25") && !text.contains("55.5")
+    }
+}
+
+test "issue and depth limits stop inside third-party items" {
+    let raw = r#"{"password":"0123456789abcdef","old_passwords":["a","b","c"]}"#
+    let two = try shape.parse_with<Signup>(raw, shape.Limits { max_issues: 2 })
+    let .Err(shape.Error { issues: found, truncated }) = two else { assert false; return }
+    assert found.len() == 2 && truncated
+    let shallow = shape.Limits { max_depth: 1 }
+    let stopped = issues<Signup>(raw, shallow)
+    assert stopped.contains("IssueCode.LimitExceeded")
+}
+
+@derive(shape.Schema, shape_fixture_password.Password, shape_fixture_geo.Degrees)
+pub struct Scalars {
+    @shape_fixture_password.Password(min_len: 4, require_number: true)
+    pub code: shape_fixture_password.PasswordStr
+    @shape_fixture_geo.Degrees(axis: .Latitude, label: "A label that is much longer than an inline string")
+    pub lat: Option<shape_fixture_geo.DegreesF64>
+    @shape_fixture_password.Password(min_len: 2)
+    pub patch: std.FieldPatch<shape_fixture_password.PasswordStr>
+}
+
+@budget(max_heap_allocs: 0)
+priv fn scalars_are_valid() -> bool {
+    shape.is_valid(Scalars {
+        code: shape_fixture_password.PasswordStr { value: "abc1" },
+        lat: .Some(shape_fixture_geo.DegreesF64 { value: 46.05 }),
+        patch: .Set { value: shape_fixture_password.PasswordStr { value: "ab" } },
+    })
+}
+
+test "a valid model with third-party fields allocates nothing" {
+    assert scalars_are_valid()
+}
+
+// --- One annotation for two types, one of them without declared constraints ---
+
+@derive(shape.Schema, shape_fixture_geo.Degrees)
+pub struct Turns {
+    @shape_fixture_geo.Degrees(axis: .Latitude)
+    pub exact: shape_fixture_geo.DegreesF64
+    @shape_fixture_geo.Degrees(axis: .Latitude, lowest: -5)
+    pub whole: Map<str, shape_fixture_geo.DegreesI16>
+}
+
+test "one annotation serves two types and constraints are optional" {
+    assert paths<Turns>(r#"{"exact":-90,"whole":{"a":-5,"b":90}}"#) == "ok"
+    assert paths<Turns>(r#"{"exact":-91,"whole":{"a":-6,"b":91}}"#) == "/exact /whole/a /whole/b"
+    let schema = schema_of<Turns>()?
+    assert schema.contains(r#""additionalProperties":{"type":"integer","minimum":-32768,"maximum":32767}"#)
+    // Only typed parsing knows the rule, and the description says so.
+    let d = shape.describe<Turns>()?
+    assert d.is_valid_json(r#"{"exact":0,"whole":{"a":91}}"#)
+    let .Record { fields, .. } = d.defs[0].kind else { assert false; return }
+    assert fields[1].has_field_check
+}

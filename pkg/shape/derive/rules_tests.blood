@@ -1,0 +1,490 @@
+namespace shape
+
+// --- Rule annotations ---
+
+// Refusals run the generators on sample declarations, so the build holds no broken models.
+
+priv fn int_opt(key: str, value: i64) -> std.meta.AttrArg {
+    std.meta.AttrArg { key: key.clone(), value: .Int { value } }
+}
+
+priv fn text_opt(key: str, value: str) -> std.meta.AttrArg {
+    std.meta.AttrArg { key: key.clone(), value: .Str { value: value.clone() } }
+}
+
+priv fn bool_opt(key: str, value: bool) -> std.meta.AttrArg {
+    std.meta.AttrArg { key: key.clone(), value: .Bool { value } }
+}
+
+priv fn named(id: u64, args: Vec<std.meta.Ty>) -> std.meta.TyNode {
+    .Named { def: std.meta.Def { id }, args: args.clone() }
+}
+
+priv fn extra_def(path: str) -> std.meta.DefInfo {
+    std.meta.DefInfo {
+        name: path.clone(),
+        has_origin: true,
+        shape: .Struct { linear: false, fields: [mk_field("value", 0, [])] },
+        path: path.clone(),
+        generic_path: "",
+        type_args: [],
+    }
+}
+
+// Types a sample field can have, by position.
+priv const T_STR: u64 = 0
+priv const T_U8: u64 = 1
+priv const T_I8: u64 = 2
+priv const T_F64: u64 = 3
+priv const T_BOOL: u64 = 4
+priv const T_EMAIL: u64 = 5
+priv const T_HANDLE: u64 = 6
+priv const T_VEC: u64 = 7
+priv const T_MAP: u64 = 8
+priv const T_OPT_STR: u64 = 9
+priv const T_PATCH_U8: u64 = 10
+priv const T_VEC_U8: u64 = 11
+priv const T_VEC_VEC: u64 = 12
+priv const T_MAP_VEC: u64 = 13
+priv const T_VEC_OPT: u64 = 14
+priv const T_VEC_HANDLE: u64 = 15
+priv const T_OPT_VEC_VEC: u64 = 16
+
+priv fn sample(header: Vec<std.meta.AttrArg>, fields: Vec<std.meta.Field>) -> std.meta.Schema {
+    let str_ty = std.meta.Ty { id: T_STR }
+    let s = make_simple_struct_schema(
+        header,
+        fields,
+        [extra_def("shape.Email"), extra_def("app.Handle"), extra_def("std.Vec"), extra_def("std.Map"),
+            extra_def("std.Option"), extra_def("std.FieldPatch")],
+        [[], [bool_opt("transparent", true)], [], [], [], []],
+        [.Str, .Scalar { kind: .U8 }, .Scalar { kind: .I8 }, .Scalar { kind: .F64 }, .Bool,
+            named(1, []), named(2, []), named(3, [str_ty]), named(4, [str_ty, str_ty]),
+            named(5, [str_ty]), named(6, [std.meta.Ty { id: T_U8 }]), named(3, [std.meta.Ty { id: T_U8 }]),
+            named(3, [std.meta.Ty { id: T_VEC }]), named(4, [str_ty, std.meta.Ty { id: T_VEC }]),
+            named(3, [std.meta.Ty { id: T_OPT_STR }]), named(3, [std.meta.Ty { id: T_HANDLE }]),
+            named(5, [std.meta.Ty { id: T_VEC_VEC }])],
+    )
+    // Accepted plans only need every helper position to exist.
+    for _i in 0..24 { s.uses.push(std.meta.Def { id: 0 }) }
+    s
+}
+
+priv fn plan_for(rule: RuleKind, s: std.meta.Schema) -> std.meta.DerivePlan {
+    match rule {
+        .Str => derive_str(s),
+        .Number => derive_number(s),
+        .Decimal => derive_decimal(s),
+        .List => derive_list(s),
+    }
+}
+
+priv fn refuses(rule: RuleKind, ty: u64, opts: Vec<std.meta.AttrArg>, want: str) needs { std.r#test.Asserts } {
+    match plan_for(rule, sample([], [mk_field("target", ty, opts)])) {
+        .Refuse { field, reason } => {
+            assert field == "target"
+            if !reason.contains(want) { std.r#test.fail_msg("expected `$want` in `$reason`") }
+        }
+        _ => std.r#test.fail_msg("accepted a declaration that should fail with `$want`"),
+    }
+}
+
+priv fn accepts(rule: RuleKind, ty: u64, opts: Vec<std.meta.AttrArg>) -> bool {
+    plan_for(rule, sample([], [mk_field("target", ty, opts)])) is .Emit { .. }
+}
+
+test "each annotation accepts only its own field types" {
+    for ty in [T_STR, T_EMAIL, T_OPT_STR] {
+        assert accepts(.Str, ty, [int_opt("min_len", 1)])
+        refuses(.Number, ty, [int_opt("min", 1)], "@shape.Number is only for number fields")
+        refuses(.Decimal, ty, [text_opt("min", "1")], "@shape.Decimal is only for number fields")
+        refuses(.List, ty, [int_opt("min_items", 1)], "@shape.List is only for Vec and Map fields")
+    }
+    for ty in [T_U8, T_I8, T_F64, T_PATCH_U8] {
+        assert accepts(.Number, ty, [int_opt("min", 1)])
+        assert accepts(.Decimal, ty, [text_opt("min", "1")])
+        refuses(.Str, ty, [int_opt("min_len", 1)], "@shape.Str is only for text fields")
+        refuses(.List, ty, [int_opt("min_items", 1)], "@shape.List is only for Vec and Map fields")
+    }
+    for ty in [T_VEC, T_MAP] {
+        assert accepts(.List, ty, [int_opt("min_items", 1)])
+        assert accepts(.Str, ty, [int_opt("min_len", 1)])
+        refuses(.Number, ty, [int_opt("min", 1)], "@shape.Number is only for number fields")
+    }
+    refuses(.Str, T_BOOL, [int_opt("min_len", 1)], "@shape.Str is only for text fields")
+    assert accepts(.List, T_VEC, [bool_opt("unique_items", true)])
+    refuses(.List, T_MAP, [bool_opt("unique_items", true)], "`unique_items` is only for Vec fields")
+    refuses(.List, T_MAP, [bool_opt("unique_items", false)], "`unique_items` is only for Vec fields")
+}
+
+test "text and number rules reach the items of one collection" {
+    assert accepts(.Number, T_VEC_U8, [int_opt("min", 1)])
+    assert accepts(.Decimal, T_VEC_U8, [text_opt("min", "1")])
+    assert accepts(.Str, T_VEC_OPT, [int_opt("min_len", 1)])
+    refuses(.Str, T_VEC_U8, [int_opt("min_len", 1)], "@shape.Str is only for text fields")
+    refuses(.Number, T_VEC_U8, [int_opt("min", 256)], "out of target type range")
+    refuses(.Str, T_VEC_HANDLE, [int_opt("min_len", 1)], "put the rule on the field inside that type")
+    for ty in [T_VEC_VEC, T_MAP_VEC, T_OPT_VEC_VEC] {
+        assert accepts(.List, ty, [int_opt("min_items", 1)])
+        for (rule, opt) in [(RuleKind.Str, int_opt("min_len", 1)), (RuleKind.Number, int_opt("min", 1)),
+            (RuleKind.Decimal, text_opt("min", "1"))] {
+            refuses(rule, ty, [opt.clone()], "${rule_name(rule)} reaches only one collection level; move the inner collection to a `transparent` type")
+        }
+    }
+}
+
+test "a field cannot change the rules of a user-defined wrapper" {
+    refuses(.Str, T_HANDLE, [int_opt("min_len", 4)], "@shape.Str is only for text fields; put the rule on the field inside")
+    refuses(.Number, T_HANDLE, [int_opt("min", 4)], "@shape.Number is only for number fields")
+    refuses(.Decimal, T_HANDLE, [text_opt("min", "4")], "@shape.Decimal is only for number fields")
+    refuses(.List, T_HANDLE, [int_opt("min_items", 4)], "@shape.List is only for Vec and Map fields")
+}
+
+test "limits that cannot work are refused" {
+    refuses(.Str, T_STR, [int_opt("min_len", -1)], "`min_len` must be non-negative")
+    refuses(.Str, T_STR, [int_opt("max_len", -1)], "`max_len` must be non-negative")
+    refuses(.Str, T_STR, [int_opt("min_len", 3), int_opt("max_len", 2)], "`min_len` cannot exceed `max_len`")
+    refuses(.Str, T_STR, [text_opt("starts_with", "")], "`starts_with` must be nonempty")
+    refuses(.Str, T_STR, [text_opt("ends_with", "")], "`ends_with` must be nonempty")
+    refuses(.List, T_VEC, [int_opt("min_items", -1)], "`min_items` must be non-negative")
+    refuses(.List, T_VEC, [int_opt("max_items", -1)], "`max_items` must be non-negative")
+    refuses(.List, T_MAP, [int_opt("min_items", 3), int_opt("max_items", 2)], "`min_items` cannot exceed `max_items`")
+    refuses(.Number, T_U8, [int_opt("min", 256)], "out of target type range")
+    refuses(.Number, T_U8, [int_opt("min", -1)], "out of range")
+    refuses(.Number, T_U8, [int_opt("gt", 255)], "empty unsigned interval")
+    refuses(.Number, T_I8, [int_opt("lt", -128)], "empty integer interval")
+    refuses(.Number, T_I8, [int_opt("gt", 5), int_opt("lt", 6)], "empty integer interval")
+    refuses(.Number, T_I8, [int_opt("min", 5), int_opt("max", 4)], "empty integer interval")
+    refuses(.Number, T_I8, [int_opt("min", 5), int_opt("gt", 4)], "cannot specify both min and gt")
+    refuses(.Number, T_I8, [int_opt("max", 5), int_opt("lt", 6)], "cannot specify both max and lt")
+    refuses(.Number, T_I8, [int_opt("multiple_of", 0)], "multiple_of must be strictly positive")
+    refuses(.Number, T_F64, [int_opt("multiple_of", -2)], "multiple_of must be strictly positive")
+    refuses(.Decimal, T_U8, [text_opt("min", "0.5")], "must be an integer")
+    refuses(.Decimal, T_F64, [text_opt("min", "0.5"), text_opt("lt", "0.50")], "empty float interval")
+    refuses(.Decimal, T_F64, [text_opt("min", "0.6"), text_opt("max", "0.5")], "empty float interval")
+    refuses(.Decimal, T_F64, [text_opt("multiple_of", "0.0")], "multiple_of must be strictly positive")
+    refuses(.Decimal, T_F64, [text_opt("max", "one")], "invalid `max`")
+    refuses(.Decimal, T_F64, [text_opt("max", "")], "invalid `max`")
+}
+
+test "a trait function name is not an option" {
+    refuses(.Str, T_STR, [std.meta.AttrArg { key: "validate_slot", value: .Fn { def: std.meta.Def { id: 0 } } }],
+        "@shape.Str has no option `validate_slot`")
+}
+
+test "rules on a type or a variant say to move to the field" {
+    let opts: Vec<(RuleKind, std.meta.AttrArg)> = [
+        (.Str, int_opt("min_len", 1)),
+        (.Number, int_opt("min", 1)),
+        (.Decimal, text_opt("min", "1")),
+        (.List, int_opt("min_items", 1)),
+    ]
+    for i in 0..opts.len() {
+        let (rule, opt) = opts[i]
+        let on_type = sample([opt.clone()], [mk_field("value", T_STR, [])])
+        assert plan_for(rule, on_type) is .Refuse { reason, .. }
+            && reason == "${rule_name(rule)} goes on a field; move it to the field it checks"
+        let on_variant = sample([], [])
+        on_variant.defs[0].shape = .Enum {
+            linear: false,
+            variants: [std.meta.Variant { name: "Note", fields: [mk_field("text", T_STR, [])], attrs: [opt.clone()] }],
+        }
+        assert plan_for(rule, on_variant) is .Refuse { field, reason }
+            && field == "Note" && reason.contains("move it to the field it checks")
+    }
+}
+
+test "ignored schema options on a transparent field or a variant are refused" {
+    let check = std.meta.AttrArg { key: "check", value: .Fn { def: std.meta.Def { id: 0 } } }
+    for opt in [check.clone(), text_opt("rename", "other"), bool_opt("omit_empty", true)] {
+        let s = sample([bool_opt("transparent", true)], [mk_field("value", T_STR, [opt.clone()])])
+        let .Err(err) = try parse_target(s) else { assert(false); return }
+        assert err.field == "value"
+        assert err.reason.contains("put `@shape.Schema` options on the transparent type")
+    }
+    for (opt, want) in [
+        (check, "not supported on an enum variant"),
+        (text_opt("message", "no"), "not supported on an enum variant"),
+        (text_opt("format", "code"), "not on an enum variant"),
+        (text_opt("rename_all", "camelCase"), "put `rename_all` on the enum"),
+    ] {
+        let s = sample([], [])
+        s.defs[0].shape = .Enum {
+            linear: false,
+            variants: [std.meta.Variant { name: "Note", fields: [mk_field("text", T_STR, [])], attrs: [opt.clone()] }],
+        }
+        let .Err(err) = try parse_target(s) else { assert(false); return }
+        assert err.field == "Note"
+        assert err.reason.contains(want)
+    }
+}
+
+// --- Third-party annotations ---
+
+// Refusals around third-party types, on sample declarations like those above.
+// Def 0 is the model, def 1 the annotation trait.
+
+priv const C_STR: u64 = 0
+priv const C_U8: u64 = 1
+priv const C_BOOL: u64 = 2
+priv const C_RULES: u64 = 3
+priv const C_LINK: u64 = 4
+priv const C_PASSWORD: u64 = 5
+priv const C_OPT: u64 = 6
+priv const C_PATCH: u64 = 7
+priv const C_VEC: u64 = 8
+priv const C_MAP: u64 = 9
+priv const C_OPT_VEC: u64 = 10
+priv const C_PATCH_MAP: u64 = 11
+priv const C_VEC_OPT: u64 = 12
+priv const C_VEC_VEC: u64 = 13
+priv const C_MAP_VEC: u64 = 14
+priv const C_OPT_VEC_VEC: u64 = 15
+priv const C_PAGE: u64 = 16
+priv const C_VEC_STR: u64 = 17
+priv const C_VEC_PAGE: u64 = 18
+// Another type with the same rules, which `uses:` does not list.
+priv const C_UNLISTED: u64 = 19
+// Types with rules of their own. The link of the first names the options of `@custom.Password`.
+priv const C_OPTIONS: u64 = 20
+priv const C_MEMO_RULES: u64 = 21
+priv const C_MEMO_LINK: u64 = 22
+priv const C_MEMO: u64 = 23
+priv const C_VEC_MEMO: u64 = 24
+priv const C_OTHER_RULES: u64 = 25
+priv const C_OTHER_LINK: u64 = 26
+priv const C_OTHER: u64 = 27
+
+priv const D_OPTIONS: u64 = 2
+priv const D_PASSWORD: u64 = 5
+
+priv fn struct_def(path: str, fields: Vec<std.meta.Field>) -> std.meta.DefInfo {
+    std.meta.DefInfo { shape: .Struct { linear: false, fields: fields.clone() }, ..extra_def(path) }
+}
+
+priv fn arg_ty(id: u64) -> Vec<std.meta.Ty> { [std.meta.Ty { id }] }
+
+priv fn option_field(name: str, ty: u64, required: bool) -> std.meta.Field {
+    let default: std.meta.Default = if required { .Required } else { .Computed }
+    std.meta.Field { default, ..mk_field(name, ty, []) }
+}
+
+priv fn third_party(
+    header: Vec<std.meta.AttrArg>,
+    fields: Vec<std.meta.Field>,
+    required: bool = false,
+) -> std.meta.Schema {
+    let link = option_field("link", C_LINK, false)
+    let options: Vec<std.meta.Field> = [option_field("min_len", C_U8, required), option_field("require_number", C_BOOL, false)]
+    let s = make_simple_struct_schema(
+        header,
+        fields,
+        [
+            extra_def("custom.Password"),
+            struct_def("custom.PasswordOptions", options),
+            struct_def("custom.PasswordRules", []),
+            struct_def("shape.Link", []),
+            struct_def("custom.PasswordStr", [mk_field("value", C_STR, []), link.clone()]),
+            extra_def("std.Option"), extra_def("std.FieldPatch"), extra_def("std.Vec"), extra_def("std.Map"),
+            extra_def("app.Page"),
+            struct_def("custom.Pin", [mk_field("value", C_STR, []), link]),
+            struct_def("custom.MemoRules", []),
+            struct_def("custom.Memo", [mk_field("value", C_STR, []), option_field("link", C_MEMO_LINK, false)]),
+            struct_def("other.Text", [mk_field("value", C_STR, []), option_field("link", C_OTHER_LINK, false)]),
+        ],
+        [],
+        [
+            .Str, .Scalar { kind: .U8 }, .Bool,
+            named(3, arg_ty(C_BOOL)), named(4, arg_ty(C_RULES)), named(5, []),
+            named(6, arg_ty(C_PASSWORD)), named(7, arg_ty(C_PASSWORD)), named(8, arg_ty(C_PASSWORD)),
+            named(9, [std.meta.Ty { id: C_STR }, std.meta.Ty { id: C_PASSWORD }]),
+            named(6, arg_ty(C_VEC)), named(7, arg_ty(C_MAP)), named(8, arg_ty(C_OPT)),
+            named(8, arg_ty(C_VEC)), named(9, [std.meta.Ty { id: C_STR }, std.meta.Ty { id: C_VEC }]),
+            named(6, arg_ty(C_VEC_VEC)), named(10, arg_ty(C_PASSWORD)), named(8, arg_ty(C_STR)),
+            named(8, arg_ty(C_PAGE)), named(11, []),
+            named(2, []), named(12, arg_ty(C_OPTIONS)), named(4, arg_ty(C_MEMO_RULES)), named(13, []),
+            named(8, arg_ty(C_MEMO)),
+            named(12, arg_ty(C_BOOL)), named(4, arg_ty(C_OTHER_RULES)), named(14, []),
+        ],
+    )
+    s.trait_def = std.meta.Def { id: 1 }
+    s.uses = [std.meta.Def { id: D_OPTIONS }, std.meta.Def { id: D_PASSWORD }]
+    s
+}
+
+priv fn expect_refusal(plan: std.meta.DerivePlan, at: str, want: str) needs { std.r#test.Asserts } {
+    match plan {
+        .Refuse { field, reason } => {
+            assert field == at
+            if !reason.contains(want) { std.r#test.fail_msg("expected `$want` in `$reason`") }
+        }
+        _ => std.r#test.fail_msg("accepted a declaration that should fail with `$want`"),
+    }
+}
+
+test "a third-party annotation accepts its own type in every supported carrier" {
+    for ty in [C_PASSWORD, C_OPT, C_PATCH, C_VEC, C_MAP, C_OPT_VEC, C_PATCH_MAP, C_VEC_OPT] {
+        let s = third_party([], [mk_field("target", ty, [int_opt("min_len", 1)])])
+        assert derive_options(s) is .Emit { .. }
+        let parsed = parse_target(s)?
+        assert parsed.fields[0].custom.is_some()
+    }
+}
+
+test "a third-party annotation on any other type is refused" {
+    for ty in [C_STR, C_U8, C_BOOL, C_VEC_STR, C_PAGE, C_VEC_VEC, C_MAP_VEC, C_OPT_VEC_VEC] {
+        let s = third_party([], [mk_field("target", ty, [int_opt("min_len", 1)])])
+        expect_refusal(derive_options(s), "target", "@custom.Password is only for custom.PasswordStr fields")
+    }
+}
+
+test "Core refuses every place it cannot connect to third-party rules" {
+    // With or without the annotation: Core cannot see it, so the type alone decides.
+    for ty in [C_VEC_VEC, C_MAP_VEC, C_OPT_VEC_VEC, C_PAGE, C_VEC_PAGE] {
+        let record = third_party([], [mk_field("target", ty, [])])
+        let wrapper = third_party([bool_opt("transparent", true)], [mk_field("target", ty, [])])
+        let payload = third_party([], [])
+        payload.defs[0].shape = .Enum {
+            linear: false,
+            variants: [std.meta.Variant { name: "Note", fields: [mk_field("target", ty, [])], attrs: [] }],
+        }
+        for s in [record, wrapper, payload] {
+            // A wrapper around any `Option` is refused earlier, by another rule.
+            if ty == C_OPT_VEC_VEC && s.def_attrs[0].len() > 0 { continue }
+            let .Err(err) = try parse_target(s) else { assert false; return }
+            assert err.field == "target"
+            assert err.reason.contains("a third-party type can be a field")
+        }
+    }
+}
+
+test "built-in rules do not apply to a third-party type" {
+    for rule in [RuleKind.Str, RuleKind.Number, RuleKind.Decimal, RuleKind.List] {
+        let s = third_party([], [mk_field("target", C_PASSWORD, [int_opt("min_len", 1)])])
+        expect_refusal(plan_for(rule, s), "target", "a third-party type is checked by its own annotation")
+    }
+}
+
+test "a third-party annotation on a type or a variant is refused" {
+    let on_type = third_party([int_opt("min_len", 1)], [mk_field("target", C_PASSWORD, [])])
+    expect_refusal(derive_options(on_type), "", "@custom.Password goes on a field")
+    let on_variant = third_party([], [])
+    on_variant.defs[0].shape = .Enum {
+        linear: false,
+        variants: [std.meta.Variant {
+            name: "Note", fields: [mk_field("target", C_PASSWORD, [])], attrs: [int_opt("min_len", 1)],
+        }],
+    }
+    expect_refusal(derive_options(on_variant), "Note", "@custom.Password goes on a field")
+}
+
+test "a trait function name is not a third-party option" {
+    let key = std.meta.AttrArg { key: "options", value: .Fn { def: std.meta.Def { id: 0 } } }
+    let s = third_party([], [mk_field("target", C_PASSWORD, [key])])
+    expect_refusal(derive_options(s), "target", "@custom.Password has no option `options`")
+}
+
+test "an option without a default makes the annotation required" {
+    for ty in [C_PASSWORD, C_OPT, C_VEC, C_MAP] {
+        let missing = third_party([], [mk_field("target", ty, [])], true)
+        expect_refusal(derive_options(missing), "target", "this type needs @custom.Password(min_len: ..)")
+    }
+    let present = third_party([], [mk_field("target", C_VEC, [int_opt("min_len", 1)])], true)
+    assert derive_options(present) is .Emit { .. }
+    // A model without the type needs no annotation.
+    assert derive_options(third_party([], [mk_field("target", C_STR, [])], true)) is .Emit { .. }
+}
+
+test "a type whose link names the options must be in `uses:`, even with rules of its own" {
+    for ty in [C_MEMO, C_VEC_MEMO] {
+        for required in [true, false] {
+            let s = third_party([], [mk_field("target", ty, [])], required)
+            expect_refusal(derive_options(s), "target", "add `custom.Memo` to the `uses:` of @custom.Password")
+            s.uses.push(std.meta.Def { id: 13 })
+            if !required { assert derive_options(s) is .Emit { .. } }
+        }
+    }
+    // Nothing connects this type to `@custom.Password`, so another annotation may own it.
+    assert derive_options(third_party([], [mk_field("target", C_OTHER, [])], true)) is .Emit { .. }
+}
+
+test "mistakes in the annotation's own declaration are refused" {
+    let unlisted = third_party([], [mk_field("target", C_UNLISTED, [])])
+    expect_refusal(derive_options(unlisted), "target", "add `custom.Pin` to the `uses:` of @custom.Password")
+    let no_types = third_party([], [])
+    no_types.uses = [std.meta.Def { id: D_OPTIONS }]
+    expect_refusal(derive_options(no_types), "", "must list its options struct and then its field types")
+    let not_linked = third_party([], [])
+    not_linked.uses = [std.meta.Def { id: D_OPTIONS }, std.meta.Def { id: D_OPTIONS }]
+    expect_refusal(derive_options(not_linked), "", "`custom.PasswordOptions` has no `shape.Link`")
+}
+
+test "a third-party type must hold one public plain value and one link" {
+    let link = option_field("link", C_LINK, false)
+    let value = mk_field("value", C_STR, [])
+    let cases: Vec<(Vec<std.meta.Field>, str)> = [
+        ([value.clone()], "shape.CustomValue needs a `shape.Link` field"),
+        ([link.clone()], "must hold one value next to its `shape.Link`"),
+        ([value.clone(), mk_field("more", C_STR, []), link.clone()], "must hold one value next to its `shape.Link`"),
+        ([value.clone(), link.clone(), link.clone()], "exactly one `shape.Link`"),
+        ([mk_field("value", C_VEC_STR, []), link.clone()], "must be a public `str` or number"),
+        ([std.meta.Field { private: true, ..value.clone() }, link.clone()], "must be a public `str` or number"),
+    ]
+    for (fields, want) in cases {
+        expect_refusal(derive_custom_value(third_party([], fields)), "", want)
+    }
+    for bad in [mk_field("link", C_LINK, []), std.meta.Field { private: true, ..link.clone() }] {
+        expect_refusal(derive_custom_value(third_party([], [value.clone(), bad.clone()])), "link", "make the link public and give it a default")
+    }
+    assert derive_custom_value(third_party([], [value, link])) is .Items { .. }
+}
+
+// --- Limits that no value can meet ---
+
+test "a start or end longer than max_len is refused" {
+    let long = text_opt("starts_with", "äbcd")
+    refuses(.Str, T_STR, [long.clone(), int_opt("max_len", 3)], "need 4 characters, more than `max_len`")
+    assert accepts(.Str, T_STR, [long.clone(), int_opt("max_len", 4)])
+    refuses(.Str, T_OPT_STR, [text_opt("ends_with", "abcd"), int_opt("max_len", 3)], "need 4 characters")
+    refuses(.Str, T_VEC, [text_opt("ends_with", "abcd"), int_opt("max_len", 3)], "need 4 characters")
+}
+
+test "a start and an end may share characters" {
+    // "aba" starts with "ab" and ends with "ba".
+    let both = [text_opt("starts_with", "ab"), text_opt("ends_with", "ba")]
+    assert accepts(.Str, T_STR, [both[0].clone(), both[1].clone(), int_opt("max_len", 3)])
+    refuses(.Str, T_STR, [both[0].clone(), both[1].clone(), int_opt("max_len", 2)], "need 3 characters")
+    refuses(.Str, T_STR, [text_opt("starts_with", "ab"), text_opt("ends_with", "cd"), int_opt("max_len", 3)], "need 4 characters")
+    assert accepts(.Str, T_STR, [text_opt("starts_with", "xaé"), text_opt("ends_with", "aé"), int_opt("max_len", 3)])
+    // "é" and "ë" share their first byte only.
+    refuses(.Str, T_STR, [text_opt("starts_with", "é"), text_opt("ends_with", "ë"), int_opt("max_len", 1)], "need 2 characters")
+}
+
+test "a length that no text of a format has is refused" {
+    refuses(.Str, T_EMAIL, [int_opt("max_len", 2)], "the shortest `email` has 3 characters")
+    assert accepts(.Str, T_EMAIL, [int_opt("max_len", 3)])
+    refuses(.Str, T_EMAIL, [int_opt("min_len", 255)], "the longest `email` has 254 characters")
+    assert accepts(.Str, T_EMAIL, [int_opt("min_len", 254)])
+    assert accepts(.Str, T_STR, [int_opt("min_len", 255)])
+}
+
+test "the shortest and longest text of each format match its check" {
+    let samples: Vec<(u8, str)> = [
+        (0, "a@b"), (1, "123e4567-e89b-12d3-a456-426614174000"), (2, "a:"), (3, "2028-02-29"),
+        (4, "2028-02-29T10:00:00Z"), (5, "1.1.1.1"), (5, "255.255.255.255"), (6, "::"),
+        (6, "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255"), (7, "a"),
+    ]
+    for (id, text) in samples {
+        let (shortest, longest) = format_length(id)
+        assert check_builtin_format_by_name(builtin_format_name(id), text)
+        assert text.len() >= shortest && text.len() <= (longest ?? text.len())
+    }
+}
+
+test "a distinct list longer than its item type allows is refused" {
+    let unique = bool_opt("unique_items", true)
+    refuses(.List, T_VEC_U8, [unique.clone(), int_opt("min_items", 257)], "only 256 different values")
+    assert accepts(.List, T_VEC_U8, [unique.clone(), int_opt("min_items", 256)])
+    assert accepts(.List, T_VEC_U8, [int_opt("min_items", 257)])
+    assert accepts(.List, T_VEC, [unique.clone(), int_opt("min_items", 70000)])
+}

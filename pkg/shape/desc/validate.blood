@@ -1,0 +1,1109 @@
+namespace shape
+
+// --- Validating JSON against a description ---
+
+priv fn obj_find_key(keys: [str], target: str) -> Option<u64> {
+    for i in 0..keys.len() {
+        if keys[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn validate_type_schema_dyn(
+    d: Description,
+    ts: TypeSchema,
+    val: std.json.Value,
+    mut ctx: Context,
+) {
+    match ts.kind {
+        .Record { fields, deny_unknown_fields } => {
+            match val {
+                .Object { keys, values } => {
+                    validate_record_fields_dyn(
+                        d,
+                        ts.imported,
+                        fields.view_of(),
+                        deny_unknown_fields,
+                        .None,
+                        keys.slice(0, keys.len()),
+                        values.slice(0, values.len()),
+                        mut ctx,
+                    )
+                }
+                _ => ctx.record(.Decode, value_type_message("an object", val)),
+            }
+        }
+        .Enum { variants, tag, deny_unknown_fields } => {
+            if tag is .Some(key) {
+                validate_tagged_dyn(d, ts.imported, variants, key, deny_unknown_fields, val, mut ctx)
+            } else {
+                validate_variant_dyn(d, ts.imported, variants, deny_unknown_fields, val, mut ctx)
+            }
+        }
+        .Value { inner, format, constraints } => {
+            let before = ctx.issue_count()
+            validate_type_ref_dyn(d, ts.imported, inner, constraints, val, mut ctx)
+            if !ctx.stopped() && ctx.issue_count() == before {
+                check_value_format(format, val, mut ctx)
+            }
+        }
+    }
+}
+
+// Report a mistake at one key of the current object.
+priv fn record_at(mut ctx: Context, key: str, code: IssueCode, message: str) {
+    if ctx.push_key(key) {
+        ctx.record(code, message)
+        ctx.pop_segment()
+    }
+}
+
+// An enum whose variant is named by the key `tag`, next to its fields.
+priv fn validate_tagged_dyn(
+    d: Description,
+    imported: bool,
+    variants: [VariantSchema],
+    tag: str,
+    deny_unknown_fields: bool,
+    val: std.json.Value,
+    mut ctx: Context,
+) {
+    let .Object { keys, values } = val else {
+        ctx.record(.Decode, value_type_message("an object", val))
+        return
+    }
+    let names = keys.slice(0, keys.len())
+    let .Some(at) = obj_find_key(names, tag) else {
+        record_at(mut ctx, tag, .Missing, "This field is required to select a variant")
+        return
+    }
+    let .Some(name) = values[at].as_str() else {
+        record_at(mut ctx, tag, .Decode, value_type_message("a string", values[at]))
+        return
+    }
+    for v in variants {
+        if v.wire_name != name { continue }
+        validate_record_fields_dyn(
+            d, imported, v.fields, deny_unknown_fields, .Some(tag.clone()),
+            names, values.slice(0, values.len()), mut ctx,
+        )
+        return
+    }
+    record_at(mut ctx, tag, .Decode, choice_message(variants, true))
+}
+
+// An enum written as the name of a variant, or as an object with that name as its only key.
+priv fn validate_variant_dyn(
+    d: Description,
+    imported: bool,
+    variants: [VariantSchema],
+    deny_unknown_fields: bool,
+    val: std.json.Value,
+    mut ctx: Context,
+) {
+    match val {
+        .Str { value: name } => {
+            for v in variants {
+                // The name alone stands for a variant whose fields may all be missing.
+                let bare = v.fields.len() == 0 || (!imported && v.fields.view_of().all { f => f.presence != .Required })
+                if v.wire_name != name || !bare { continue }
+                if v.fields.len() > 0 && ctx.enter_container() {
+                    if ctx.push_key(name) {
+                        validate_record_fields_dyn(d, false, v.fields, deny_unknown_fields, .None, [], [], mut ctx)
+                        ctx.pop_segment()
+                    }
+                    ctx.leave_container()
+                }
+                return
+            }
+            ctx.record(.Decode, choice_message(variants, false))
+        }
+        .Object { keys, values } => {
+            if keys.len() != 1 {
+                ctx.record(.Decode, "Provide an object with exactly one variant name")
+                return
+            }
+            for v in variants {
+                if v.wire_name != keys[0] || (imported && v.fields.len() == 0) { continue }
+                if !ctx.enter_container() { return }
+                if ctx.push_key(keys[0]) {
+                    if values[0] is .Object { keys: names, values: payload } {
+                        validate_record_fields_dyn(
+                            d, imported, v.fields, deny_unknown_fields, .None,
+                            names.slice(0, names.len()), payload.slice(0, payload.len()), mut ctx,
+                        )
+                    } else {
+                        ctx.record(.Decode, value_type_message("an object", values[0]))
+                    }
+                    ctx.pop_segment()
+                }
+                ctx.leave_container()
+                return
+            }
+            ctx.record(.Decode, "Use a valid variant name for this object")
+        }
+        _ => ctx.record(.Decode, value_type_message("a string or an object", val)),
+    }
+}
+
+priv fn check_value_format(format: Option<str>, val: std.json.Value, mut ctx: Context) {
+    if format is .Some(fmt) {
+        if val is .Str { value } {
+            if !check_builtin_format_by_name(fmt, value) {
+                ctx.record(.Format, format_message(fmt))
+            }
+        }
+    }
+}
+
+// Follow checked aliases iteratively. Recursive records can reach the same
+// chain at every level, so a call frame per alias would multiply stack depth.
+priv fn validate_named_dyn(
+    d: Description,
+    start: u64,
+    val: std.json.Value,
+    mut ctx: Context,
+) {
+    let aliases: Vec<u64> = []
+    let pos = start
+    while d.index.aliases[pos] is .Some(next) {
+        if val is .Null {
+            if d.defs[pos].kind is .Value { inner, .. } {
+                if inner is .Nullable { .. } {
+                    return
+                }
+            }
+        }
+        aliases.push(pos)
+        pos = next
+    }
+    let before = ctx.issue_count()
+    validate_type_schema_dyn(d, d.defs[pos], val, mut ctx)
+    let n = aliases.len()
+    while n > 0 && !ctx.stopped() && ctx.issue_count() == before {
+        n -= 1
+        if d.defs[aliases[n]].kind is .Value { constraints, format, .. } {
+            check_ref_siblings(constraints, d.index.targets[pos], val, mut ctx)
+            if !ctx.stopped() && ctx.issue_count() == before {
+                check_value_format(format, val, mut ctx)
+            }
+        }
+        pos = aliases[n]
+    }
+}
+
+// Map values that a later value of the same key replaces.
+priv fn replaced_values(keys: [str]) -> Vec<bool> {
+    repeated_later(keys, sorted_key_positions(keys))
+}
+
+priv fn check_items_dyn(count: u64, c: Constraints, mut ctx: Context) {
+    if c.min_items is .Some(n) { shape.internal.check_items_min(count, n, mut ctx) }
+    if c.max_items is .Some(n) { shape.internal.check_items_max(count, n, mut ctx) }
+}
+
+// The rules a collection sets for each of its items.
+priv fn item_constraints(c: Constraints) -> Constraints {
+    match c.items { .Some(each) => each.view().to_owned(), .None => Constraints {} }
+}
+
+// A reference can add constraints to the target. Apply these only after
+// validating the target and without walking its children a second time.
+priv fn check_ref_siblings(c: Constraints, target: ReferenceTarget, val: std.json.Value, mut ctx: Context) {
+    if c == (Constraints {}) {
+        return
+    }
+    match val {
+        .Str { value } => check_str_constraints_dyn(value, c, mut ctx),
+        .Number { value } => {
+            let dec = if target.float_bits > 0 {
+                float_as_decimal(value.text, target.float_bits)
+            } else {
+                (try shape.internal.parse_exact_decimal(value.text)).ok()
+            }
+            if dec is .Some(d) { check_num_constraints_dyn(d, c, mut ctx) }
+        }
+        .List { items } => {
+            check_items_dyn(items.len(), c, mut ctx)
+            if c.unique_items && !target.unique && ctx.enter_container() {
+                check_unique_values(items.slice(0, items.len()), target.item_float_bits, mut ctx)
+                ctx.leave_container()
+            }
+            if c.items is .Some(each) {
+                for i in 0..items.len() {
+                    if ctx.stopped() || !ctx.push_index(i) { break }
+                    check_ref_siblings(each.view(), ReferenceTarget { float_bits: target.item_float_bits }, items[i], mut ctx)
+                    ctx.pop_segment()
+                }
+            }
+        }
+        .Object { keys, values } => {
+            if target.is_map {
+                let replaced = replaced_values(keys.slice(0, keys.len()))
+                let count = replaced.count { gone => !gone }
+                check_items_dyn(count, c, mut ctx)
+                if c.items is .Some(each) {
+                    for i in 0..keys.len() {
+                        if replaced[i] { continue }
+                        if ctx.stopped() || !ctx.push_key(keys[i]) { break }
+                        check_ref_siblings(each.view(), ReferenceTarget { float_bits: target.item_float_bits }, values[i], mut ctx)
+                        ctx.pop_segment()
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn check_int_dyn(text: str, imported: bool, signed: bool, bits: u8, c: Constraints, mut ctx: Context) {
+    if !imported && !is_plain_integer(text, signed) {
+        ctx.record(.Decode, integer_range_message(signed, bits))
+        return
+    }
+    let dec = shape.internal.parse_exact_decimal(text) catch {
+        shape.internal.NumError { .. } => {
+            ctx.record(.Decode, "Expected an integer within the supported range")
+            return
+        }
+    }
+    if !check_int_in_range(dec, signed, bits) {
+        ctx.record(.Decode, integer_range_message(signed, bits))
+        return
+    }
+    check_num_constraints_dyn(dec, c, mut ctx)
+}
+
+priv fn validate_list_dyn(d: Description, imported: bool, item: TypeRef, c: Constraints, items: [std.json.Value], mut ctx: Context) {
+    let each = item_constraints(c)
+    check_items_dyn(items.len(), c, mut ctx)
+    if !ctx.enter_container() {
+        return
+    }
+    if c.unique_items && !c.unique_items_schema {
+        check_unique_typed(d, item, items, mut ctx)
+    } else if c.unique_items {
+        let bits = float_bits_of(d, item)
+        check_unique_values(items, bits, mut ctx)
+    }
+    for i in 0..items.len() {
+        if ctx.stopped() {
+            break
+        }
+        if !ctx.push_index(i) {
+            break
+        }
+        validate_type_ref_dyn(d, imported, item, each, items[i], mut ctx)
+        ctx.pop_segment()
+    }
+    ctx.leave_container()
+}
+
+priv fn validate_map_dyn(
+    d: Description, imported: bool, value: TypeRef, c: Constraints, keys: [str], values: [std.json.Value], mut ctx: Context,
+) {
+    let each = item_constraints(c)
+    let replaced = replaced_values(keys)
+    let count = replaced.count { gone => !gone }
+    check_items_dyn(count, c, mut ctx)
+    if !ctx.enter_container() {
+        return
+    }
+    for i in 0..keys.len() {
+        if ctx.stopped() {
+            break
+        }
+        if !ctx.push_key(keys[i]) {
+            break
+        }
+        // A typed model reads a replaced value too, but checks no rules on it.
+        let outer = ctx.reading_only
+        ctx.reading_only = outer || replaced[i]
+        validate_type_ref_dyn(d, imported, value, each, values[i], mut ctx)
+        ctx.reading_only = outer
+        ctx.pop_segment()
+    }
+    ctx.leave_container()
+}
+
+priv fn validate_type_ref_dyn(
+    d: Description,
+    imported: bool,
+    ty: TypeRef,
+    c: Constraints,
+    val: std.json.Value,
+    mut ctx: Context,
+) {
+    if ctx.stopped() {
+        return
+    }
+    if val is .Object { keys, values } {
+        if keys.len() != values.len() {
+            ctx.record(.Decode, "Expected a valid JSON object")
+            return
+        }
+    }
+    match ty {
+        .Bool => {
+            if !(val is .Bool { .. }) {
+                ctx.record(.Decode, value_type_message("a boolean", val))
+            }
+        }
+        .Str => {
+            match val {
+                .Str { value: s } => check_str_constraints_dyn(s, c, mut ctx),
+                _ => ctx.record(.Decode, value_type_message("a string", val)),
+            }
+        }
+        .Int { signed, bits } => {
+            match val {
+                .Number { value: num } => check_int_dyn(num.text, imported, signed, bits, c, mut ctx),
+                _ => ctx.record(.Decode, value_type_message("an integer", val)),
+            }
+        }
+        .Float { bits } => {
+            match val {
+                .Number { value: num } => {
+                    let .Some(dec) = float_as_decimal(num.text, bits) else {
+                        ctx.record(.Decode, "Expected a number within the supported range")
+                        return
+                    }
+                    check_num_constraints_dyn(dec, c, mut ctx)
+                }
+                _ => ctx.record(.Decode, value_type_message("a number", val)),
+            }
+        }
+        .Vec { item } => {
+            match val {
+                .List { items } => validate_list_dyn(d, imported, item.view(), c, items.slice(0, items.len()), mut ctx),
+                _ => ctx.record(.Decode, value_type_message("an array", val)),
+            }
+        }
+        .Map { value } => {
+            match val {
+                .Object { keys, values } => validate_map_dyn(
+                    d, imported, value.view(), c, keys.slice(0, keys.len()), values.slice(0, values.len()), mut ctx,
+                ),
+                _ => ctx.record(.Decode, value_type_message("an object", val)),
+            }
+        }
+        .Nullable { inner } => {
+            if !(val is .Null) {
+                validate_type_ref_dyn(d, imported, inner.view(), c, val, mut ctx)
+            }
+        }
+        .Named { id } => {
+            let .Some(idx) = position_of(d, id) else {
+                ctx.record(.UnsupportedProfile, "referenced type definition not found")
+                return
+            }
+            let before = ctx.issue_count()
+            validate_named_dyn(d, idx, val, mut ctx)
+            if !ctx.stopped() && ctx.issue_count() == before {
+                check_ref_siblings(c, d.index.targets[idx], val, mut ctx)
+            }
+        }
+    }
+}
+
+/// Validate an already-parsed `std.json.Value` against this `Description` under explicit limits.
+pub fn Description.validate_value_with(d: Description, val: std.json.Value, limits: Limits) fails { Error } {
+    Limits.validate(limits)?
+    let ctx = Context.new(limits)?
+    validate_type_ref_dyn(d, false, d.root, Constraints {}, val, mut ctx)
+    ctx.finish()?
+}
+
+/// Validate an already-parsed `std.json.Value` against this `Description` under default limits.
+pub fn Description.validate_value(d: Description, val: std.json.Value) fails { Error } {
+    d.validate_value_with(val, Limits.default())?
+}
+
+/// Parse a JSON string and validate it against this `Description` under explicit limits.
+pub fn Description.validate_json_with(d: Description, raw: str, limits: Limits) -> std.json.Value fails { Error } {
+    Limits.validate(limits)?
+    if raw.len() > limits.max_input_bytes {
+        fail Error.single("", .LimitExceeded, input_size_message(limits.max_input_bytes))
+    }
+    let val = std.json.Value.parse(raw) catch { bad => fail Error.from_json_bad(bad, limits.max_path_bytes) }
+    d.validate_value_with(val, limits)?
+    val
+}
+
+/// Parse a JSON string and validate it against this `Description` under default limits.
+pub fn Description.validate_json(d: Description, raw: str) -> std.json.Value fails { Error } {
+    d.validate_json_with(raw, Limits.default())?
+}
+
+/// Return `true` iff `raw` parses and validates against this `Description` under default limits.
+pub fn Description.is_valid_json(d: Description, raw: str) -> bool {
+    (try d.validate_json(raw)).is_ok()
+}
+
+/// Return `true` iff `val` validates against this `Description` under default limits.
+pub fn Description.is_valid_value(d: Description, val: std.json.Value) -> bool {
+    (try d.validate_value(val)).is_ok()
+}
+
+// --- Records ---
+
+// The keys of one JSON object against the fields of a record or an enum variant.
+
+// Whether a key that this record reads was sent twice. Unknown keys are ignored, so they may repeat.
+priv fn has_repeated_field(fields: [FieldSchema], extra_tag: Option<str>, keys: [str], order: [u64]) -> bool {
+    if !has_duplicate_keys(keys, order) {
+        return false
+    }
+    for f in fields {
+        if is_repeated_key(keys, order, f.wire_name) {
+            return true
+        }
+        if f.alias is .Some(alias) {
+            if is_repeated_key(keys, order, alias) {
+                return true
+            }
+        }
+    }
+    if extra_tag is .Some(tag) { is_repeated_key(keys, order, tag) } else { false }
+}
+
+// The value a missing key stands for, if the description knows it.
+priv fn missing_value_of(f: FieldSchema) -> Option<std.json.Value> {
+    if f.missing_value is .Some(v) {
+        return .Some(v.clone())
+    }
+    if f.presence == .Defaulted {
+        if f.default_value is .Literal { value } {
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
+priv fn check_record_keys(
+    fields: [FieldSchema],
+    extra_tag: Option<str>,
+    keys: [str],
+    order: [u64],
+    mut ctx: Context,
+) {
+    let known = Vec.with_capacity<bool>(keys.len())
+    for _i in 0..keys.len() {
+        known.push(false)
+    }
+    for f in fields {
+        if find_sorted_key(keys, order, f.wire_name) is .Some(i) {
+            known[i] = true
+        }
+        if f.alias is .Some(alias) {
+            if find_sorted_key(keys, order, alias) is .Some(i) {
+                known[i] = true
+            }
+        }
+    }
+    if extra_tag is .Some(tag) {
+        if find_sorted_key(keys, order, tag) is .Some(i) {
+            known[i] = true
+        }
+    }
+    for i in 0..keys.len() {
+        if ctx.stopped() {
+            break
+        }
+        if !known[i] { record_at(mut ctx, keys[i], .Decode, "This field is not allowed") }
+    }
+}
+
+priv fn validate_record_fields_dyn(
+    d: Description,
+    imported: bool,
+    fields: [FieldSchema],
+    deny_unknown_fields: bool,
+    extra_tag: Option<str>,
+    keys: [str],
+    values: [std.json.Value],
+    mut ctx: Context,
+) {
+    if !ctx.enter_container() {
+        return
+    }
+    let order = sorted_key_positions(keys)
+    if keys.len() != values.len() || has_repeated_field(fields, extra_tag, keys, order) {
+        ctx.record(.Decode, "Provide each field only once")
+        ctx.leave_container()
+        return
+    }
+    if deny_unknown_fields {
+        check_record_keys(fields, extra_tag, keys, order, mut ctx)
+    }
+    for i in 0..fields.len() {
+        if ctx.stopped() {
+            break
+        }
+        let f = fields[i]
+        let wire_idx = find_sorted_key(keys, order, f.wire_name)
+        let alias_idx: Option<u64> = match f.alias {
+            .Some(al) => find_sorted_key(keys, order, al),
+            .None => .None,
+        }
+        if wire_idx.is_some() && alias_idx.is_some() {
+            record_at(mut ctx, f.wire_name, .Decode, "Provide this field only once using its name or alias")
+            continue
+        }
+        let found_idx: Option<u64> = match wire_idx {
+            .Some(idx) => .Some(idx),
+            .None => alias_idx,
+        }
+        match found_idx {
+            .Some(idx) => {
+                if !ctx.push_key(f.wire_name) {
+                    break
+                }
+                validate_type_ref_dyn(d, imported, f.ty, f.constraints, values[idx], mut ctx)
+                ctx.pop_segment()
+            }
+            .None => {
+                let expected = f.presence == .Required
+                let stand_in = missing_value_of(f)
+                if (!expected && stand_in.is_none()) || !ctx.push_key(f.wire_name) {
+                    continue
+                }
+                if expected {
+                    ctx.record(.Missing, "This field is required")
+                } else if stand_in is .Some(v) {
+                    validate_type_ref_dyn(d, imported, f.ty, f.constraints, v, mut ctx)
+                }
+                ctx.pop_segment()
+            }
+        }
+    }
+    ctx.leave_container()
+}
+
+// --- Rules for one text or number ---
+
+// Rules a description applies to one JSON text or number.
+
+priv fn check_builtin_format_by_name(fmt: str, s: str) -> bool {
+    if builtin_format_named(fmt) is .Some(id) { passes_builtin_format(id, s) } else { true }
+}
+
+priv fn check_str_constraints_dyn(s: str, c: Constraints, mut ctx: Context) {
+    if c.min_len is .Some(n) {
+        shape.internal.check_str_min_len(s, n, mut ctx)
+    }
+    if c.max_len is .Some(n) {
+        shape.internal.check_str_max_len(s, n, mut ctx)
+    }
+    if c.starts_with is .Some(p) {
+        shape.internal.check_str_starts_with(s, p, mut ctx)
+    }
+    if c.ends_with is .Some(suf) {
+        shape.internal.check_str_ends_with(s, suf, mut ctx)
+    }
+}
+
+// Read one numeric limit of a description, or report that its text is not a number.
+priv fn read_limit(text: Option<str>, mut ctx: Context) -> Option<DecimalValue> {
+    let .Some(digits) = text else { return .None }
+    let limit = shape.internal.parse_exact_decimal(digits) catch {
+        shape.internal.NumError { .. } => {
+            ctx.record(.UnsupportedProfile, "invalid numeric constraint")
+            return .None
+        }
+    }
+    .Some(limit)
+}
+
+priv fn record_limit(mut ctx: Context, code: IssueCode, limit: DecimalValue) {
+    record_bound(mut ctx, code, decimal_text(limit.val))
+}
+
+priv fn check_num_constraints_dyn(val: DecimalValue, c: Constraints, mut ctx: Context) {
+    if read_limit(c.min, mut ctx) is .Some(min) {
+        if shape.internal.decimal_cmp(val, min) == .Less { record_limit(mut ctx, .Min, min) }
+    }
+    if read_limit(c.gt, mut ctx) is .Some(gt) {
+        if shape.internal.decimal_cmp(val, gt) != .Greater { record_limit(mut ctx, .Gt, gt) }
+    }
+    if read_limit(c.max, mut ctx) is .Some(max) {
+        if shape.internal.decimal_cmp(val, max) == .Greater { record_limit(mut ctx, .Max, max) }
+    }
+    if read_limit(c.lt, mut ctx) is .Some(lt) {
+        if shape.internal.decimal_cmp(val, lt) != .Less { record_limit(mut ctx, .Lt, lt) }
+    }
+    if read_limit(c.multiple_of, mut ctx) is .Some(div) {
+        if !decimal_is_positive(div) {
+            ctx.record(.UnsupportedProfile, "invalid multipleOf divisor")
+        } else if !shape.internal.decimal_is_multiple_of(val, div) {
+            record_limit(mut ctx, .MultipleOf, div)
+        }
+    }
+}
+
+priv fn check_int_in_range(val: DecimalValue, signed: bool, bits: u8) -> bool {
+    if !shape.internal.decimal_is_integer(val) {
+        return false
+    }
+    if !signed { return decimal_to_u64(val) is .Some(v) && v <= unsigned_max_for(bits) }
+    decimal_to_i64(val) is .Some(v) && v >= signed_min_for(bits) && v <= signed_max_for(bits)
+}
+
+// `std.json` reads an integer without a fraction or an exponent, and `-0` only if it is signed.
+priv fn is_plain_integer(text: str, signed: bool) -> bool {
+    !text.contains(".") && !text.contains("e") && !text.contains("E") && (signed || !text.starts_with("-"))
+}
+
+// Read a JSON number the way a typed model does: round it to the float type, then compare the
+// shortest text of the rounded value. `None` means the type cannot hold the number.
+priv fn float_as_decimal(text: str, bits: u8) -> Option<DecimalValue> {
+    let held = if bits == 32 {
+        std.json.encode(std.json.decode<f32>(text) catch { std.json.Bad { .. } => return .None })
+    } else {
+        std.json.encode(std.json.decode<f64>(text) catch { std.json.Bad { .. } => return .None })
+    }
+    let dec = shape.internal.parse_exact_decimal(held) catch { shape.internal.NumError { .. } => return .None }
+    .Some(dec)
+}
+
+// A number as the float type holds it, so that two texts of one float are equal.
+priv fn round_float(val: std.json.Value, bits: u8) -> std.json.Value {
+    if val is .Number { value } {
+        if float_as_decimal(value.text, bits) is .Some(dec) {
+            return .Number { value: std.json.Number { text: dec.raw } }
+        }
+    }
+    val.clone()
+}
+
+priv fn check_unique_values(items: [std.json.Value], float_bits: u8, mut ctx: Context) {
+    if float_bits == 0 {
+        check_unique_json(items, mut ctx)
+        return
+    }
+    let held = Vec.with_capacity<std.json.Value>(items.len())
+    for i in 0..items.len() {
+        held.push(round_float(items[i], float_bits))
+    }
+    check_unique_json(held.view_of(), mut ctx)
+}
+
+// --- Unique items of typed lists ---
+
+// Compare list items the way their Blood type does. A typed model fills in defaults, reads one
+// spelling of a value like another and ignores unknown keys, so equal models can come from
+// different JSON. Write each item in one form first, then compare the JSON.
+
+priv fn check_unique_typed(
+    d: Description,
+    item: TypeRef,
+    items: [std.json.Value],
+    mut ctx: Context,
+) {
+    let held = Vec.with_capacity<std.json.Value>(items.len())
+    for i in 0..items.len() {
+        held.push(as_typed(d, item, items[i], 0))
+    }
+    check_unique_json(held.view_of(), mut ctx)
+}
+
+// `val` as the type would write it. A value that does not fit is kept: it is reported elsewhere.
+priv fn as_typed(d: Description, ty: TypeRef, val: std.json.Value, depth: u64) -> std.json.Value {
+    if depth >= std.json.MAX_DEPTH || val is .Null {
+        return val.clone()
+    }
+    match ty {
+        .Bool | .Str | .Int { .. } => val.clone(),
+        .Float { bits } => round_float(val, bits),
+        .Nullable { inner } => as_typed(d, inner.view(), val, depth + 1),
+        .Vec { item } => {
+            let .List { items } = val else { return val.clone() }
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                out.push(as_typed(d, item.view(), items[i], depth + 1))
+            }
+            .List { items: out.items }
+        }
+        .Map { value } => {
+            let .Object { keys, values } = val else { return val.clone() }
+            let replaced = replaced_values(keys.slice(0, keys.len()))
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                if !replaced[i] { out.push(keys[i], as_typed(d, value.view(), values[i], depth + 1)) }
+            }
+            out.finish()
+        }
+        .Named { id } => {
+            let .Some(pos) = position_of(d, id) else { return val.clone() }
+            match d.defs[pos].kind {
+                .Value { inner, .. } => as_typed(d, inner, val, depth + 1),
+                .Record { fields, .. } => record_as_typed(d, fields, val, depth + 1),
+                .Enum { variants, tag, .. } => variant_as_typed(d, variants, tag, val, depth + 1),
+            }
+        }
+    }
+}
+
+priv fn record_as_typed(
+    d: Description,
+    fields: Vec<FieldSchema>,
+    val: std.json.Value,
+    depth: u64,
+) -> std.json.Value {
+    let out = std.json.object()
+    for f in fields {
+        let sent = member(val, .None, f.wire_name)
+        if sent.is_none() {
+            if f.alias is .Some(alias) { sent = member(val, .None, alias) }
+        }
+        if sent.is_none() { sent = missing_value_of(f) }
+        if sent is .Some(v) {
+            out.push(f.wire_name, as_typed(d, f.ty, v, depth))
+        } else if f.presence == .Optional {
+            out.push(f.wire_name, .Null)
+        }
+    }
+    out.finish()
+}
+
+// One form for all variants, with or without a tag: an object with the variant's name as its key.
+priv fn variant_as_typed(
+    d: Description,
+    variants: Vec<VariantSchema>,
+    tag: Option<str>,
+    val: std.json.Value,
+    depth: u64,
+) -> std.json.Value {
+    let (name, payload) = match tag {
+        .Some(key) => (member(val, .None, key), val.clone()),
+        .None => match val {
+            .Object { keys, values } => {
+                if keys.len() != 1 { return val.clone() }
+                (Option.Some(std.json.Value.Str { value: keys[0].clone() }), values[0].clone())
+            }
+            _ => (Option.Some(val.clone()), std.json.object().finish()),
+        },
+    }
+    for v in variants {
+        if name == .Some(.Str { value: v.wire_name.clone() }) {
+            return one_key(v.wire_name, record_as_typed(d, v.fields, payload, depth))
+        }
+    }
+    val.clone()
+}
+
+// --- Unique JSON values ---
+
+// Draft 2020-12 equality is mathematical for numbers and ignores object
+// member order. std.json.Value equality preserves both lexical details.
+// Prefix strings with byte lengths to keep nested keys unambiguous.
+priv fn push_unique_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_u64(s.len())
+    out.push_str(":")
+    out.push_str(s)
+}
+
+priv fn push_unique_key(mut out: std.bytes.Bytes, v: std.json.Value, mut ctx: Context) -> bool {
+    match v {
+        .Null => out.push_str("n"),
+        .Bool { value } => out.push_str(if value { "t" } else { "f" }),
+        .Str { value } => push_unique_string(mut out, value),
+        .Number { value } => {
+            let dec = shape.internal.parse_exact_decimal(value.text) catch {
+                shape.internal.NumError { .. } => {
+                    ctx.record(.Decode, "Expected a number within the supported range")
+                    return false
+                }
+            }
+            out.push_str(if dec.val.neg { "-" } else { "+" })
+            out.push_u64(dec.val.hi)
+            out.push_str(",")
+            out.push_u64(dec.val.lo)
+            out.push_str(",")
+            out.push_i64(dec.val.exp)
+            out.push_str(";")
+        }
+        .List { items } => {
+            if !ctx.enter_container() {
+                return false
+            }
+            defer ctx.leave_container()
+            out.push_str("[")
+            for i in 0..items.len() {
+                if !ctx.push_index(i) {
+                    return false
+                }
+                let ok = push_unique_key(mut out, items[i], mut ctx)
+                ctx.pop_segment()
+                if !ok {
+                    return false
+                }
+            }
+            out.push_str("]")
+        }
+        .Object { keys, values } => {
+            if !ctx.enter_container() {
+                return false
+            }
+            defer ctx.leave_container()
+            let names = keys.slice(0, keys.len())
+            let order = sorted_key_positions(names)
+            if keys.len() != values.len() || has_duplicate_keys(names, order) {
+                ctx.record(.Decode, "Expected a valid JSON object")
+                return false
+            }
+            out.push_str("{")
+            for i in order {
+                if !ctx.push_key(names[i]) {
+                    return false
+                }
+                push_unique_string(mut out, names[i])
+                let ok = push_unique_key(mut out, values[i], mut ctx)
+                ctx.pop_segment()
+                if !ok {
+                    return false
+                }
+            }
+            out.push_str("}")
+        }
+    }
+    true
+}
+
+priv fn check_unique_json(items: [std.json.Value], mut ctx: Context) {
+    if items.len() < 2 || ctx.stopped() {
+        return
+    }
+    let keys = Vec.with_capacity<str>(items.len())
+    let out = std.bytes.Bytes.new()
+    for i in 0..items.len() {
+        out.clear()
+        if !ctx.push_index(i) {
+            return
+        }
+        let ok = push_unique_key(mut out, items[i], mut ctx)
+        ctx.pop_segment()
+        if !ok {
+            return
+        }
+        let key = out.to_str() catch {
+            std.Malformed { .. } => {
+                ctx.record(.Decode, "Expected a valid JSON item")
+                return
+            }
+        }
+        keys.push(move key)
+    }
+    shape.internal.check_unique_ord(keys.view_of(), mut ctx)
+}
+
+// --- The index of a description ---
+
+// The schema supplies definition names and object keys. Sorted positions give
+// deterministic lookups without hashing user strings or reordering the input.
+priv fn sorted_key_positions(keys: [str]) -> Vec<u64> {
+    let order = Vec.with_capacity<u64>(keys.len())
+    for i in 0..keys.len() {
+        order.push(i)
+    }
+    order.sort_by { a, b =>
+        let by_key = keys[a].cmp(keys[b])
+        if by_key == .Equal { a.cmp(b) } else { by_key }
+    }
+    order
+}
+
+// For each key, whether the same key comes again later. The last value of a map key counts.
+priv fn repeated_later(keys: [str], order: [u64]) -> Vec<bool> {
+    let out = Vec.with_capacity<bool>(keys.len())
+    for _i in 0..keys.len() {
+        out.push(false)
+    }
+    // Among equal keys, `order` keeps the order of the input.
+    for i in 1..order.len() {
+        if keys[order[i - 1]] == keys[order[i]] {
+            out[order[i - 1]] = true
+        }
+    }
+    out
+}
+
+priv fn has_duplicate_keys(keys: [str], order: [u64]) -> bool {
+    for i in 1..order.len() {
+        if keys[order[i - 1]] == keys[order[i]] {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_sorted_key(keys: [str], order: [u64], target: str) -> Option<u64> {
+    let pos = order.binary_search_by { i => keys[i].cmp(target) } catch {
+        NotFound { .. } => return .None
+    }
+    .Some(order[pos])
+}
+
+// Whether `target` is a key that was sent more than once.
+priv fn is_repeated_key(keys: [str], order: [u64], target: str) -> bool {
+    let pos = order.binary_search_by { i => keys[i].cmp(target) } catch {
+        NotFound { .. } => return false
+    }
+    (pos > 0 && keys[order[pos - 1]] == target) || (pos + 1 < order.len() && keys[order[pos + 1]] == target)
+}
+
+@derive(Eq)
+priv struct DefinitionIndex {
+    // Positions in `defs`, sorted by ID.
+    positions: Vec<u64> = []
+    aliases: Vec<Option<u64>> = []
+    targets: Vec<ReferenceTarget> = []
+}
+
+// Sibling keywords depend on the target behind a chain of local references.
+// Cache the target facts while checking the chain, before visiting any data.
+@derive(Copy, Eq)
+priv struct ReferenceTarget {
+    is_map: bool = false
+    unique: bool = false
+    // Width of the float this is, or that its items are. Zero means it is no float.
+    float_bits: u8 = 0
+    item_float_bits: u8 = 0
+}
+
+priv fn float_bits_of(d: Description, ty: TypeRef) -> u8 {
+    match ty {
+        .Float { bits } => bits,
+        .Nullable { inner } => float_bits_of(d, inner.view()),
+        .Named { id } => match position_of(d, id) {
+            .Some(pos) => d.index.targets[pos].float_bits,
+            .None => 0,
+        },
+        _ => 0,
+    }
+}
+
+priv fn item_float_bits_of(d: Description, ty: TypeRef) -> u8 {
+    match ty {
+        .Vec { item } => float_bits_of(d, item.view()),
+        .Map { value } => float_bits_of(d, value.view()),
+        .Nullable { inner } => item_float_bits_of(d, inner.view()),
+        _ => 0,
+    }
+}
+
+priv fn is_map_target(ty: TypeRef) -> bool {
+    match ty {
+        .Map { .. } => true,
+        .Nullable { inner } => is_map_target(inner.view()),
+        _ => false,
+    }
+}
+
+priv fn position_of(d: Description, id: str) -> Option<u64> {
+    let pos = d.index.positions.view_of().binary_search_by { i => d.defs[i].id.cmp(id) } catch {
+        NotFound { .. } => return .None
+    }
+    d.index.positions.get_cloned(pos)
+}
+
+// `Nullable` and aliases consume no input. Only recursion through a container is safe.
+priv fn alias_target(ty: TypeRef) -> Option<str> {
+    match ty {
+        .Named { id } => .Some(id.clone()),
+        .Nullable { inner } => alias_target(inner.view()),
+        _ => .None,
+    }
+}
+
+/// The only way to make a `Description`. Builders, imports, derives and handwritten
+/// `shape.Describe` impls all end here, so everything that takes a `Description` can rely on it.
+priv fn checked_description(move root: TypeRef, move defs: Vec<TypeSchema>) -> Description fails { Error } {
+    let d = Description { root, defs, index: DefinitionIndex {} }
+    for i in 0..d.defs.len() { d.index.positions.push(i) }
+    let order = d.index.positions.clone()
+    order.sort_by { a, b => d.defs[a].id.cmp(d.defs[b].id) }
+    d.index.positions = order
+    for i in 1..d.defs.len() {
+        let id = d.defs[d.index.positions[i]].id
+        if id == d.defs[d.index.positions[i - 1]].id { fail unsound("Model `$id` is defined twice") }
+    }
+    // References and depth first: what follows may recurse into a type.
+    check_reference(d, d.root, 0)?
+    for ts in d.defs {
+        match ts.kind {
+            .Record { fields, .. } => { for f in fields { check_reference(d, f.ty, 0)? } }
+            .Enum { variants, .. } => {
+                for v in variants { for f in v.fields { check_reference(d, f.ty, 0)? } }
+            }
+            .Value { inner, .. } => check_reference(d, inner, 0)?,
+        }
+    }
+    index_aliases(mut d)?
+    for ts in d.defs { check_definition(d, ts)? }
+    d
+}
+
+priv fn check_reference(d: Description, ty: TypeRef, depth: u64) fails { Error } {
+    if depth >= std.json.MAX_DEPTH {
+        fail Error.single("", .LimitExceeded, "type wrapper nesting exceeds maximum depth")
+    }
+    match ty {
+        .Named { id } => {
+            if position_of(d, id).is_none() { fail unsound("Model `$id` is used but not defined") }
+        }
+        .Vec { item } => check_reference(d, item.view(), depth + 1)?,
+        .Map { value } => check_reference(d, value.view(), depth + 1)?,
+        .Nullable { inner } => {
+            if inner.view() is .Nullable { .. } { fail unsound("`Nullable` cannot hold another `Nullable`") }
+            check_reference(d, inner.view(), depth + 1)?
+        }
+        _ => {}
+    }
+}
+
+priv fn index_aliases(mut d: Description) fails { Error } {
+    let aliases: Vec<Option<u64>> = []
+    for ts in d.defs {
+        let target: Option<u64> = .None
+        if ts.kind is .Value { inner, .. } {
+            if alias_target(inner) is .Some(id) { target = position_of(d, id) }
+        }
+        aliases.push(target)
+    }
+    let targets: Vec<ReferenceTarget> = []
+    for i in 0..aliases.len() {
+        let pos = i
+        let steps: u64 = 0
+        let target = ReferenceTarget {}
+        while aliases[pos] is .Some(next) {
+            if d.defs[pos].kind is .Value { constraints, .. } {
+                if constraints.unique_items { target.unique = true }
+            }
+            steps += 1
+            if steps >= aliases.len() || next == i { fail unsound("reference cycle without a container") }
+            if steps >= std.json.MAX_DEPTH {
+                fail Error.single("", .LimitExceeded, "reference chain exceeds maximum depth")
+            }
+            pos = next
+        }
+        if d.defs[pos].kind is .Value { inner, constraints, .. } {
+            target.is_map = is_map_target(inner)
+            // `inner` ends the chain here, so this needs no other target.
+            target.float_bits = float_bits_of(d, inner)
+            if constraints.unique_items { target.unique = true }
+        }
+        targets.push(target)
+    }
+    d.index.aliases = aliases
+    d.index.targets = targets
+    // Items may refer to any definition, so this needs the facts of all of them.
+    for i in 0..d.defs.len() {
+        let pos = i
+        while d.index.aliases[pos] is .Some(next) { pos = next }
+        let bits = if d.defs[pos].kind is .Value { inner, .. } { item_float_bits_of(d, inner) } else { 0 }
+        d.index.targets[i].item_float_bits = bits
+    }
+}

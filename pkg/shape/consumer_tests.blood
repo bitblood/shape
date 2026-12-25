@@ -1,0 +1,1134 @@
+namespace shape_consumer
+
+// --- Everyday models ---
+
+// --- 1. First-use hybrid models from spec.md §2 ---
+
+@derive(shape.Schema, Eq)
+@shape.Schema(transparent, format: "e164-phone", check: is_e164)
+pub struct E164Phone {
+    pub value: str
+}
+
+pub fn is_e164(phone: E164Phone) -> bool {
+    phone.value.starts_with("+") && phone.value.len() >= 8
+}
+
+@derive(shape.Schema, Eq)
+@shape.Schema(check: Contact.is_valid, message: "username cannot match email")
+pub struct Contact {
+    @shape.Str(min_len: 3, max_len: 32)
+    pub username: str
+
+    @shape.Number(min: 18, max: 120)
+    pub age: u8
+
+    @shape.Str(max_len: 120)
+    pub email: shape.Email
+
+    pub phone: Option<E164Phone>
+
+    @shape.List(min_items: 1, max_items: 8)
+    pub tags: Vec<str>
+}
+
+pub fn Contact.is_valid(c: Contact) -> bool {
+    c.username != c.email.value
+}
+
+// --- 2. Inline vs Transparent Wrapper metamorphic pair ---
+
+pub fn is_work_email_inline(e: shape.Email) -> bool {
+    e.value.contains("@acme.")
+}
+
+pub fn is_work_email_wrapped(w: WorkEmail) -> bool {
+    w.value.value.contains("@acme.")
+}
+
+@derive(shape.Schema, Eq)
+@shape.Schema(transparent, check: is_work_email_wrapped)
+pub struct WorkEmail {
+    @shape.Str(max_len: 40, starts_with: "eng.", ends_with: ".com")
+    pub value: shape.Email
+}
+
+@derive(shape.Schema, Eq)
+pub struct InlineEmailHolder {
+    @shape.Str(max_len: 40, starts_with: "eng.", ends_with: ".com")
+    @shape.Schema(check: is_work_email_inline)
+    pub email: shape.Email
+}
+
+@derive(shape.Schema, Eq)
+pub struct WrappedEmailHolder {
+    pub email: WorkEmail
+}
+
+// --- 3. Nested Company, Recursive Category, PatchContact, list rules & titles ---
+
+@derive(shape.Schema, Eq)
+pub struct Address {
+    @shape.Str(min_len: 1)
+    pub city: str
+    @shape.Str(min_len: 3, max_len: 12)
+    pub zip: str
+}
+
+@derive(shape.Schema, Eq)
+pub struct Company {
+    @shape.Str(min_len: 1)
+    pub name: str
+    pub hq: Address
+    pub billing: Option<Address>
+    @shape.List(min_items: 1)
+    pub offices: Vec<Address>
+    pub by_region: Map<str, Address>
+    pub teams: Map<str, Vec<Contact>>
+}
+
+@derive(shape.Schema, Eq)
+pub struct Category {
+    @shape.Str(min_len: 1)
+    pub name: str
+    pub children: Vec<Category> = []
+}
+
+@derive(shape.Schema, Eq)
+pub struct PatchContact {
+    pub email: std.FieldPatch<shape.Email>
+    pub phone: std.FieldPatch<E164Phone>
+}
+
+@derive(shape.Schema, Eq)
+pub struct MapCarrier {
+    pub m: Map<str, shape.Email>
+}
+
+@derive(shape.Schema)
+pub struct Audit {
+    @shape.List(min_items: 1)
+    pub roles: Vec<str>
+}
+
+@derive(shape.Schema)
+@shape.Schema(title: "Titled")
+pub struct TitledDoc {
+    @shape.Str(min_len: 1, max_len: 64)
+    pub slug: str
+}
+
+@derive(shape.Schema, Eq)
+pub struct ShallowScalar {
+    @shape.Str(min_len: 3, max_len: 32)
+    pub username: str
+    @shape.Number(min: 18, max: 120)
+    pub age: u8
+    @shape.Str(max_len: 120)
+    pub email: shape.Email
+}
+
+// --- Tests ---
+
+priv fn mk_contact(u: str, age: u8) -> Contact {
+    Contact {
+        username: u.clone(),
+        age: age,
+        email: shape.Email { value: "ok@example.com" },
+        phone: .None,
+        tags: ["x"],
+    }
+}
+
+test "consumer_first_use_and_exact_spec_boundaries" {
+    let valid_raw = "{\"username\":\"ada\",\"age\":32,\"email\":\"ada@example.com\",\"phone\":null,\"tags\":[\"admin\"]}"
+    let c = shape.parse<Contact>(valid_raw) catch {
+        shape.Error { .. } => {
+            assert(false)
+            return
+        }
+    }
+    assert(c.username == "ada")
+    assert(c.age == 32)
+    assert(c.email.value == "ada@example.com")
+    assert(c.phone == .None)
+    assert(shape.is_valid(c))
+    assert(shape.Core.check(c))
+    assert(shape.Validate.check(c))
+    assert(std.json.encode(c) == valid_raw)
+
+    // Exact spec multi-issue vector
+    let bad_raw = "{\"username\":\"ab\",\"age\":17,\"email\":\"ada@example.com\",\"phone\":null,\"tags\":[]}"
+    match (try shape.parse<Contact>(bad_raw)) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 3)
+            assert(err.issues[0].path == "/username")
+            assert(err.issues[0].code == .MinLen)
+            assert(err.issues[1].path == "/age")
+            assert(err.issues[1].code == .Min)
+            assert(err.issues[2].path == "/tags")
+            assert(err.issues[2].code == .MinItems)
+            assert(!err.truncated)
+        }
+    }
+
+    // Username boundary lengths: 2 (bad), 3 (ok), 32 (ok), 33 (bad)
+    let u2 = "ab"
+    let u3 = "abc"
+    let u32 = "abcdefghijklmnopqrstuvwxyz012345"
+    let u33 = "abcdefghijklmnopqrstuvwxyz0123456"
+    assert(!shape.is_valid(mk_contact(u2, 18)))
+    assert(shape.is_valid(mk_contact(u3, 18)))
+    assert(shape.is_valid(mk_contact(u32, 120)))
+    assert(!shape.is_valid(mk_contact(u33, 120)))
+    assert(!shape.is_valid(mk_contact(u3, 17)))
+    assert(!shape.is_valid(mk_contact(u3, 121)))
+
+    // Collection rules and titles
+    assert(!shape.is_valid(Audit { roles: [] }))
+    assert(shape.is_valid(Audit { roles: ["admin"] }))
+
+    let dd = shape.json_schema<TitledDoc>() catch {
+        shape.Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+    assert(std.json.encode(dd).contains("\"title\":\"Titled\""))
+}
+
+test "consumer_inline_vs_wrapper_metamorphic_oracle" {
+    let inputs: Vec<str> = [
+        "not-an-email",
+        "eng.very.long.address.exceeding.forty.chars@acme.com",
+        "sales.user@acme.com",
+        "eng.user@acme.org",
+        "eng.user@other.com",
+        "eng.ada@acme.com",
+    ]
+    for i in 0..inputs.len() {
+        let s = inputs[i]
+        let r_inline = try shape.Validate.validate(InlineEmailHolder {
+            email: shape.Email { value: s.clone() },
+        })
+        let r_wrap = try shape.Validate.validate(WrappedEmailHolder {
+            email: WorkEmail { value: shape.Email { value: s.clone() } },
+        })
+        match r_inline {
+            .Ok(_v) => assert(r_wrap.is_ok()),
+            .Err(e1) => match r_wrap {
+                .Ok(_v) => assert(false),
+                .Err(e2) => {
+                    assert(e1.issues.len() == e2.issues.len())
+                    for k in 0..e1.issues.len() {
+                        assert(e1.issues[k].path == e2.issues[k].path)
+                        assert(e1.issues[k].code == e2.issues[k].code)
+                    }
+                }
+            }
+        }
+    }
+
+    // E164Phone reuse across root, Vec, Option, FieldPatch
+    assert(shape.is_valid(E164Phone { value: "+38640123456" }))
+    assert(!shape.is_valid(E164Phone { value: "bad" }))
+    let phones: Vec<E164Phone> = [
+        E164Phone { value: "+38640123456" },
+        E164Phone { value: "bad" },
+    ]
+    match (try shape.Validate.validate(phones)) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].path == "/1")
+            assert(err.issues[0].code == .Format)
+        }
+    }
+    let patch_ok = shape.parse<PatchContact>("{\"email\":\"ada@example.com\",\"phone\":null}") catch {
+        shape.Error { .. } => {
+            assert(false)
+            return
+        }
+    }
+    assert(patch_ok.email == .Set { value: shape.Email { value: "ada@example.com" } })
+    assert(patch_ok.phone == .Clear)
+}
+
+test "consumer_nested_company_rfc6901_pointers_and_orm_describe" {
+    // Nested map key with '/' and '~' -> /teams/a~1b~0c/1/email
+    let teams: Map<str, Vec<Contact>> = Map.new()
+    teams.insert("a/b~c", [
+        Contact {
+            username: "ada",
+            age: 32,
+            email: shape.Email { value: "ada@example.com" },
+            phone: .None,
+            tags: ["eng"],
+        },
+        Contact {
+            username: "bob",
+            age: 40,
+            email: shape.Email { value: "not-valid" },
+            phone: .None,
+            tags: ["ops"],
+        },
+    ])
+    let comp = Company {
+        name: "Bitmod",
+        hq: Address { city: "Ljubljana", zip: "1000" },
+        billing: .None,
+        offices: [Address { city: "Zurich", zip: "8001" }],
+        by_region: Map.new(),
+        teams: teams,
+    }
+    match (try shape.Validate.validate(comp)) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].path == "/teams/a~1b~0c/1/email")
+            assert(err.issues[0].code == .Format)
+        }
+    }
+
+    // Empty map key under /m -> "/m/"
+    let mc_map: Map<str, shape.Email> = Map.new()
+    mc_map.insert("", shape.Email { value: "bad" })
+    match (try shape.Validate.validate(MapCarrier { m: mc_map })) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].path == "/m/")
+            assert(err.issues[0].code == .Format)
+        }
+    }
+
+    // ORM-style typed inspection via shape.describe<Company>() without parsing JSON
+    let d = shape.describe<Company>() catch {
+        shape.Error { .. } => {
+            assert(false)
+            return
+        }
+    }
+    assert(d.find_def("shape_consumer.Company").is_some())
+    assert(d.find_def("shape_consumer.Address").is_some())
+    assert(d.find_def("shape_consumer.Contact").is_some())
+    assert(d.find_def("shape.Email").is_some())
+
+    // LlmStrict rejects Company at "/by_region" (first Map field)
+    match (try shape.json_schema_with<Company>(.LlmStrict)) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues[0].code == .UnsupportedProfile)
+            assert(err.issues[0].path == "/by_region")
+        }
+    }
+
+    // LlmStrict accepts recursive Category and Contact; LLM-generated JSON revalidated via shape.parse
+    let strict_contact = shape.json_schema_with<Contact>(.LlmStrict) catch {
+        shape.Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+    let sc_raw = std.json.encode(strict_contact)
+    assert(sc_raw.contains("\"additionalProperties\":false"))
+    assert(!sc_raw.contains("\"minimum\""))
+
+    // Structurally valid per LlmStrict, semantically invalid -> shape.parse catches it
+    let llm_out = "{\"username\":\"x\",\"age\":5,\"email\":\"not-email\",\"phone\":null,\"tags\":[]}"
+    match (try shape.parse<Contact>(llm_out)) {
+        .Ok(_v) => assert(false),
+        .Err(err) => assert(err.issues.len() == 4),
+    }
+
+    let strict_cat = shape.json_schema_with<Category>(.LlmStrict) catch {
+        shape.Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+    assert(std.json.encode(strict_cat).contains("\"$$ref\":\"#\""))
+}
+
+test "tape_differential_parse_equals_decode_plus_validate" (seed: u64, mut t: std.Tape) {
+    let kind = t.pick(5)
+    let raw = if kind == 0 {
+        // Malformed JSON
+        "{\"username\":"
+    } else if kind == 1 {
+        // Missing required field
+        "{\"username\":\"ada\"}"
+    } else {
+        let ulen = t.uint_span(0, 36)
+        let ubytes = std.bytes.Bytes.new()
+        for _i in 0..ulen {
+            ubytes.push_byte(0x61)
+        }
+        let ustr = ubytes.to_str() catch {
+            std.Malformed { .. } => "a"
+        }
+        let age = t.uint_span(0, 150)
+        let email = if t.bool() { "ada@example.com" } else { "bad-email" }
+        let tags_json = if t.bool() { "[\"ok\"]" } else { "[]" }
+        "{\"username\":\"${ustr}\",\"age\":${age},\"email\":\"${email}\",\"phone\":null,\"tags\":${tags_json}}"
+    }
+
+    let p_res = try shape.parse<Contact>(raw)
+    let d_res = try std.json.decode<Contact>(raw)
+    match d_res {
+        .Err(bad) => {
+            let want = shape.Error.from_json_bad(bad, shape.Limits.default().max_path_bytes)
+            match p_res {
+                .Ok(_v) => assert(false),
+                .Err(got) => assert(got == want),
+            }
+        }
+        .Ok(val) => {
+            let v_res = try shape.Validate.validate(val)
+            match v_res {
+                .Ok(_u) => match p_res {
+                    .Ok(parsed) => assert(parsed == val),
+                    .Err(_e) => assert(false),
+                },
+                .Err(want_err) => match p_res {
+                    .Ok(_v) => assert(false),
+                    .Err(got_err) => assert(got_err == want_err),
+                },
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_consumer_scalar() -> bool {
+    let s = ShallowScalar {
+        username: "alice",
+        age: 30,
+        email: shape.Email { value: "alice@example.com" },
+    }
+    shape.is_valid(s)
+}
+
+test "consumer_shallow_scalar_validates_with_zero_heap_allocs" {
+    assert(run_zero_alloc_consumer_scalar())
+}
+
+// --- Validation agrees with JSON Schema ---
+
+// --- Independent Draft 2020-12 JSON Schema instance evaluator (test oracle) ---
+
+priv fn eval_resolve_def(root: std.json.Value, ref_uri: str) -> Option<view std.json.Value> {
+    if ref_uri == "#" {
+        return .None // caller handles "#" directly with root
+    }
+    if !ref_uri.starts_with("#/$$defs/") {
+        return .None
+    }
+    let frag = ref_uri[8..ref_uri.len()]
+    let .Some(defs_v) = root.get_view("$$defs") else {
+        return .None
+    }
+    match defs_v {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                if shape.internal.escape_ref_fragment(keys[i]) == frag {
+                    return defs_v.get_view(keys[i])
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn eval_matches_single_type(inst: std.json.Value, ty: str) -> bool {
+    match inst {
+        .Null => ty == "null",
+        .Bool { .. } => ty == "boolean",
+        .Str { .. } => ty == "string",
+        .List { .. } => ty == "array",
+        .Object { .. } => ty == "object",
+        .Number { value } => {
+            if ty == "number" {
+                true
+            } else if ty == "integer" {
+                let dec = shape.internal.parse_exact_decimal(value.text) catch {
+                    shape.internal.NumError { .. } => return false
+                }
+                shape.internal.decimal_is_integer(dec)
+            } else {
+                false
+            }
+        }
+    }
+}
+
+priv fn eval_str_char_len(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() {
+        n += 1
+    }
+    n
+}
+
+// One keyword each: whether `inst` passes keyword `k` with value `v`. Groups share a value type.
+
+priv fn eval_ref(root: std.json.Value, v: std.json.Value, inst: std.json.Value, depth: u64) -> bool {
+    let .Some(ref_uri) = v.as_str() else {
+        return false
+    }
+    if ref_uri == "#" {
+        if !eval_schema_node(root, root, inst, depth + 1) {
+            return false
+        }
+    } else {
+        let .Some(target) = eval_resolve_def(root, ref_uri) else {
+            return false
+        }
+        if !eval_schema_node(root, target, inst, depth + 1) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn eval_type(v: std.json.Value, inst: std.json.Value) -> bool {
+    match v {
+        .Str { value: ts } => {
+            if !eval_matches_single_type(inst, ts) {
+                return false
+            }
+        }
+        .List { items } => {
+            let ok = false
+            for j in 0..items.len() {
+                if items[j].as_str() is .Some(ts) {
+                    if eval_matches_single_type(inst, ts) {
+                        ok = true
+                        break
+                    }
+                }
+            }
+            if !ok {
+                return false
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+priv fn eval_enum(v: std.json.Value, inst: std.json.Value) -> bool {
+    let .List { items } = v else { return false }
+    for i in 0..items.len() { if items[i] == inst { return true } }
+    false
+}
+
+// `anyOf`, `oneOf` and `allOf`.
+priv fn eval_combined(k: str, root: std.json.Value, v: std.json.Value, inst: std.json.Value, depth: u64) -> bool {
+    let .List { items } = v else { return false }
+    let hits: u64 = 0
+    for i in 0..items.len() { if eval_schema_node(root, items[i], inst, depth + 1) { hits += 1 } }
+    if k == "anyOf" { hits > 0 } else if k == "oneOf" { hits == 1 } else { hits == items.len() }
+}
+
+priv fn eval_number_limit(k: str, v: std.json.Value, inst: std.json.Value) -> bool {
+    if inst is .Number { value: inst_num } {
+        let .Number { value: bound_num } = v else {
+            return false
+        }
+        let a = shape.internal.parse_exact_decimal(inst_num.text) catch {
+            shape.internal.NumError { .. } => return false
+        }
+        let b = shape.internal.parse_exact_decimal(bound_num.text) catch {
+            shape.internal.NumError { .. } => return false
+        }
+        if k == "minimum" && shape.internal.decimal_cmp(a, b) == .Less {
+            return false
+        }
+        if k == "maximum" && shape.internal.decimal_cmp(a, b) == .Greater {
+            return false
+        }
+        if k == "exclusiveMinimum" && shape.internal.decimal_cmp(a, b) != .Greater {
+            return false
+        }
+        if k == "exclusiveMaximum" && shape.internal.decimal_cmp(a, b) != .Less {
+            return false
+        }
+        if k == "multipleOf" && !shape.internal.decimal_is_multiple_of(a, b) {
+            return false
+        }
+    }
+    true
+}
+
+// The six limits on a length or a count. They ignore values of another type.
+priv fn eval_size_limit(k: str, v: std.json.Value, inst: std.json.Value) -> bool {
+    let size = match inst {
+        .Str { value: s } if k == "minLength" || k == "maxLength" => eval_str_char_len(s),
+        .List { items } if k == "minItems" || k == "maxItems" => items.len(),
+        .Object { keys, .. } if k == "minProperties" || k == "maxProperties" => keys.len(),
+        _ => return true,
+    }
+    let .Number { value: bn } = v else { return false }
+    let lim = std.num.parse_u64(bn.text) catch {
+        std.Malformed { .. } => return false,
+        std.Overflow { .. } => return false,
+    }
+    if k.starts_with("min") { size >= lim } else { size <= lim }
+}
+
+priv fn eval_items(root: std.json.Value, v: std.json.Value, inst: std.json.Value, depth: u64) -> bool {
+    if inst is .List { items } {
+        for j in 0..items.len() {
+            if !eval_schema_node(root, v, items[j], depth + 1) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn eval_unique_items(v: std.json.Value, inst: std.json.Value) -> bool {
+    if v.as_bool() == .Some(true) {
+        if inst is .List { items } {
+            for a in 0..items.len() {
+                for b in (a + 1)..items.len() {
+                    if items[a] == items[b] {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn eval_required(v: std.json.Value, inst: std.json.Value) -> bool {
+    if inst is .Object { .. } {
+        let .List { items } = v else {
+            return false
+        }
+        for j in 0..items.len() {
+            let .Some(rk) = items[j].as_str() else {
+                return false
+            }
+            if inst.get_view(rk).is_none() {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn eval_properties(root: std.json.Value, v: std.json.Value, inst: std.json.Value, depth: u64) -> bool {
+    if inst is .Object { .. } {
+        let .Object { keys: pkeys, values: pvals } = v else {
+            return false
+        }
+        for j in 0..pkeys.len() {
+            if inst.get_view(pkeys[j]) is .Some(iv) {
+                if !eval_schema_node(root, pvals[j], iv, depth + 1) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn eval_additional_properties(root: std.json.Value, schema: std.json.Value, v: std.json.Value, inst: std.json.Value, depth: u64) -> bool {
+    let props_opt = schema.get_view("properties")
+    if inst is .Object { keys: ikeys, values: ivals } {
+        for j in 0..ikeys.len() {
+            let in_props = match props_opt {
+                .Some(pv) => pv.get_view(ikeys[j]).is_some(),
+                .None => false,
+            }
+            if !in_props {
+                if !eval_schema_node(root, v, ivals[j], depth + 1) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn eval_schema_node(root: std.json.Value, schema: std.json.Value, inst: std.json.Value, depth: u64) -> bool {
+    if depth > 64 {
+        return false
+    }
+    match schema {
+        .Bool { value } => value,
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let v = values[i]
+                let ok = match k {
+                    "$$ref" => eval_ref(root, v, inst, depth),
+                    "type" => eval_type(v, inst),
+                    "const" => inst == v,
+                    "enum" => eval_enum(v, inst),
+                    "anyOf" | "oneOf" | "allOf" => eval_combined(k, root, v, inst, depth),
+                    "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf" => eval_number_limit(k, v, inst),
+                    "minLength" | "maxLength" | "minItems" | "maxItems" | "minProperties" | "maxProperties" => eval_size_limit(k, v, inst),
+                    "items" => eval_items(root, v, inst, depth),
+                    "uniqueItems" => eval_unique_items(v, inst),
+                    "required" => eval_required(v, inst),
+                    "properties" => eval_properties(root, v, inst, depth),
+                    "additionalProperties" => eval_additional_properties(root, schema, v, inst, depth),
+                    _ => true,
+                }
+                if !ok { return false }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn eval_json_schema(schema: std.json.Value, raw_json: str) -> bool {
+    let inst = std.json.Value.parse(raw_json) catch {
+        std.json.Bad { .. } => return false
+    }
+    eval_schema_node(schema, schema, inst, 0)
+}
+
+// --- Combinatorial test models ---
+
+@derive(shape.Schema, Eq)
+@shape.Schema(deny_unknown_fields)
+pub struct Survey {
+    pub answers: Vec<Option<str>>
+    pub scores: Map<str, Option<i32>>
+    pub matrix: Vec<Vec<Option<u8>>>
+    pub note: Option<str>
+}
+
+@derive(shape.Schema, Eq)
+@shape.Schema(deny_unknown_fields)
+pub struct StrictSurvey {
+    pub answers: Vec<Option<str>>
+    pub note: Option<str>
+}
+
+@derive(shape.Schema, Eq)
+@shape.Schema(transparent)
+pub struct ShortCode {
+    @shape.Str(min_len: 2, max_len: 8)
+    pub value: str
+}
+
+@derive(shape.Schema, Eq)
+@shape.Schema(tag: "kind", rename_all: "snake_case", deny_unknown_fields)
+pub enum Action {
+    Ping,
+    SetNote {
+        pub note: Option<str>
+        @shape.List(min_items: 1)
+        pub codes: Vec<Option<ShortCode>>
+    },
+    SetRate {
+        @shape.Decimal(min: "0.0", max: "1.0", multiple_of: "0.1")
+        pub rate: f64
+        pub active: bool = true
+    },
+}
+
+@derive(shape.Schema, Eq)
+@shape.Schema(deny_unknown_fields)
+pub struct Envelope {
+    pub action: Action
+    @shape.Schema(omit_empty)
+    pub label: str
+    pub retries: u8 = 3
+}
+
+@derive(shape.Schema, Eq)
+pub struct MiniUser {
+    @shape.Str(min_len: 1, max_len: 16)
+    pub name: str
+}
+
+// --- Agreement tests ---
+
+test "nullable_containers_and_root_option_agree_between_parse_and_schema" {
+    let survey_desc = shape.describe<Survey>()?
+    let draft = survey_desc.render(.Draft2020_12) catch {
+        shape.Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+
+    let imported = shape.Description.from_json_schema(std.json.encode(draft))?
+    let valid_cases: Vec<str> = [
+        "{\"answers\":[null,\"yes\"],\"scores\":{\"a\":null,\"b\":-5},\"matrix\":[[null,255],[]],\"note\":null}",
+        "{\"answers\":[],\"scores\":{},\"matrix\":[]}",
+        "{\"answers\":[\"ok\"],\"scores\":{\"k\":42},\"matrix\":[[0,1]],\"note\":\"hi\"}",
+    ]
+    for i in 0..valid_cases.len() {
+        let raw = valid_cases[i]
+        let parsed = shape.parse<Survey>(raw) catch {
+            shape.Error { .. } => {
+                assert(false)
+                Survey { answers: [], scores: Map.new(), matrix: [], note: .None }
+            }
+        }
+        assert(survey_desc.is_valid_json(raw))
+        assert(imported.is_valid_json(raw))
+        assert(eval_json_schema(draft, raw))
+        // Round-trip encoded JSON also passes schema, dynamic validation, and static parse
+        let re_encoded = std.json.encode(parsed)
+        assert(survey_desc.is_valid_json(re_encoded))
+        assert(imported.is_valid_json(re_encoded))
+        assert(eval_json_schema(draft, re_encoded))
+        let reparsed = shape.parse<Survey>(re_encoded) catch {
+            shape.Error { .. } => {
+                assert(false)
+                Survey { answers: [], scores: Map.new(), matrix: [], note: .None }
+            }
+        }
+        assert(reparsed == parsed)
+    }
+
+    let invalid_cases: Vec<str> = [
+        // Wrong element type inside Vec<Option<str>>
+        "{\"answers\":[123],\"scores\":{},\"matrix\":[]}",
+        // Wrong value type inside Map<str, Option<i32>>
+        "{\"answers\":[],\"scores\":{\"a\":\"nope\"},\"matrix\":[]}",
+        // Out-of-range u8 inside Vec<Vec<Option<u8>>>
+        "{\"answers\":[],\"scores\":{},\"matrix\":[[256]]}",
+        // Negative u8 inside Vec<Vec<Option<u8>>>
+        "{\"answers\":[],\"scores\":{},\"matrix\":[[-1]]}",
+        // Unknown top-level field (deny_unknown_fields)
+        "{\"answers\":[],\"scores\":{},\"matrix\":[],\"extra\":1}",
+    ]
+    for i in 0..invalid_cases.len() {
+        let raw = invalid_cases[i]
+        assert((try shape.parse<Survey>(raw)).is_err())
+        assert(!survey_desc.is_valid_json(raw))
+        assert(!imported.is_valid_json(raw))
+        assert(!eval_json_schema(draft, raw))
+    }
+
+    // LlmStrict agreement on StrictSurvey
+    let strict = shape.json_schema_with<StrictSurvey>(.LlmStrict) catch {
+        shape.Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+    let strict_ok = "{\"answers\":[null,\"yes\"],\"note\":null}"
+    assert((try shape.parse<StrictSurvey>(strict_ok)).is_ok())
+    assert(eval_json_schema(strict, strict_ok))
+
+    let strict_bad_elem = "{\"answers\":[42],\"note\":null}"
+    assert((try shape.parse<StrictSurvey>(strict_bad_elem)).is_err())
+    assert(!eval_json_schema(strict, strict_bad_elem))
+
+    // Root Option<MiniUser> agreement
+    let opt_user_schema = shape.json_schema<Option<MiniUser>>() catch {
+        shape.Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+    assert((try shape.parse<Option<MiniUser>>("null")).is_ok())
+    assert(eval_json_schema(opt_user_schema, "null"))
+
+    assert((try shape.parse<Option<MiniUser>>("{\"name\":\"ada\"}")).is_ok())
+    assert(eval_json_schema(opt_user_schema, "{\"name\":\"ada\"}"))
+
+    assert((try shape.parse<Option<MiniUser>>("{\"name\":\"\"}")).is_err())
+    assert(!eval_json_schema(opt_user_schema, "{\"name\":\"\"}"))
+
+    assert((try shape.parse<Option<MiniUser>>("123")).is_err())
+    assert(!eval_json_schema(opt_user_schema, "123"))
+}
+
+test "combinatorial_tagged_enum_defaults_wrappers_agree_with_schema" {
+    let env_desc = shape.describe<Envelope>()?
+    let draft = env_desc.render(.Draft2020_12) catch {
+        shape.Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+    let strict = env_desc.render(.LlmStrict) catch {
+        shape.Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+
+    let imported = shape.Description.from_json_schema(std.json.encode(draft))?
+    let valid_draft: Vec<str> = [
+        "{\"action\":{\"kind\":\"ping\"}}",
+        "{\"action\":{\"kind\":\"set_note\",\"note\":null,\"codes\":[null,\"ab\"]},\"label\":\"x\",\"retries\":5}",
+        "{\"action\":{\"kind\":\"set_rate\",\"rate\":0.3}}",
+        "{\"action\":{\"kind\":\"set_rate\",\"rate\":1.0,\"active\":false},\"retries\":0}",
+    ]
+    for i in 0..valid_draft.len() {
+        let raw = valid_draft[i]
+        let env = shape.parse<Envelope>(raw) catch {
+            shape.Error { .. } => {
+                assert(false)
+                Envelope { action: .Ping, label: "", retries: 0 }
+            }
+        }
+        assert(env_desc.is_valid_json(raw))
+        assert(imported.is_valid_json(raw))
+        assert(eval_json_schema(draft, raw))
+        let encoded = std.json.encode(env)
+        assert(env_desc.is_valid_json(encoded))
+        assert(imported.is_valid_json(encoded))
+        assert(eval_json_schema(draft, encoded))
+        let reparsed = shape.parse<Envelope>(encoded) catch {
+            shape.Error { .. } => {
+                assert(false)
+                Envelope { action: .Ping, label: "", retries: 0 }
+            }
+        }
+        assert(reparsed == env)
+    }
+
+    // Strict requires all properties explicitly (including defaulted & omit_empty)
+    let valid_strict = "{\"action\":{\"kind\":\"set_note\",\"note\":null,\"codes\":[null,\"ab\"]},\"label\":\"\",\"retries\":3}"
+    assert((try shape.parse<Envelope>(valid_strict)).is_ok())
+    assert(env_desc.is_valid_json(valid_strict))
+    assert(eval_json_schema(strict, valid_strict))
+    // Omitting `retries` is rejected by LlmStrict even though Draft accepts it
+    assert(!eval_json_schema(strict, "{\"action\":{\"kind\":\"ping\"},\"label\":\"\"}"))
+
+    let invalid_draft: Vec<str> = [
+        // Unknown tag variant
+        "{\"action\":{\"kind\":\"unknown\"}}",
+        // min_items: 1 violated on codes
+        "{\"action\":{\"kind\":\"set_note\",\"codes\":[]}}",
+        // Transparent wrapper ShortCode min_len: 2 violated inside Vec<Option<ShortCode>>
+        "{\"action\":{\"kind\":\"set_note\",\"codes\":[null,\"a\"]}}",
+        // multiple_of: "0.1" violated
+        "{\"action\":{\"kind\":\"set_rate\",\"rate\":0.25}}",
+        // max: "1.0" violated
+        "{\"action\":{\"kind\":\"set_rate\",\"rate\":1.1}}",
+        // Unknown field on tagged variant (deny_unknown_fields)
+        "{\"action\":{\"kind\":\"ping\",\"extra\":true}}",
+    ]
+    for i in 0..invalid_draft.len() {
+        let raw = invalid_draft[i]
+        assert((try shape.parse<Envelope>(raw)).is_err())
+        assert(!env_desc.is_valid_json(raw))
+        assert(!imported.is_valid_json(raw))
+        assert(!eval_json_schema(draft, raw))
+    }
+}
+
+// --- Generated values ---
+
+// Generated values against a separate statement of the rules. The generator knows, for every
+// value it writes, which rules the value breaks. Nothing here asks Shape what is right, except
+// `eval_json_schema`, which reads the generated JSON Schema.
+
+@derive(shape.Schema)
+@shape.Schema(tag: "kind", rename_all: "snake_case")
+pub enum QaPart {
+    Bare,
+    TextPart {
+        pub note: str
+        @shape.Str(max_len: 2) pub text: str
+        @shape.Number(gt: 2) pub size: u8
+    },
+    SizePart {
+        @shape.Number(lt: 3) pub size: u8
+        pub spare: Option<u8>
+        @shape.Str(min_len: 2) pub text: str
+    },
+}
+
+@derive(shape.Schema)
+pub struct QaItem {
+    @shape.Str(min_len: 2, max_len: 3) pub name: str
+    @shape.Number(min: -3, lt: 3) pub level: i8
+    pub free: u8
+    @shape.Decimal(min: "0.1", max: "0.3") pub ratio: f64
+    @shape.Str(max_len: 1) pub hint: Option<str>
+    @shape.Schema(default) @shape.List(max_items: 2) @shape.Decimal(multiple_of: "0.1") pub steps: Vec<f32>
+    @shape.Decimal(gt: "9223372036854775808") pub big: u64
+    @shape.List(min_items: 1, unique_items: true) @shape.Str(min_len: 1) pub tags: Vec<str>
+    @shape.Number(multiple_of: 7) pub change: std.FieldPatch<i16>
+    @shape.List(max_items: 1) @shape.Number(max: 2) pub counts: Map<str, u8>
+    pub part: QaPart
+    @shape.List(max_items: 1) pub kids: Vec<QaItem>
+}
+
+// One JSON object under construction, and the issues it must cause, in order.
+priv struct QaCase {
+    json: str = ""
+    want: Vec<str> = []
+}
+
+priv fn QaCase.breaks(mut c: QaCase, broken: bool, path: str, code: str) {
+    if broken { c.want.push("$path $code") }
+}
+
+// Text of `n` characters, and none of them one byte wide after the first.
+priv fn qa_text(n: u64, start: u64) -> str {
+    let out = ""
+    let letters = ["a", "é", "👍", "\u{301}", "\\u0000"]
+    for i in 0..n { out.push(letters[(start + i) % 5]) }
+    out
+}
+
+priv fn qa_item(mut t: std.Tape, at: str, depth: u64) -> QaCase {
+    let c = QaCase {}
+    let name = t.uint_span(0, 5)
+    c.json.push("{\"name\":\"${qa_text(name, t.pick(5))}\"")
+    c.breaks(name < 2, "$at/name", "min_len")
+    c.breaks(name > 3, "$at/name", "max_len")
+
+    let level = t.uint_span(0, 9).to_i64() - 5
+    c.json.push(",\"level\":$level,\"free\":255")
+    c.breaks(level < -3, "$at/level", "min")
+    c.breaks(level >= 3, "$at/level", "lt")
+
+    // Twentieths, so 2 is 0.1 and 6 is 0.3.
+    let ratio = t.pick(9)
+    let twentieths = ["0", "0.05", "0.1", "0.15", "2e-1", "0.25", "0.30", "0.35", "0.4"]
+    c.json.push(",\"ratio\":${twentieths[ratio]}")
+    c.breaks(ratio < 2, "$at/ratio", "min")
+    c.breaks(ratio > 6, "$at/ratio", "max")
+
+    let hint = t.pick(5)
+    if hint == 4 { c.json.push(",\"hint\":null") }
+    if hint < 4 {
+        c.json.push(",\"hint\":\"${qa_text(hint, 1)}\"")
+        c.breaks(hint > 1, "$at/hint", "max_len")
+    }
+
+    let steps = t.pick(5)
+    if steps < 4 {
+        c.breaks(steps > 2, "$at/steps", "max_items")
+        c.json.push(",\"steps\":[")
+        for i in 0..steps {
+            if i > 0 { c.json.push(",") }
+            let half = t.bool()
+            c.json.push(if half { "0.75" } else { "0.7" })
+            c.breaks(half, "$at/steps/$i", "multiple_of")
+        }
+        c.json.push("]")
+    }
+
+    let big = t.pick(4)
+    let limits = ["9223372036854775807", "9223372036854775808", "9223372036854775809", "18446744073709551615"]
+    c.json.push(",\"big\":${limits[big]}")
+    c.breaks(big < 2, "$at/big", "gt")
+
+    let tags = t.pick(4)
+    let picked: Vec<u64> = []
+    for _i in 0..tags { picked.push(t.pick(3)) }
+    c.breaks(tags == 0, "$at/tags", "min_items")
+    for i in 0..tags {
+        let seen = for j in 0..i { if picked[j] == picked[i] { break true } } else { false }
+        c.breaks(seen, "$at/tags/$i", "unique_items")
+    }
+    c.json.push(",\"tags\":[")
+    for i in 0..tags {
+        if i > 0 { c.json.push(",") }
+        c.json.push("\"${qa_text(picked[i], 1)}\"")
+        c.breaks(picked[i] == 0, "$at/tags/$i", "min_len")
+    }
+    c.json.push("]")
+
+    let change = t.pick(4)
+    if change == 0 { c.json.push(",\"change\":null") }
+    if change == 1 { c.json.push(",\"change\":-14") }
+    if change == 2 {
+        c.json.push(",\"change\":-13")
+        c.breaks(true, "$at/change", "multiple_of")
+    }
+
+    let counts = t.pick(3)
+    let keys = ["x/y", "~"]
+    let shown = ["x~1y", "~0"]
+    c.breaks(counts > 1, "$at/counts", "max_items")
+    c.json.push(",\"counts\":{")
+    for i in 0..counts {
+        if i > 0 { c.json.push(",") }
+        let n = t.uint_span(1, 3)
+        c.json.push("\"${keys[i]}\":$n")
+        c.breaks(n > 2, "$at/counts/${shown[i]}", "max")
+    }
+    c.json.push("}")
+
+    let size = t.uint_span(1, 4)
+    let text = t.uint_span(1, 3)
+    let letters = qa_text(text, 2)
+    match t.pick(3) {
+        0 => c.json.push(",\"part\":{\"kind\":\"bare\"}"),
+        1 => {
+            c.json.push(",\"part\":{\"kind\":\"text_part\",\"note\":\"\",\"text\":\"$letters\",\"size\":$size}")
+            c.breaks(text > 2, "$at/part/text", "max_len")
+            c.breaks(size <= 2, "$at/part/size", "gt")
+        }
+        _ => {
+            c.json.push(",\"part\":{\"size\":$size,\"text\":\"$letters\",\"kind\":\"size_part\"}")
+            c.breaks(size >= 3, "$at/part/size", "lt")
+            c.breaks(text < 2, "$at/part/text", "min_len")
+        }
+    }
+
+    let kids: u64 = if depth == 0 { 0 } else { t.pick(3) }
+    c.breaks(kids > 1, "$at/kids", "max_items")
+    c.json.push(",\"kids\":[")
+    for i in 0..kids {
+        if i > 0 { c.json.push(",") }
+        let kid = qa_item(mut t, "$at/kids/$i", depth - 1)
+        c.json.push(kid.json)
+        for w in kid.want { c.want.push(w.clone()) }
+    }
+    c.json.push("]}")
+    c
+}
+
+priv fn qa_issues(e: shape.Error) -> str {
+    let out: Vec<str> = []
+    for i in e.issues { out.push("${i.path} ${std.json.encode(i.code).replace("\"", "")}") }
+    std.text.join(out, "\n")
+}
+
+test "generated values get exactly the issues their rules call for, on every path" (seed: u64, mut t: std.Tape) {
+    let desc = shape.describe<QaItem>()?
+    let schema = desc.render(.Draft2020_12)?
+    // The import cannot run under `std.Tape`, so `eval_json_schema` reads the schema here.
+    let limits = shape.Limits { max_issues: 1000 }
+    let c = qa_item(mut t, "", 2)
+    let want = std.text.join(c.want, "\n")
+    let ok = c.want.len() == 0
+
+    let parsed = match (try shape.parse_with<QaItem>(c.json, limits)) { .Ok(_) => "", .Err(e) => qa_issues(e) }
+    assert parsed == want
+    let value = std.json.decode<QaItem>(c.json)?
+    let checked = match (try shape.validate_with(value, limits)) { .Ok(_) => "", .Err(e) => qa_issues(e) }
+    assert checked == want
+    assert shape.is_valid(value) == ok
+    let described = match (try desc.validate_json_with(c.json, limits)) { .Ok(_) => "", .Err(e) => qa_issues(e) }
+    assert described == want
+    assert eval_json_schema(schema, c.json) == ok
+    // What Shape writes, it reads back with the same verdict.
+    let again = match (try shape.parse_with<QaItem>(std.json.encode(value), limits)) { .Ok(_) => "", .Err(e) => qa_issues(e) }
+    assert again == want
+}
+
+test "a value inside every limit is accepted on every path" {
+    // The sweep above rarely builds a fully valid item, so one is written out here.
+    let raw = r#"{"name":"é👍","level":-3,"free":0,"ratio":0.1,"hint":"👍","steps":[0.1,0.3],"big":18446744073709551615,"tags":["a","b"],"change":-32767,"counts":{"~/":2},"part":{"kind":"size_part","size":2,"text":"ab"},"kids":[{"name":"abc","level":2,"free":0,"ratio":0.3,"big":9223372036854775809,"tags":["a"],"counts":{},"part":{"kind":"bare"},"kids":[]}]}"#
+    let desc = shape.describe<QaItem>()?
+    let schema = desc.render(.Draft2020_12)?
+    assert (try shape.parse<QaItem>(raw)).is_ok()
+    assert desc.is_valid_json(raw)
+    assert eval_json_schema(schema, raw)
+    assert shape.Description.from_json_schema_value(schema)?.is_valid_json(raw)
+}

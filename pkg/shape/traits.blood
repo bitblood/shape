@@ -1,0 +1,715 @@
+namespace shape
+
+// --- Traits and entry points ---
+
+/// Options of `@shape.Schema` on a type, an enum variant or a field.
+/// `check` is an option too: it takes a function shaped like `Core.check`.
+pub struct SchemaOptions {
+    // Wire (std.Json subset; flatten and raw are excluded in v1)
+    pub omit_empty: bool = false
+    pub rename: str = ""
+    pub alias: str = ""
+    pub rename_all: str = ""
+    pub default: bool = false
+    pub transparent: bool = false
+    pub tag: str = ""
+    pub deny_unknown_fields: bool = false
+    // Metadata
+    pub title: str = ""
+    pub deprecated: bool = false
+    pub read_only: bool = false
+    pub write_only: bool = false
+    /// Sample values as a JSON list, such as `["Ada", "Grace"]`.
+    pub examples: str = ""
+    // Custom checks
+    pub format: str = ""
+    pub message: str = ""
+}
+
+/// The one derive for a model: JSON coding, validation, description and every rule annotation.
+@deriver(
+    expand_derives: [shape.Core, shape.Str, shape.Number, shape.Decimal, shape.List],
+    attrs: shape.SchemaOptions
+)
+pub trait Schema {}
+
+/// Core validation trait. `@derive(shape.Schema)` writes it, or implement it by hand.
+pub trait Validate {
+    fn validate_into(x: Self, mut ctx: Context);
+    fn validate(x: Self) fails { Error } {
+        validate_with(x, Limits.default())?
+    }
+    fn check(x: Self) -> bool { is_valid(x) }
+}
+
+/// Typed schema description trait. `@derive(shape.Schema)` writes it, or implement it by hand.
+pub trait Describe {
+    fn describe_ref(mut g: GraphBuilder) -> TypeRef;
+}
+
+// `shape.internal` is what generated code and Shape HTTP call. It is public only because that code
+// compiles outside this package. It can change at any time, so never call it by hand.
+
+/// Reads `@shape.Schema` and writes `std.Json`, `shape.Validate`, `shape.Describe` and
+/// `shape.ThirdPartyRules`. `@derive(shape.Schema)` includes this trait.
+@deriver(
+    derive_core,
+    attr_owner: shape.Schema,
+    outputs: [
+        "default",
+        "impl std.Json for {T}",
+        "impl shape.Validate for {T}",
+        "impl shape.Describe for {T}",
+        "impl shape.ThirdPartyRules for {T}",
+    ],
+    uses: [
+        // 0..10: std.Json's 10 internal uses
+        std.json.lex,
+        std.json.skip_ws,
+        std.json.skip_value_at,
+        std.json.check_depth_at,
+        std.json.raw_value_at,
+        std.json.put,
+        std.json.put_raw_or_null,
+        std.Default,
+        std.Option,
+        std.Map.len,
+        // 10..13: output traits
+        std.Json,
+        shape.Validate,
+        shape.Describe,
+        // 13..37: ValidateUses (24 items)
+        shape.is_valid,
+        shape.Context.enter_container,
+        shape.Context.leave_container,
+        shape.internal.push_name,
+        shape.Context.pop_segment,
+        shape.Context.issue_count,
+        shape.Context.stopped,
+        shape.Context.record,
+        shape.IssueCode,
+        shape.internal.check_f32_finite,
+        shape.internal.check_f64_finite,
+        std.Option,
+        std.FieldPatch,
+        shape.Str,
+        shape.Number,
+        shape.Decimal,
+        shape.List,
+        shape.internal.validate_text_list,
+        shape.internal.validate_text_map,
+        shape.internal.validate_number_list,
+        shape.internal.validate_number_map,
+        shape.ThirdPartyRules,
+        shape.internal.validate_custom_list,
+        shape.internal.validate_custom_map,
+        // 37..64: DescribeUses (27 items)
+        shape.GraphBuilder.begin_type,
+        shape.GraphBuilder.add_type,
+        shape.TypeRef,
+        shape.TypeSchema,
+        shape.TypeKind,
+        shape.FieldSchema,
+        shape.VariantSchema,
+        shape.Presence,
+        shape.Metadata,
+        shape.internal.desc_opt_str_some,
+        shape.internal.desc_opt_str_none,
+        shape.internal.desc_default_none,
+        shape.internal.desc_default_computed,
+        shape.internal.desc_default_bool,
+        shape.internal.desc_default_num,
+        shape.internal.desc_default_str,
+        shape.internal.desc_new_fields,
+        shape.internal.desc_push_field,
+        shape.internal.desc_new_variants,
+        shape.internal.desc_push_variant,
+        std.Vec,
+        shape.internal.no_constraints,
+        shape.internal.join_number_constraints,
+        shape.internal.with_item_constraints,
+        std.Option,
+        std.Map,
+        shape.internal.desc_add_with_defaults,
+        // 64..84: JsonPatchUses helpers (20 items)
+        shape.internal.jp_put_patch,
+        shape.internal.jp_put_plain,
+        shape.internal.jp_put_opt,
+        shape.internal.jp_put_opt_omit,
+        shape.internal.jp_put_str_omit,
+        shape.internal.jp_put_vec_omit,
+        shape.internal.jp_put_map_omit,
+        shape.internal.jp_expect_open,
+        shape.internal.jp_next_key,
+        shape.internal.jp_decode_patch,
+        shape.internal.jp_decode_field,
+        shape.internal.jp_dup_error,
+        shape.internal.jp_unknown_error,
+        shape.internal.jp_absent_error,
+        shape.internal.jp_unwrap_required,
+        shape.internal.jp_unwrap_default,
+        shape.internal.jp_set_if_sent,
+        shape.internal.jp_opt_some,
+        shape.internal.jp_opt_none,
+        shape.internal.jp_patch_unchanged,
+        // 84..88: ThirdPartyUses (2 items), then the item readers of CheckUses
+        shape.internal.check_custom,
+        shape.internal.custom_constraints,
+        std.Vec.get_view,
+        std.Map.get_view,
+        // 88: sample values of DescribeUses
+        shape.internal.desc_examples,
+    ]
+)
+pub trait Core {
+    fn check(x: Self) -> bool;
+}
+
+/// Decode one complete JSON value and validate it once under default limits.
+pub fn parse<T: std.Json + Validate>(raw: str) -> T fails { Error } {
+    parse_with<T>(raw, Limits.default())?
+}
+
+/// Decode one complete JSON value and validate it once under explicit limits.
+pub fn parse_with<T: std.Json + Validate>(raw: str, limits: Limits) -> T fails { Error } {
+    Limits.validate(limits)?
+    if raw.len() > limits.max_input_bytes {
+        fail Error.single("", .LimitExceeded, input_size_message(limits.max_input_bytes))
+    }
+    let decoded = std.json.decode<T>(raw) catch { bad => fail Error.from_json_bad(bad, limits.max_path_bytes) }
+    validate_with(decoded, limits)?
+    decoded
+}
+
+/// Validate a borrowed value under explicit limits without mutation.
+pub fn validate_with<T: Validate + ?Discard>(value: T, limits: Limits) fails { Error } {
+    let ctx = Context.new(limits)?
+    Validate.validate_into(value, mut ctx)
+    if ctx.issue_count() == 0 && !ctx.stopped() { return }
+    ctx.finish()?
+}
+
+/// Return `true` iff `value` passes validation under default limits.
+pub fn is_valid<T: Validate + ?Discard>(value: T) -> bool {
+    (try Validate.validate(value)).is_ok()
+}
+
+/// Build an owned typed `Description` for `T`.
+pub fn describe<T: Describe>() -> Description fails { Error } {
+    let g = GraphBuilder.new()
+    let root = Describe.describe_ref<T>(mut g)
+    if g.incomplete {
+        g = GraphBuilder { known: std.mem.take(mut g.defs) }
+        root = Describe.describe_ref<T>(mut g)
+    }
+    g.finish(move root)?
+}
+
+/// Render Draft 2020-12 JSON Schema for `T`.
+pub fn json_schema<T: Describe>() -> std.json.Value fails { Error } {
+    let d = describe<T>()?
+    d.render(.Draft2020_12)?
+}
+
+/// Render JSON Schema for `T` using the selected profile.
+pub fn json_schema_with<T: Describe>(profile: Profile) -> std.json.Value fails { Error } {
+    let d = describe<T>()?
+    d.render(profile)?
+}
+
+// --- Primitive Validate impls ---
+
+impl Validate for bool {
+    fn validate_into(_x: bool, mut _ctx: Context) {}
+}
+
+impl Validate for str {
+    fn validate_into(_x: str, mut _ctx: Context) {}
+}
+
+impl Validate for i8 {
+    fn validate_into(_x: i8, mut _ctx: Context) {}
+}
+
+impl Validate for i16 {
+    fn validate_into(_x: i16, mut _ctx: Context) {}
+}
+
+impl Validate for i32 {
+    fn validate_into(_x: i32, mut _ctx: Context) {}
+}
+
+impl Validate for i64 {
+    fn validate_into(_x: i64, mut _ctx: Context) {}
+}
+
+impl Validate for u8 {
+    fn validate_into(_x: u8, mut _ctx: Context) {}
+}
+
+impl Validate for u16 {
+    fn validate_into(_x: u16, mut _ctx: Context) {}
+}
+
+impl Validate for u32 {
+    fn validate_into(_x: u32, mut _ctx: Context) {}
+}
+
+impl Validate for u64 {
+    fn validate_into(_x: u64, mut _ctx: Context) {}
+}
+
+impl Validate for f32 {
+    fn validate_into(x: f32, mut ctx: Context) { let _finite = shape.internal.check_f32_finite(x, mut ctx) }
+}
+
+impl Validate for f64 {
+    fn validate_into(x: f64, mut ctx: Context) { let _finite = shape.internal.check_f64_finite(x, mut ctx) }
+}
+
+// --- Container Validate impls ---
+
+impl<T: Validate> Validate for Option<T> {
+    fn validate_into(x: Option<T>, mut ctx: Context) {
+        if x is .Some(v) {
+            Validate.validate_into(v, mut ctx)
+        }
+    }
+}
+
+impl<T: Validate> Validate for std.FieldPatch<T> {
+    fn validate_into(x: std.FieldPatch<T>, mut ctx: Context) {
+        if x is .Set { value } {
+            Validate.validate_into(value, mut ctx)
+        }
+    }
+}
+
+impl<T: Validate> Validate for Vec<T> {
+    fn validate_into(x: Vec<T>, mut ctx: Context) {
+        each_list_item(x, mut ctx) { item, _i, mut c => Validate.validate_into(item, mut c) }
+    }
+}
+
+impl<T: Validate> Validate for Map<str, T> {
+    fn validate_into(x: Map<str, T>, mut ctx: Context) {
+        each_map_item(x, mut ctx) { item, _key, mut c => Validate.validate_into(item, mut c) }
+    }
+}
+
+// --- Primitive & Container Describe impls ---
+
+impl Describe for bool {
+    fn describe_ref(mut _g: GraphBuilder) -> TypeRef { .Bool }
+}
+
+impl Describe for str {
+    fn describe_ref(mut _g: GraphBuilder) -> TypeRef { .Str }
+}
+
+impl Describe for i8 {
+    fn describe_ref(mut _g: GraphBuilder) -> TypeRef { .Int { signed: true, bits: 8 } }
+}
+
+impl Describe for i16 {
+    fn describe_ref(mut _g: GraphBuilder) -> TypeRef { .Int { signed: true, bits: 16 } }
+}
+
+impl Describe for i32 {
+    fn describe_ref(mut _g: GraphBuilder) -> TypeRef { .Int { signed: true, bits: 32 } }
+}
+
+impl Describe for i64 {
+    fn describe_ref(mut _g: GraphBuilder) -> TypeRef { .Int { signed: true, bits: 64 } }
+}
+
+impl Describe for u8 {
+    fn describe_ref(mut _g: GraphBuilder) -> TypeRef { .Int { signed: false, bits: 8 } }
+}
+
+impl Describe for u16 {
+    fn describe_ref(mut _g: GraphBuilder) -> TypeRef { .Int { signed: false, bits: 16 } }
+}
+
+impl Describe for u32 {
+    fn describe_ref(mut _g: GraphBuilder) -> TypeRef { .Int { signed: false, bits: 32 } }
+}
+
+impl Describe for u64 {
+    fn describe_ref(mut _g: GraphBuilder) -> TypeRef { .Int { signed: false, bits: 64 } }
+}
+
+impl Describe for f32 {
+    fn describe_ref(mut _g: GraphBuilder) -> TypeRef { .Float { bits: 32 } }
+}
+
+impl Describe for f64 {
+    fn describe_ref(mut _g: GraphBuilder) -> TypeRef { .Float { bits: 64 } }
+}
+
+impl<T: Describe> Describe for Vec<T> {
+    fn describe_ref(mut g: GraphBuilder) -> TypeRef {
+        let inner = Describe.describe_ref<T>(mut g)
+        .Vec { item: Box.new(move inner) }
+    }
+}
+
+impl<T: Describe> Describe for Map<str, T> {
+    fn describe_ref(mut g: GraphBuilder) -> TypeRef {
+        let inner = Describe.describe_ref<T>(mut g)
+        .Map { value: Box.new(move inner) }
+    }
+}
+
+// A nullable `T`. JSON has one `null`, so a `T` that is nullable already stays as it is.
+priv fn nullable_ref<T: Describe>(mut g: GraphBuilder) -> TypeRef {
+    let inner = Describe.describe_ref<T>(mut g)
+    match inner {
+        .Nullable { .. } => inner,
+        _ => .Nullable { inner: Box.new(move inner) },
+    }
+}
+
+impl<T: Describe> Describe for Option<T> {
+    fn describe_ref(mut g: GraphBuilder) -> TypeRef {
+        nullable_ref<T>(mut g)
+    }
+}
+
+impl<T: Describe> Describe for std.FieldPatch<T> {
+    fn describe_ref(mut g: GraphBuilder) -> TypeRef {
+        nullable_ref<T>(mut g)
+    }
+}
+
+// --- Rule annotations ---
+
+/// Options of `@shape.Str`, for `str` and built-in format fields.
+pub struct StrOptions {
+    pub min_len: i64 = -1
+    pub max_len: i64 = -1
+    pub starts_with: str = ""
+    pub ends_with: str = ""
+}
+
+/// Options of `@shape.Number`: integer limits for any number field.
+@derive(Copy)
+pub struct NumberOptions {
+    pub min: i64 = 0
+    pub gt: i64 = 0
+    pub max: i64 = 0
+    pub lt: i64 = 0
+    pub multiple_of: i64 = 0
+}
+
+/// Options of `@shape.Decimal`: exact limits written as decimal text.
+pub struct DecimalOptions {
+    pub min: str = ""
+    pub gt: str = ""
+    pub max: str = ""
+    pub lt: str = ""
+    pub multiple_of: str = ""
+}
+
+/// Options of `@shape.List`, for `Vec` and `Map` fields.
+@derive(Copy)
+pub struct ListOptions {
+    pub min_items: i64 = -1
+    pub max_items: i64 = -1
+    pub unique_items: bool = false
+}
+
+// Each rule trait answers for the annotated fields of one model. A slot is a field's
+// position in declaration order, counted across all enum variants. Slots without a
+// rule check nothing and have no constraints. `validate_item` checks one item of a `Vec` by
+// `index` or one value of a `Map` by `key`, for rules that apply to items.
+
+/// Text rules. `@derive(shape.Schema)` includes this trait.
+@deriver(
+    derive_str,
+    attrs: shape.StrOptions,
+    uses: [
+        std.Option,
+        std.FieldPatch,
+        shape.internal.no_constraints,
+        shape.internal.text_constraints,
+        shape.StrOptions,
+        std.Vec.get_view,
+        std.Map.get_view,
+        shape.internal.check_str_min_len,
+        shape.internal.check_str_max_len,
+        shape.internal.check_str_starts_with,
+        shape.internal.check_str_ends_with,
+    ]
+)
+pub trait Str {
+    fn validate_slot(model: Self, slot: u64, mut ctx: Context)
+    fn validate_item(model: Self, slot: u64, index: u64, key: str, mut ctx: Context)
+    fn slot_constraints(slot: u64) -> Constraints
+}
+
+/// Integer limits. `@derive(shape.Schema)` includes this trait.
+@deriver(
+    derive_number,
+    attrs: shape.NumberOptions,
+    // bandage-ignore-next-line code-duplication -- Blood reads `uses` literally, so `Number` and `Decimal` each need the list
+    uses: [
+        std.Option,
+        std.FieldPatch,
+        shape.internal.no_constraints,
+        shape.internal.number_constraints,
+        shape.DecimalOptions,
+        std.Vec.get_view,
+        std.Map.get_view,
+        shape.internal.IntRange,
+        shape.internal.UintRange,
+        shape.internal.FloatBound,
+        shape.internal.FloatRange,
+        shape.internal.check_i64_spec,
+        shape.internal.check_u64_spec,
+        shape.internal.check_f32_spec,
+        shape.internal.check_f64_spec,
+        shape.internal.widen_i8,
+        shape.internal.widen_i16,
+        shape.internal.widen_i32,
+        shape.internal.widen_u8,
+        shape.internal.widen_u16,
+        shape.internal.widen_u32,
+    ]
+)
+pub trait Number {
+    fn validate_slot(model: Self, slot: u64, mut ctx: Context)
+    fn validate_item(model: Self, slot: u64, index: u64, key: str, mut ctx: Context)
+    fn slot_constraints(slot: u64) -> Constraints
+}
+
+/// Exact decimal limits. `@derive(shape.Schema)` includes this trait.
+@deriver(
+    derive_decimal,
+    attrs: shape.DecimalOptions,
+    uses: [
+        std.Option,
+        std.FieldPatch,
+        shape.internal.no_constraints,
+        shape.internal.number_constraints,
+        shape.DecimalOptions,
+        std.Vec.get_view,
+        std.Map.get_view,
+        shape.internal.IntRange,
+        shape.internal.UintRange,
+        shape.internal.FloatBound,
+        shape.internal.FloatRange,
+        shape.internal.check_i64_spec,
+        shape.internal.check_u64_spec,
+        shape.internal.check_f32_spec,
+        shape.internal.check_f64_spec,
+        shape.internal.widen_i8,
+        shape.internal.widen_i16,
+        shape.internal.widen_i32,
+        shape.internal.widen_u8,
+        shape.internal.widen_u16,
+        shape.internal.widen_u32,
+    ]
+)
+pub trait Decimal {
+    fn validate_slot(model: Self, slot: u64, mut ctx: Context)
+    fn validate_item(model: Self, slot: u64, index: u64, key: str, mut ctx: Context)
+    fn slot_constraints(slot: u64) -> Constraints
+}
+
+/// Collection rules. `@derive(shape.Schema)` includes this trait.
+@deriver(
+    derive_list,
+    attrs: shape.ListOptions,
+    uses: [
+        std.Option,
+        std.FieldPatch,
+        shape.internal.no_constraints,
+        shape.internal.list_constraints,
+        shape.ListOptions,
+        std.Vec.get_view,
+        std.Map.get_view,
+        shape.internal.check_items_min,
+        shape.internal.check_items_max,
+        shape.internal.check_unique_ord,
+        shape.internal.check_unique_eq,
+        std.Vec.len,
+        std.Vec.view_of,
+        std.Map.len,
+    ]
+)
+pub trait List {
+    fn validate_slot(model: Self, slot: u64, mut ctx: Context)
+    fn slot_constraints(slot: u64) -> Constraints
+}
+
+// --- Called by generated code ---
+
+// Every count option refuses a negative number at compile time, so -1 can mean "unset".
+priv fn when_counted(n: i64) -> Option<u64> {
+    if n >= 0 { .Some(n.to_u64()) } else { .None }
+}
+
+// Every text option refuses the empty string at compile time, so it can mean "unset".
+priv fn when_written(text: str) -> Option<str> {
+    if text.len() > 0 { .Some(text.clone()) } else { .None }
+}
+
+pub fn shape.internal.no_constraints() -> Constraints { Constraints {} }
+
+pub fn shape.internal.text_constraints(o: StrOptions) -> Constraints {
+    Constraints {
+        min_len: when_counted(o.min_len),
+        max_len: when_counted(o.max_len),
+        starts_with: when_written(o.starts_with),
+        ends_with: when_written(o.ends_with),
+    }
+}
+
+// Integer limits arrive as decimal text too.
+pub fn shape.internal.number_constraints(o: DecimalOptions) -> Constraints {
+    Constraints {
+        min: when_written(o.min),
+        gt: when_written(o.gt),
+        max: when_written(o.max),
+        lt: when_written(o.lt),
+        multiple_of: when_written(o.multiple_of),
+    }
+}
+
+// `unique_in_schema` says whether JSON Schema compares these items the way Blood does.
+pub fn shape.internal.list_constraints(o: ListOptions, unique_in_schema: bool) -> Constraints {
+    Constraints {
+        min_items: when_counted(o.min_items),
+        max_items: when_counted(o.max_items),
+        unique_items: o.unique_items,
+        unique_items_schema: unique_in_schema,
+    }
+}
+
+// Whether `next` leaves fewer values than `old`. Equal limits differ only when
+// `next` excludes the endpoint.
+priv fn replaces_bound(next: Option<str>, next_exclusive: bool, old: Option<str>, lower: bool) -> bool {
+    let .Some(a) = next else { return false }
+    let .Some(b) = old else { return true }
+    // Both texts were parsed at compile time, so this cannot fail.
+    let order = try { shape.internal.decimal_cmp(shape.internal.parse_exact_decimal(a)?, shape.internal.parse_exact_decimal(b)?) } catch {
+        shape.internal.NumError { .. } => return false,
+    }
+    match order {
+        .Greater => lower,
+        .Less => !lower,
+        .Equal => next_exclusive,
+    }
+}
+
+/// Combine `@shape.Number` and `@shape.Decimal` on one field, keeping the tighter bounds.
+///
+/// Validation applies both annotations. When both set `multiple_of`, a description can hold
+/// only one divisor. It holds the decimal one, so it is looser than validation.
+pub fn shape.internal.join_number_constraints(number: Constraints, decimal: Constraints) -> Constraints {
+    let out = decimal.clone()
+    let low = if number.min.is_some() { number.min.clone() } else { number.gt.clone() }
+    let old_low = if decimal.min.is_some() { decimal.min.clone() } else { decimal.gt.clone() }
+    if replaces_bound(low, number.gt.is_some(), old_low, true) {
+        out.min = number.min.clone()
+        out.gt = number.gt.clone()
+    }
+    let high = if number.max.is_some() { number.max.clone() } else { number.lt.clone() }
+    let old_high = if decimal.max.is_some() { decimal.max.clone() } else { decimal.lt.clone() }
+    if replaces_bound(high, number.lt.is_some(), old_high, false) {
+        out.max = number.max.clone()
+        out.lt = number.lt.clone()
+    }
+    if decimal.multiple_of.is_none() {
+        out.multiple_of = number.multiple_of.clone()
+    }
+    out
+}
+
+/// Report a non-finite `f32`. Limits run only on finite values.
+pub fn shape.internal.check_f32_finite(v: f32, mut ctx: Context) -> bool {
+    if std.f32.is_finite(v) { return true }
+    ctx.record(.Finite, "Must be a finite number")
+    false
+}
+
+/// Report a non-finite `f64`. Limits run only on finite values.
+pub fn shape.internal.check_f64_finite(v: f64, mut ctx: Context) -> bool {
+    if std.f64.is_finite(v) { return true }
+    ctx.record(.Finite, "Must be a finite number")
+    false
+}
+
+// --- Third-party annotations ---
+
+// Third-party annotations. A package declares four things: an options struct, the annotation
+// (a trait whose derive Shape writes), the type people put in their models, and the rules.
+// "Writing your own annotation" in README.md has a complete example.
+
+/// The rules behind one annotation, for a plain value of type `T`: `str` or a number.
+///
+/// Implement it for a struct with one type parameter, the model. Its options come from the
+/// annotation: `custom.Password.options<M>(slot)`.
+pub trait FieldRules<T> {
+    /// Record an issue for every broken rule. Never put `value` in a message.
+    fn check(slot: u64, value: T, mut ctx: Context);
+
+    /// Limits that JSON Schema and runtime descriptions can show. Declare only what `check`
+    /// enforces too.
+    fn constraints(_slot: u64) -> Constraints { Constraints {} }
+}
+
+/// Connects a field type to its `shape.FieldRules`: `shape.Link<PasswordRules<PasswordOptions>>`.
+/// Shape replaces the inner argument with the model. Name the annotation's options struct there:
+/// a type that names it but is missing from the annotation's `uses:` then fails to compile. With
+/// any other placeholder, such as `bool`, such a type can run without its options.
+@derive(Copy)
+pub struct Link<Rules> {}
+
+// Two values of one type always have the same link.
+impl<Rules> std.Eq for Link<Rules> {
+    fn eq(_a: Link<Rules>, _b: Link<Rules>) -> bool { true }
+}
+
+/// Derive this on a third-party field type: a struct with a public value and a `shape.Link`.
+/// It reads and writes the plain value as JSON.
+///
+/// The type has no `shape.Validate` and no `shape.Describe` on purpose. Its rules depend on the
+/// field that uses it, so any use that Shape cannot connect to a field fails to compile.
+@deriver(
+    derive_custom_value,
+    outputs: ["impl std.Json for {T}"],
+    uses: [std.Json]
+)
+pub trait CustomValue {}
+
+/// The third-party rules of one model, by slot, like the traits behind `@shape.Str` and the others.
+/// `@derive(shape.Schema)` writes it. If the compiler reports that `ThirdPartyRules_for_YourModel`
+/// lacks a trait, add the annotation of the third-party type to the model's `@derive`.
+pub trait ThirdPartyRules {
+    fn validate_slot(model: Self, slot: u64, mut ctx: Context)
+    fn validate_item(model: Self, slot: u64, index: u64, key: str, mut ctx: Context)
+    fn slot_constraints(slot: u64) -> Constraints
+}
+
+// --- Called by generated code ---
+
+// The value's own check comes first, so rules never see a non-finite float.
+pub fn shape.internal.check_custom<Rules: FieldRules<T>, T: Validate>(slot: u64, value: T, mut ctx: Context) {
+    if item_is_sound(value, mut ctx) {
+        FieldRules.check<Rules>(slot, value, mut ctx)
+    }
+}
+
+pub fn shape.internal.custom_constraints<Rules: FieldRules<T>, T>(slot: u64) -> Constraints {
+    FieldRules.constraints<Rules>(slot)
+}
+
+pub fn shape.internal.validate_custom_list<M: ThirdPartyRules, T>(model: M, slot: u64, items: Vec<T>, mut ctx: Context) {
+    each_list_item(items, mut ctx) { _item, i, mut c => ThirdPartyRules.validate_item(model, slot, i, "", mut c) }
+}
+
+pub fn shape.internal.validate_custom_map<M: ThirdPartyRules, T>(model: M, slot: u64, items: Map<str, T>, mut ctx: Context) {
+    each_map_item(items, mut ctx) { _item, key, mut c => ThirdPartyRules.validate_item(model, slot, 0, key, mut c) }
+}

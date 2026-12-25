@@ -1,0 +1,227 @@
+namespace shape_defaults
+
+// A missing key means the same to `std.json`, to a model with a `std.FieldPatch` field and to the
+// description, whatever the kind of field and however the default is written.
+
+priv fn verdicts<T: std.Json + shape.Validate + shape.Describe>(raw: str) -> (bool, bool) fails { shape.Error } {
+    ((try shape.parse<T>(raw)).is_ok(), shape.describe<T>()?.is_valid_json(raw))
+}
+
+priv fn refusal<T>(result: Result<T, shape.Error>) -> str {
+    match result {
+        .Ok(_) => "accepted",
+        .Err(err) => "${err.issues[0].path} ${std.json.encode(err.issues[0].code)} ${err.issues[0].message}".replace("\"", ""),
+    }
+}
+
+priv fn three() -> u8 { 3 }
+priv fn labels() -> Map<str, u8> {
+    let m: Map<str, u8> = Map.new()
+    m.insert("a", 1)
+    m
+}
+
+@derive(shape.Schema, Eq)
+pub struct Size { pub width: u8 = 2, pub unit: Option<str> = .Some("cm"), pub tags: Vec<str> = ["x"] }
+
+@derive(shape.Schema, Eq)
+pub enum Look { Plain, Boxed { pub border: Option<u8> = .Some(1), pub size: Size = Size { width: 9 }, pub sides: Vec<u8> = [4] } }
+
+@derive(shape.Schema)
+@shape.Schema(rename_all: "camelCase")
+pub struct Everything {
+    pub needed: str
+    pub is_on: bool = true
+    pub count: i64 = -7
+    pub small: u8 = three()
+    pub ratio: f32 = 0.1
+    pub exact: f64 = 2.5
+    pub text: str = "hi"
+    pub mail: shape.Email = shape.Email { value: "a@b.c" }
+    pub list: Vec<u8> = [1, 2]
+    pub empty: Vec<str> = []
+    pub map: Map<str, u8> = labels()
+    pub model: Size = Size {}
+    pub look: Look = .Boxed {}
+    pub models: Vec<Size> = [Size { width: 5 }]
+    pub maybe_text: Option<str> = .Some("yes")
+    pub maybe_count: Option<u8> = .Some(5)
+    pub maybe_ratio: Option<f32> = .Some(0.1)
+    pub maybe_list: Option<Vec<u8>> = .Some([8])
+    pub maybe_model: Option<Size> = .Some(Size { width: 6 })
+    pub maybe_none: Option<u8> = .None
+    pub maybe: Option<u8>
+    @shape.Schema(default) pub zero: u8
+    @shape.Schema(default) pub no_text: str
+    @shape.Schema(default) pub no_option: Option<u8>
+    @shape.Schema(omit_empty) pub short: str
+    @shape.Schema(omit_empty) pub few: Vec<u8>
+    @shape.Schema(omit_empty) pub named: Map<str, u8>
+    @shape.Schema(omit_empty) pub option: Option<u8>
+}
+
+// The same fields again, and one `std.FieldPatch`.
+@derive(shape.Schema)
+@shape.Schema(rename_all: "camelCase")
+pub struct EverythingPatch {
+    pub needed: str
+    pub is_on: bool = true
+    pub count: i64 = -7
+    pub small: u8 = three()
+    pub ratio: f32 = 0.1
+    pub exact: f64 = 2.5
+    pub text: str = "hi"
+    pub mail: shape.Email = shape.Email { value: "a@b.c" }
+    pub list: Vec<u8> = [1, 2]
+    pub empty: Vec<str> = []
+    pub map: Map<str, u8> = labels()
+    pub model: Size = Size {}
+    pub look: Look = .Boxed {}
+    pub models: Vec<Size> = [Size { width: 5 }]
+    pub maybe_text: Option<str> = .Some("yes")
+    pub maybe_count: Option<u8> = .Some(5)
+    pub maybe_ratio: Option<f32> = .Some(0.1)
+    pub maybe_list: Option<Vec<u8>> = .Some([8])
+    pub maybe_model: Option<Size> = .Some(Size { width: 6 })
+    pub maybe_none: Option<u8> = .None
+    pub maybe: Option<u8>
+    @shape.Schema(default) pub zero: u8
+    @shape.Schema(default) pub no_text: str
+    @shape.Schema(default) pub no_option: Option<u8>
+    @shape.Schema(omit_empty) pub short: str
+    @shape.Schema(omit_empty) pub few: Vec<u8>
+    @shape.Schema(omit_empty) pub named: Map<str, u8>
+    @shape.Schema(omit_empty) pub option: Option<u8>
+    pub note: std.FieldPatch<str>
+}
+
+test "a PATCH field changes no other field, whatever its kind and default" {
+    let nothing = r#"{"needed":""}"#
+    let plain = std.json.encode(shape.parse<Everything>(nothing)?)
+    assert plain == std.json.encode(shape.parse<EverythingPatch>(nothing)?)
+    assert plain.contains(r#""maybeCount":5"#) && plain.contains(r#""look":{"Boxed":{"border":1,"size":{"width":9"#)
+
+    // Values that were sent replace every default, `null` included.
+    let all = r#"{"needed":"n","isOn":false,"count":1,"small":2,"ratio":0.5,"exact":1.5,"text":"","mail":"x@y.z","list":[],"empty":["e"],"map":{},"model":{"width":1},"look":"Plain","models":[],"maybeText":null,"maybeCount":null,"maybeRatio":null,"maybeList":null,"maybeModel":null,"maybeNone":1,"maybe":2,"zero":3,"noText":"t","noOption":4,"short":"s","few":[1],"named":{"b":2},"option":5}"#
+    let sent = std.json.encode(shape.parse<Everything>(all)?)
+    assert sent == std.json.encode(shape.parse<EverythingPatch>(all)?)
+    assert sent.contains(r#""maybeCount":null"#) && sent.contains(r#""look":"Plain""#) && sent.contains(r#""models":[]"#)
+
+    assert verdicts<Everything>(nothing)? == (true, true) && verdicts<EverythingPatch>(nothing)? == (true, true)
+    assert verdicts<Everything>(all)? == (true, true) && verdicts<EverythingPatch>(all)? == (true, true)
+}
+
+test "a PATCH model still refuses a missing or repeated field with a default elsewhere" {
+    assert verdicts<EverythingPatch>("{}")? == (false, false)
+    assert verdicts<EverythingPatch>(r#"{"needed":"","maybeCount":1,"maybeCount":2}"#)? == (false, false)
+    assert verdicts<EverythingPatch>(r#"{"needed":"","count":null}"#)? == (false, false)
+}
+
+// Every default below breaks the rule of its field.
+
+@derive(shape.Schema, Copy)
+pub struct BadCall { @shape.Number(min: 4) pub v: u8 = three() }
+@derive(shape.Schema, Copy)
+pub struct BadOption { @shape.Number(min: 6) pub v: Option<u8> = .Some(5) }
+@derive(shape.Schema)
+pub struct BadFormat { pub v: shape.Email = shape.Email { value: "oops" } }
+@derive(shape.Schema)
+pub struct BadItems { @shape.Number(min: 2) pub v: Vec<u8> = [1] }
+@derive(shape.Schema)
+pub struct BadUnique { @shape.List(unique_items: true) pub v: Vec<f64> = [1.0, 1.0] }
+@derive(shape.Schema)
+pub struct BadMap { @shape.List(min_items: 2) pub v: Map<str, u8> = labels() }
+@derive(shape.Schema)
+pub struct BadOmittedList { @shape.Schema(omit_empty) @shape.List(min_items: 1) pub v: Vec<u8> }
+@derive(shape.Schema)
+pub struct BadOmittedMap { @shape.Schema(omit_empty) @shape.List(min_items: 1) pub v: Map<str, u8> }
+@derive(shape.Schema)
+pub struct BadTypeDefault { @shape.Schema(default) @shape.Str(min_len: 1) pub v: str }
+@derive(shape.Schema, Copy)
+pub struct BadPatchModel { @shape.Number(min: 6) pub v: Option<u8> = .Some(5), pub p: std.FieldPatch<u8> }
+@derive(shape.Schema, Copy)
+pub struct BadInside { pub v: BadInner = BadInner { n: 1 } }
+@derive(shape.Schema, Copy)
+pub struct BadInner { @shape.Number(min: 2) pub n: u8 }
+@derive(shape.Schema)
+pub struct BadRenamed { @shape.Schema(rename: "other", alias: "more") @shape.List(min_items: 1) pub v: Vec<u8> = [] }
+@derive(shape.Schema, shape_fixture_password.Password)
+pub struct BadThirdParty {
+    pub v: shape_fixture_password.PasswordStr = shape_fixture_password.PasswordStr { value: "short" }
+}
+@derive(shape.Schema, shape_fixture_password.Password)
+pub struct BadThirdPartyOption {
+    @shape_fixture_password.Password(min_len: 6)
+    pub v: Option<shape_fixture_password.PasswordStr> = .Some(shape_fixture_password.PasswordStr { value: "short" })
+    pub p: std.FieldPatch<u8>
+}
+
+test "a missing key whose default breaks a rule is refused by parse and by the description" {
+    assert verdicts<BadCall>("{}")? == (false, false)
+    assert verdicts<BadOption>("{}")? == (false, false)
+    assert verdicts<BadFormat>("{}")? == (false, false)
+    assert verdicts<BadItems>("{}")? == (false, false)
+    assert verdicts<BadUnique>("{}")? == (false, false)
+    assert verdicts<BadMap>("{}")? == (false, false)
+    assert verdicts<BadOmittedList>("{}")? == (false, false)
+    assert verdicts<BadOmittedMap>("{}")? == (false, false)
+    assert verdicts<BadTypeDefault>("{}")? == (false, false)
+    assert verdicts<BadPatchModel>("{}")? == (false, false)
+    assert verdicts<BadInside>("{}")? == (false, false)
+    assert verdicts<BadRenamed>("{}")? == (false, false)
+    assert verdicts<BadThirdParty>("{}")? == (false, false)
+    assert verdicts<BadThirdPartyOption>("{}")? == (false, false)
+    // A value that was sent is judged on its own.
+    assert verdicts<BadRenamed>(r#"{"more":[1]}"#)? == (true, true)
+    assert verdicts<BadOption>(r#"{"v":null}"#)? == (true, true)
+}
+
+test "the description names the field and the rule that a default breaks" {
+    let described = refusal(try shape.describe<BadRenamed>()?.validate_json("{}"))
+    assert described == refusal(try shape.parse<BadRenamed>("{}"))
+    assert described.starts_with("/other min_items")
+}
+
+// The defaults of a model can only be read once its required fields have a value.
+
+@derive(shape.Schema)
+pub enum Shade { Mixed { pub parts: Vec<Paint>, pub share: u8 }, Named { pub name: shape.Uuid } }
+@derive(shape.Schema)
+pub struct Paint {
+    pub shade: Shade
+    pub flag: bool
+    pub ratio: f32
+    pub near: Map<str, Paint>
+    pub other: Option<Shade>
+    pub inner: Everything
+    @shape.List(min_items: 1) pub coats: Vec<u8> = []
+}
+@derive(shape.Schema)
+@shape.Schema(tag: "kind")
+pub enum Tagged { Off, On { pub level: u8, @shape.List(min_items: 1) pub steps: Vec<u8> = [] } }
+@derive(shape.Schema)
+pub enum Untagged { Off, On { pub level: u8, @shape.List(min_items: 1) pub steps: Vec<u8> = [] } }
+
+test "a default next to required fields of every kind is still checked" {
+    let paint = r#"{"shade":{"Named":{"name":"123e4567-e89b-12d3-a456-426614174000"}},"flag":true,"ratio":1,"near":{},"inner":{"needed":""}"#
+    assert verdicts<Paint>("$paint}")? == (false, false)
+    assert verdicts<Paint>("$paint,\"coats\":[1]}")? == (true, true)
+    // `Shade` and `Paint` refer to each other, whichever is described first.
+    let shade = "{\"Mixed\":{\"share\":1,\"parts\":[$paint"
+    assert verdicts<Shade>("$shade}]}}")? == (false, false)
+    assert verdicts<Shade>("$shade,\"coats\":[1]}]}}")? == (true, true)
+    assert verdicts<Vec<Shade>>("[$shade}]}}]")? == (false, false)
+}
+
+test "defaults in the payload of an enum variant are checked" {
+    assert verdicts<Tagged>(r#"{"kind":"On","level":1}"#)? == (false, false)
+    assert verdicts<Tagged>(r#"{"kind":"On","level":1,"steps":[1]}"#)? == (true, true)
+    assert verdicts<Untagged>(r#"{"On":{"level":1}}"#)? == (false, false)
+    assert verdicts<Untagged>(r#"{"On":{"level":1,"steps":[1]}}"#)? == (true, true)
+    assert verdicts<Look>(r#"{"Boxed":{}}"#)? == (true, true)
+}
+
+test "computed defaults stay out of the JSON Schema" {
+    let schema = std.json.encode(shape.json_schema<BadRenamed>()?)
+    assert !schema.contains("default")
+}

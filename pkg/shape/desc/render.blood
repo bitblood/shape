@@ -1,0 +1,541 @@
+namespace shape
+
+// --- JSON Schema 2020-12 ---
+
+priv const DRAFT_2020_12_URI: str = "https://json-schema.org/draft/2020-12/schema"
+
+priv fn int_implicit_min(signed: bool, bits: u8) -> str {
+    if !signed {
+        return "0"
+    }
+    match bits {
+        8 => "-128",
+        16 => "-32768",
+        32 => "-2147483648",
+        _ => "-9223372036854775808",
+    }
+}
+
+priv fn int_implicit_max(signed: bool, bits: u8) -> str {
+    if signed {
+        match bits {
+            8 => "127",
+            16 => "32767",
+            32 => "2147483647",
+            _ => "9223372036854775807",
+        }
+    } else {
+        match bits {
+            8 => "255",
+            16 => "65535",
+            32 => "4294967295",
+            _ => "18446744073709551615",
+        }
+    }
+}
+
+// A loose builder constraint must never widen the Blood integer range.
+priv fn integer_draft_constraints(c: Constraints, signed: bool, bits: u8) -> Constraints fails { Error } {
+    let result = c.clone()
+    let lo = int_implicit_min(signed, bits)
+    let hi = int_implicit_max(signed, bits)
+    let lower = schema_decimal(lo)?
+    let upper = schema_decimal(hi)?
+    let need_min = if c.min is .Some(v) {
+        shape.internal.decimal_cmp(schema_decimal(v)?, lower) == .Less
+    } else if c.gt is .Some(v) {
+        shape.internal.decimal_cmp(schema_decimal(v)?, lower) == .Less
+    } else {
+        true
+    }
+    let need_max = if c.max is .Some(v) {
+        shape.internal.decimal_cmp(schema_decimal(v)?, upper) == .Greater
+    } else if c.lt is .Some(v) {
+        shape.internal.decimal_cmp(schema_decimal(v)?, upper) == .Greater
+    } else {
+        true
+    }
+    if need_min {
+        result.min = .Some(lo)
+    }
+    if need_max {
+        result.max = .Some(hi)
+    }
+    result
+}
+
+priv fn push_metadata(mut o: std.json.ObjectBuilder, m: Metadata, strict: bool, mut b: RenderBudget) fails { Error } {
+    if m.title is .Some(t) {
+        obj_push(mut o, "title", json_str_val(t, mut b)?, mut b)?
+    }
+    if m.description is .Some(desc) {
+        obj_push(mut o, "description", json_str_val(desc, mut b)?, mut b)?
+    }
+    if strict { return }
+    if m.deprecated {
+        obj_push(mut o, "deprecated", json_bool_val(true, mut b)?, mut b)?
+    }
+    if m.read_only {
+        obj_push(mut o, "readOnly", json_bool_val(true, mut b)?, mut b)?
+    }
+    if m.write_only {
+        obj_push(mut o, "writeOnly", json_bool_val(true, mut b)?, mut b)?
+    }
+    if m.examples.len() > 0 {
+        let list = json_list_val(m.examples.clone(), mut b)?
+        check_schema_tree(list, b.depth)?
+        budget_charge(mut b, std.json.encode(list).len())?
+        obj_push(mut o, "examples", move list, mut b)?
+    }
+}
+
+priv fn push_constraints(mut o: std.json.ObjectBuilder, c: Constraints, is_map: bool, mut b: RenderBudget) fails { Error } {
+    if c.min is .Some(v) {
+        obj_push(mut o, "minimum", json_num_val(v, mut b)?, mut b)?
+    }
+    if c.gt is .Some(v) {
+        obj_push(mut o, "exclusiveMinimum", json_num_val(v, mut b)?, mut b)?
+    }
+    if c.max is .Some(v) {
+        obj_push(mut o, "maximum", json_num_val(v, mut b)?, mut b)?
+    }
+    if c.lt is .Some(v) {
+        obj_push(mut o, "exclusiveMaximum", json_num_val(v, mut b)?, mut b)?
+    }
+    if c.multiple_of is .Some(v) {
+        if !decimal_is_positive(schema_decimal(v)?) {
+            fail Error.single("", .UnsupportedProfile, "multipleOf must be positive")
+        }
+        obj_push(mut o, "multipleOf", json_num_val(v, mut b)?, mut b)?
+    }
+    if c.min_len is .Some(v) {
+        obj_push(mut o, "minLength", json_u64_val(v, mut b)?, mut b)?
+    }
+    if c.max_len is .Some(v) {
+        obj_push(mut o, "maxLength", json_u64_val(v, mut b)?, mut b)?
+    }
+    if c.min_items is .Some(v) {
+        let key = if is_map { "minProperties" } else { "minItems" }
+        obj_push(mut o, key, json_u64_val(v, mut b)?, mut b)?
+    }
+    if c.max_items is .Some(v) {
+        let key = if is_map { "maxProperties" } else { "maxItems" }
+        obj_push(mut o, key, json_u64_val(v, mut b)?, mut b)?
+    }
+    if c.unique_items && c.unique_items_schema {
+        obj_push(mut o, "uniqueItems", json_bool_val(true, mut b)?, mut b)?
+    }
+}
+
+priv fn ref_uri_for(id: str, root_id: Option<str>) -> str {
+    if root_id is .Some(rid) {
+        if rid == id {
+            return "#"
+        }
+    }
+    "#/$$defs/${shape.internal.escape_ref_fragment(id)}"
+}
+
+priv struct RenderCtx {
+    root_id: Option<str>
+    // For `Profile.LlmStrict`: no limits, formats or defaults, every key required and no others allowed.
+    strict: bool
+}
+
+priv fn push_type_ref(
+    mut o: std.json.ObjectBuilder,
+    ty: TypeRef,
+    c: Constraints,
+    d: Description, ctx: RenderCtx,
+    mut b: RenderBudget,
+) fails { Error } {
+    budget_enter(mut b)?
+    match ty {
+        .Bool => {
+            obj_push(mut o, "type", json_str_val("boolean", mut b)?, mut b)?
+        }
+        .Str => {
+            obj_push(mut o, "type", json_str_val("string", mut b)?, mut b)?
+            push_constraints(mut o, c, false, mut b)?
+        }
+        .Int { signed, bits } => {
+            obj_push(mut o, "type", json_str_val("integer", mut b)?, mut b)?
+            if !ctx.strict {
+                let bounded = integer_draft_constraints(c, signed, bits)?
+                push_constraints(mut o, bounded, false, mut b)?
+            }
+        }
+        .Float { bits } => {
+            obj_push(mut o, "type", json_str_val("number", mut b)?, mut b)?
+            // The OpenAPI name of the type. Importing it again gives an `f32`, not an `f64`.
+            if bits == 32 && !ctx.strict { obj_push(mut o, "format", json_str_val("float", mut b)?, mut b)? }
+            push_constraints(mut o, c, false, mut b)?
+        }
+        .Vec { item } => {
+            let each = item_constraints(c)
+            obj_push(mut o, "type", json_str_val("array", mut b)?, mut b)?
+            let item_obj = std.json.object()
+            push_type_ref(mut item_obj, item.view(), each, d, ctx, mut b)?
+            obj_push(mut o, "items", item_obj.finish(), mut b)?
+            push_constraints(mut o, c, false, mut b)?
+        }
+        .Map { value } => {
+            let each = item_constraints(c)
+            obj_push(mut o, "type", json_str_val("object", mut b)?, mut b)?
+            let val_obj = std.json.object()
+            push_type_ref(mut val_obj, value.view(), each, d, ctx, mut b)?
+            obj_push(mut o, "additionalProperties", val_obj.finish(), mut b)?
+            push_constraints(mut o, c, true, mut b)?
+        }
+        .Nullable { inner } => {
+            let non_null = std.json.object()
+            push_type_ref(mut non_null, inner.view(), c, d, ctx, mut b)?
+            let null_branch = std.json.object()
+            obj_push(mut null_branch, "type", json_str_val("null", mut b)?, mut b)?
+            let branches: Vec<std.json.Value> = [non_null.finish(), null_branch.finish()]
+            obj_push(mut o, "anyOf", json_list_val(move branches, mut b)?, mut b)?
+        }
+        .Named { id } => {
+            let uri = ref_uri_for(id, ctx.root_id)
+            if c.items.is_some() {
+                fail Error.single("", .UnsupportedProfile, "item rules cannot be added to a referenced type")
+            }
+            obj_push(mut o, "$$ref", json_str_val(uri, mut b)?, mut b)?
+            // A reference inherits the target's container kind through aliases.
+            let map = if c.min_items.is_some() || c.max_items.is_some() {
+                let .Some(pos) = position_of(d, id) else {
+                    fail Error.single("", .UnsupportedProfile, "referenced definition not found")
+                }
+                d.index.targets[pos].is_map
+            } else { false }
+            push_constraints(mut o, c, map, mut b)?
+        }
+    }
+    budget_leave(mut b)
+}
+
+priv fn render_field(f: FieldSchema, d: Description, ctx: RenderCtx, mut b: RenderBudget) -> std.json.Value fails { Error } {
+    budget_enter(mut b)?
+    let o = std.json.object()
+    let limits = if ctx.strict { Constraints {} } else { f.constraints.clone() }
+    push_type_ref(mut o, f.ty, limits, d, ctx, mut b)?
+    if !ctx.strict && f.default_value is .Literal { value } {
+        check_schema_tree(value, b.depth)?
+        budget_charge(mut b, std.json.encode(value).len())?
+        obj_push(mut o, "default", value.clone(), mut b)?
+    }
+    push_metadata(mut o, f.metadata, ctx.strict, mut b)?
+    budget_leave(mut b)
+    o.finish()
+}
+
+// The schema of an object with these fields. `tag` is the key and the value that select a variant.
+priv fn render_record_body(
+    mut o: std.json.ObjectBuilder,
+    fields: [FieldSchema],
+    tag: Option<(str, str)>,
+    deny_unknown_fields: bool,
+    d: Description, ctx: RenderCtx,
+    mut b: RenderBudget,
+) fails { Error } {
+    obj_push(mut o, "type", json_str_val("object", mut b)?, mut b)?
+    let props = std.json.object()
+    let req: Vec<std.json.Value> = []
+    if tag is .Some((key, name)) {
+        let tag_prop = std.json.object()
+        push_only_name(mut tag_prop, name, ctx.strict, mut b)?
+        obj_push(mut props, key, tag_prop.finish(), mut b)?
+        req.push(move json_str_val(key, mut b)?)
+    }
+    for f in fields {
+        let fval = render_field(f, d, ctx, mut b)?
+        obj_push(mut props, f.wire_name, fval, mut b)?
+        if ctx.strict || f.presence == .Required {
+            req.push(move json_str_val(f.wire_name, mut b)?)
+        }
+    }
+    obj_push(mut o, "properties", props.finish(), mut b)?
+    if ctx.strict || req.len() > 0 {
+        obj_push(mut o, "required", json_list_val(move req, mut b)?, mut b)?
+    }
+    if ctx.strict || deny_unknown_fields {
+        obj_push(mut o, "additionalProperties", json_bool_val(false, mut b)?, mut b)?
+    }
+}
+
+// A string with one possible value. Strict profiles know `enum` but not `const`.
+priv fn push_only_name(mut o: std.json.ObjectBuilder, name: str, strict: bool, mut b: RenderBudget) fails { Error } {
+    if !strict {
+        obj_push(mut o, "const", json_str_val(name, mut b)?, mut b)?
+        return
+    }
+    obj_push(mut o, "type", json_str_val("string", mut b)?, mut b)?
+    let single: Vec<std.json.Value> = [json_str_val(name, mut b)?]
+    obj_push(mut o, "enum", json_list_val(move single, mut b)?, mut b)?
+}
+
+priv fn all_unit_variants(variants: [VariantSchema]) -> bool {
+    for i in 0..variants.len() {
+        if variants[i].fields.len() > 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn render_enum_body(
+    mut o: std.json.ObjectBuilder,
+    variants: [VariantSchema],
+    tag: Option<str>,
+    deny_unknown_fields: bool,
+    d: Description, ctx: RenderCtx,
+    mut b: RenderBudget,
+) fails { Error } {
+    if tag.is_none() && all_unit_variants(variants) {
+        obj_push(mut o, "type", json_str_val("string", mut b)?, mut b)?
+        let items: Vec<std.json.Value> = []
+        for v in variants { items.push(move json_str_val(v.wire_name, mut b)?) }
+        obj_push(mut o, "enum", json_list_val(move items, mut b)?, mut b)?
+        return
+    }
+    let branches: Vec<std.json.Value> = []
+    for v in variants {
+        let br = std.json.object()
+        if tag is .Some(key) {
+            render_record_body(mut br, v.fields, .Some((key.clone(), v.wire_name.clone())), deny_unknown_fields, d, ctx, mut b)?
+        } else if v.fields.is_empty() {
+            push_only_name(mut br, v.wire_name, ctx.strict, mut b)?
+        } else {
+            let inner = std.json.object()
+            render_record_body(mut inner, v.fields, .None, deny_unknown_fields, d, ctx, mut b)?
+            let props = std.json.object()
+            obj_push(mut props, v.wire_name, inner.finish(), mut b)?
+            let req: Vec<std.json.Value> = [json_str_val(v.wire_name, mut b)?]
+            obj_push(mut br, "type", json_str_val("object", mut b)?, mut b)?
+            obj_push(mut br, "properties", props.finish(), mut b)?
+            obj_push(mut br, "required", json_list_val(move req, mut b)?, mut b)?
+            obj_push(mut br, "additionalProperties", json_bool_val(false, mut b)?, mut b)?
+        }
+        push_metadata(mut br, v.metadata, ctx.strict, mut b)?
+        branches.push(move br.finish())
+    }
+    obj_push(mut o, if ctx.strict { "anyOf" } else { "oneOf" }, json_list_val(move branches, mut b)?, mut b)?
+}
+
+priv fn render_type_schema(
+    mut o: std.json.ObjectBuilder,
+    ts: TypeSchema,
+    d: Description, ctx: RenderCtx,
+    mut b: RenderBudget,
+) fails { Error } {
+    budget_enter(mut b)?
+    match ts.kind {
+        .Record { fields, deny_unknown_fields } => {
+            render_record_body(mut o, fields, .None, deny_unknown_fields, d, ctx, mut b)?
+        }
+        .Enum { variants, tag, deny_unknown_fields } => {
+            render_enum_body(mut o, variants, tag, deny_unknown_fields, d, ctx, mut b)?
+        }
+        .Value { inner, format, constraints, .. } => {
+            if ctx.strict {
+                push_type_ref(mut o, inner, Constraints {}, d, ctx, mut b)?
+            } else {
+                push_type_ref(mut o, inner, constraints, d, ctx, mut b)?
+                if format is .Some(fmt) { obj_push(mut o, "format", json_str_val(fmt, mut b)?, mut b)? }
+            }
+        }
+    }
+    push_metadata(mut o, ts.metadata, ctx.strict, mut b)?
+    budget_leave(mut b)
+}
+
+priv fn render_draft_2020_12(d: Description) -> std.json.Value fails { Error } {
+    let b = RenderBudget {}
+    let root_id: Option<str> = if d.root is .Named { id } { .Some(id.clone()) } else { .None }
+    let ctx = RenderCtx { root_id, strict: false }
+    let root_obj = std.json.object()
+    obj_push(mut root_obj, "$$schema", json_str_val(DRAFT_2020_12_URI, mut b)?, mut b)?
+    if ctx.root_id is .Some(id) {
+        let .Some(ts) = d.find_def(id) else {
+            fail Error.single("", .UnsupportedProfile, "root type definition not found in description")
+        }
+        render_type_schema(mut root_obj, ts, d, ctx, mut b)?
+    } else {
+        push_type_ref(mut root_obj, d.root, Constraints {}, d, ctx, mut b)?
+    }
+    finish_document(move root_obj, d, ctx, Vec.filled<bool>(d.defs.len(), true), mut b)?
+}
+
+// Add the used definitions, except the root, in the order of the description.
+priv fn finish_document(
+    move root: std.json.ObjectBuilder,
+    d: Description, ctx: RenderCtx,
+    used: [bool],
+    mut b: RenderBudget,
+) -> std.json.Value fails { Error } {
+    let has_defs = false
+    let defs_obj = std.json.object()
+    for i in 0..d.defs.len() {
+        let ts = d.defs[i]
+        if !used[i] || (ctx.root_id is .Some(root_id) && root_id == ts.id) { continue }
+        has_defs = true
+        let def_obj = std.json.object()
+        render_type_schema(mut def_obj, ts, d, ctx, mut b)?
+        obj_push(mut defs_obj, ts.id, def_obj.finish(), mut b)?
+    }
+    if has_defs { obj_push(mut root, "$$defs", defs_obj.finish(), mut b)? }
+    let final_val = root.finish()
+    verify_final_size(final_val, b)?
+    final_val
+}
+
+// --- The strict LLM profile ---
+
+priv struct StrictWalker {
+    path_segs: Vec<str> = []
+    visited_defs: Vec<bool> = []
+}
+
+priv fn StrictWalker.push(mut w: StrictWalker, seg: str) {
+    w.path_segs.push(seg.clone())
+}
+
+priv fn StrictWalker.pop(mut w: StrictWalker) {
+    if w.path_segs.len() > 0 {
+        let _ignored = w.path_segs.pop() catch {
+            NotFound { .. } => "none"
+        }
+    }
+}
+
+priv fn StrictWalker.format_path(w: StrictWalker) -> str {
+    if w.path_segs.len() == 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..w.path_segs.len() {
+        out.push_byte(0x2f)
+        shape.internal.escape_pointer_segment(w.path_segs[i], mut out)
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => "/invalid"
+    }
+}
+
+priv fn validate_strict_type_ref(d: Description, ty: TypeRef, mut w: StrictWalker, depth: u64) fails { Error } {
+    if depth >= std.json.MAX_DEPTH {
+        fail Error.single("", .LimitExceeded, "rendered JSON Schema exceeds maximum depth")
+    }
+    match ty {
+        .Bool => {}
+        .Str => {}
+        .Int { .. } => {}
+        .Float { .. } => {}
+        .Vec { item } => {
+            validate_strict_type_ref(d, item.view(), mut w, depth + 1)?
+        }
+        .Map { .. } => {
+            fail Error.single(w.format_path(), .UnsupportedProfile, "LlmStrict does not support open map types")
+        }
+        .Nullable { inner } => {
+            validate_strict_type_ref(d, inner.view(), mut w, depth + 1)?
+        }
+        .Named { id } => {
+            let .Some(idx) = position_of(d, id) else {
+                fail Error.single(w.format_path(), .UnsupportedProfile, "referenced definition not found")
+            }
+            if w.visited_defs[idx] {
+                return
+            }
+            w.visited_defs[idx] = true
+            validate_strict_type_schema(d, d.defs[idx], mut w, depth + 1)?
+        }
+    }
+}
+
+priv fn validate_strict_fields(d: Description, fields: [FieldSchema], mut w: StrictWalker, depth: u64) fails { Error } {
+    for i in 0..fields.len() {
+        let f = fields[i]
+        w.push(f.wire_name)
+        if f.presence == .Patch {
+            let p = w.format_path()
+            w.pop()
+            fail Error.single(p, .UnsupportedProfile, "LlmStrict does not support FieldPatch fields")
+        }
+        let res = try validate_strict_type_ref(d, f.ty, mut w, depth + 1)
+        w.pop()
+        match res {
+            .Ok(_v) => {}
+            .Err(err) => fail err,
+        }
+    }
+}
+
+priv fn validate_strict_type_schema(d: Description, ts: TypeSchema, mut w: StrictWalker, depth: u64) fails { Error } {
+    match ts.kind {
+        .Record { fields, .. } => {
+            validate_strict_fields(d, fields.view_of(), mut w, depth)?
+        }
+        .Enum { variants, tag, .. } => {
+            for i in 0..variants.len() {
+                let v = variants[i]
+                if tag.is_none() && v.fields.len() > 0 {
+                    w.push(v.wire_name)
+                    let res = try validate_strict_fields(d, v.fields.view_of(), mut w, depth)
+                    w.pop()
+                    match res {
+                        .Ok(_v) => {}
+                        .Err(err) => fail err,
+                    }
+                } else {
+                    validate_strict_fields(d, v.fields.view_of(), mut w, depth)?
+                }
+            }
+        }
+        .Value { inner, .. } => {
+            validate_strict_type_ref(d, inner, mut w, depth + 1)?
+        }
+    }
+}
+
+priv fn unwrap_root_record_index(d: Description) -> Option<u64> {
+    let cur = d.root.clone()
+    // The checked index excludes alias cycles, so each step visits a new definition.
+    for _i in 0..d.defs.len() {
+        match cur {
+            .Named { id } => {
+                let .Some(i) = position_of(d, id) else {
+                    return .None
+                }
+                match d.defs[i].kind {
+                    .Record { .. } => return .Some(i),
+                    .Value { inner, .. } => {
+                        cur = inner.clone()
+                    }
+                    .Enum { .. } => return .None,
+                }
+            }
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+priv fn render_llm_strict(d: Description) -> std.json.Value fails { Error } {
+    let walker = StrictWalker {}
+    let .Some(root_idx) = unwrap_root_record_index(d) else {
+        fail Error.single("", .UnsupportedProfile, "LlmStrict requires a record root")
+    }
+    // Pre-validate all reachable declarations in traversal order for exact canonical paths.
+    for i in 0..d.defs.len() {
+        walker.visited_defs.push(i == root_idx)
+    }
+    validate_strict_type_schema(d, d.defs[root_idx], mut walker, 0)?
+
+    let b = RenderBudget {}
+    let ctx = RenderCtx { root_id: .Some(d.defs[root_idx].id.clone()), strict: true }
+    let root_obj = std.json.object()
+    render_type_schema(mut root_obj, d.defs[root_idx], d, ctx, mut b)?
+    // The walk above marked everything the root record uses.
+    finish_document(move root_obj, d, ctx, walker.visited_defs, mut b)?
+}

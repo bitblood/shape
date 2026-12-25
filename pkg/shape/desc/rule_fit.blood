@@ -1,0 +1,267 @@
+namespace shape
+
+// Refuse rules that nothing would ever check. Derives settle this at compile time, and JSON Schema
+// ignores a keyword that is for another type, so this finds mistakes in models built at run time
+// and in handwritten `shape.Describe` impls.
+
+@derive(Copy, Eq)
+priv enum HeldKind { None, Text, Number, List, Map }
+
+priv fn has_rules(c: Constraints) -> bool {
+    c.min_len.is_some() || c.max_len.is_some() || c.starts_with.is_some() || c.ends_with.is_some()
+        || c.min.is_some() || c.gt.is_some() || c.max.is_some() || c.lt.is_some() || c.multiple_of.is_some()
+        || c.min_items.is_some() || c.max_items.is_some() || c.unique_items || c.items.is_some()
+}
+
+// The first rule that a value of this kind cannot have. `held` says what the value is.
+priv fn first_misfit(c: Constraints, format: bool, kind: HeldKind, held: str) -> Option<str> {
+    let (rule, needs) = if kind != .Text && format { ("format", "text") }
+    else if kind != .Text && c.min_len.is_some() { ("min_len", "text") }
+    else if kind != .Text && c.max_len.is_some() { ("max_len", "text") }
+    else if kind != .Text && c.starts_with.is_some() { ("starts_with", "text") }
+    else if kind != .Text && c.ends_with.is_some() { ("ends_with", "text") }
+    else if kind != .Number && c.min.is_some() { ("min", "numbers") }
+    else if kind != .Number && c.gt.is_some() { ("gt", "numbers") }
+    else if kind != .Number && c.max.is_some() { ("max", "numbers") }
+    else if kind != .Number && c.lt.is_some() { ("lt", "numbers") }
+    else if kind != .Number && c.multiple_of.is_some() { ("multiple_of", "numbers") }
+    else if kind != .List && kind != .Map && c.min_items.is_some() { ("min_items", "lists and maps") }
+    else if kind != .List && kind != .Map && c.max_items.is_some() { ("max_items", "lists and maps") }
+    else if kind != .List && kind != .Map && c.items.is_some() { ("items", "lists and maps") }
+    else if kind != .List && c.unique_items { ("unique_items", "lists") }
+    else { return .None }
+    .Some("`$rule` is a rule for $needs, not for $held")
+}
+
+// Judge the rules on a type by what it holds, behind references and `Nullable`. `depth` counts the
+// steps into the type, which `check_reference` has limited.
+priv fn misfit_on(d: Description, ty: TypeRef, c: Constraints, format: bool, depth: u64) -> Option<str> {
+    if !format && !has_rules(c) { return .None }
+    let (kind, held): (HeldKind, str) = match ty {
+        .Str => (.Text, "text"),
+        .Int { .. } | .Float { .. } => (.Number, "a number"),
+        .Vec { .. } => (.List, "a list"),
+        .Map { .. } => (.Map, "a map"),
+        .Bool => (.None, "a boolean"),
+        .Nullable { inner } => return misfit_on(d, inner.view(), c, format, depth + 1),
+        .Named { id } => {
+            let .Some(pos) = position_of(d, id) else { return .None }
+            while d.index.aliases[pos] is .Some(next) { pos = next }
+            match d.defs[pos].kind {
+                // The chain ends here, so `inner` is no reference.
+                .Value { inner, .. } => return misfit_on(d, inner, c, format, depth),
+                .Record { .. } => (.None, "an object"),
+                // Without a tag and fields, every variant is written as its name.
+                .Enum { variants, tag, .. } => {
+                    (if tag.is_none() && all_unit_variants(variants) { .Text } else { .None }, "this enum")
+                }
+            }
+        }
+    }
+    if first_misfit(c, format, kind, held) is .Some(problem) { return .Some(problem) }
+    let .Some(each) = c.items else { return .None }
+    let nested: Option<str> = match ty {
+        .Vec { item } => misfit_on(d, item.view(), each.view(), false, depth + 1),
+        .Map { value } => misfit_on(d, value.view(), each.view(), false, depth + 1),
+        _ => .None,
+    }
+    if nested is .Some(problem) { return .Some("in the rules for each item, $problem") }
+    .None
+}
+
+// The keys that an object is read by, each with a position: `2 * i` is the name of field `i`,
+// `2 * i + 1` its alias, and the last one the tag.
+priv fn key_at(fields: [FieldSchema], tag: Option<str>, at: u64) -> Option<view str> {
+    if at % 2 == 0 && at < fields.len() * 2 { return .Some(fields[at / 2].wire_name) }
+    if at % 2 == 1 {
+        if fields[at / 2].alias is .Some(alias) { return .Some(alias) }
+        return .None
+    }
+    if tag is .Some(name) { .Some(name) } else { .None }
+}
+
+// The position of the first name that repeats an earlier one, among `count` positions. Names can come
+// from an imported schema or a user's form, so sort them: names can be chosen to collide in a hash table.
+priv fn first_repeated(count: u64, name_at: (u64) -> Option<view str>) -> Option<u64> {
+    let order = Vec.with_capacity<u64>(count)
+    for at in 0..count { if name_at(at).is_some() { order.push(at) } }
+    order.sort_by { a, b =>
+        let by_name = (name_at(a) ?? "").cmp(name_at(b) ?? "")
+        if by_name == .Equal { a.cmp(b) } else { by_name }
+    }
+    let first: Option<u64> = .None
+    for i in 1..order.len() {
+        let at = order[i]
+        if (name_at(order[i - 1]) ?? "").cmp(name_at(at) ?? "") == .Equal && at < (first ?? count) { first = .Some(at) }
+    }
+    first
+}
+
+// A key that two fields read, or a field and the tag.
+priv fn shared_key(fields: [FieldSchema], tag: Option<str>) -> Option<str> {
+    if fields.is_empty() { return .None }
+    let .Some(at) = first_repeated(fields.len() * 2 + 1, { at => key_at(fields, tag, at) }) else { return .None }
+    let .Some(key) = key_at(fields, tag, at) else { return .None }
+    .Some(key.to_owned())
+}
+
+priv fn repeated_variant(variants: Vec<VariantSchema>) -> Option<str> {
+    let .Some(at) = first_repeated(variants.len(), { at => .Some(variants[at].wire_name) }) else { return .None }
+    .Some(variants[at].wire_name.clone())
+}
+
+priv fn unsound(message: str) -> Error { Error.single("", .UnsupportedProfile, message) }
+
+priv fn fields_problem(
+    d: Description,
+    fields: [FieldSchema],
+    tag: Option<str>,
+    ts: TypeSchema,
+    variant: Option<view str>,
+) -> Option<str> {
+    let owner = ts.id
+    if shared_key(fields, tag) is .Some(key) {
+        let also = if tag == .Some(key.clone()) { "is also the tag of the enum" } else { "is used more than once" }
+        return .Some("Fields of `${place_name(owner, variant)}`: the name or alias `$key` $also")
+    }
+    for f in fields {
+        if number_problem(f.constraints, 0) is .Some(problem) { return .Some(field_message(f, owner, variant, problem)) }
+        if f.default_value is .Literal { value } {
+            if (try check_schema_tree(value, 0)).is_err() {
+                return .Some(field_message(f, owner, variant, "the default is not valid JSON"))
+            }
+        }
+        // The type of a field with its own check may enforce rules that Shape cannot judge.
+        if f.has_field_check || ts.imported { continue }
+        if misfit_on(d, f.ty, f.constraints, false, 0) is .Some(problem) {
+            return .Some(field_message(f, owner, variant, problem))
+        }
+    }
+    .None
+}
+
+priv fn field_message(f: FieldSchema, owner: str, variant: Option<view str>, problem: str) -> str {
+    "Field `${f.name}` of `${place_name(owner, variant)}`: $problem"
+}
+
+priv fn place_name(owner: str, variant: Option<view str>) -> str {
+    if variant is .Some(name) { "$owner.$name" } else { owner.clone() }
+}
+
+// The first mistake in one definition of `d`.
+priv fn definition_problem(d: Description, ts: TypeSchema) -> Option<str> {
+    match ts.kind {
+        .Record { fields, .. } => fields_problem(d, fields, .None, ts, .None),
+        .Enum { variants, tag, .. } => {
+            if repeated_variant(variants) is .Some(name) {
+                return .Some("Model `${ts.id}`: more than one variant is named `$name`")
+            }
+            for v in variants {
+                if fields_problem(d, v.fields, tag, ts, .Some(v.wire_name)) is .Some(problem) { return .Some(problem) }
+            }
+            .None
+        }
+        .Value { inner, format, constraints } => {
+            let is_builtin = if format is .Some(name) { builtin_format_named(name).is_some() } else { false }
+            let problem = if number_problem(constraints, 0) is .Some(found) { found }
+                else if ts.has_model_check || ts.imported { return .None }
+                else if misfit_on(d, inner, constraints, is_builtin, 0) is .Some(found) { found }
+                else { return .None }
+            .Some("Model `${ts.id}`: $problem")
+        }
+    }
+}
+
+priv fn check_definition(d: Description, ts: TypeSchema) fails { Error } {
+    if definition_problem(d, ts) is .Some(problem) { fail unsound(problem) }
+}
+
+// A limit that is no usable number.
+priv fn number_problem(c: Constraints, depth: u64) -> Option<str> {
+    if depth >= std.json.MAX_DEPTH { return .Some("rules for items are nested too deeply") }
+    if !is_number(c.min) { return .Some("`min` needs a decimal number") }
+    if !is_number(c.gt) { return .Some("`gt` needs a decimal number") }
+    if !is_number(c.max) { return .Some("`max` needs a decimal number") }
+    if !is_number(c.lt) { return .Some("`lt` needs a decimal number") }
+    if c.multiple_of is .Some(text) {
+        let step = shape.internal.parse_exact_decimal(text) catch {
+            shape.internal.NumError { .. } => return .Some("`multiple_of` needs a decimal number"),
+        }
+        if !decimal_is_positive(step) { return .Some("`multiple_of` must be above zero") }
+    }
+    if c.items is .Some(each) { number_problem(each.view(), depth + 1) } else { .None }
+}
+
+// --- What `Model.build` finds itself ---
+
+// A lower limit above an upper one. Only the builder refuses these: contradictory limits are valid in
+// JSON Schema, where they match nothing, and two annotations on one derived field can make them too.
+priv fn limit_problem(c: Constraints) -> Option<str> {
+    if is_crossed(c.min, c.max, false) { return crossed("min", "max") }
+    if is_crossed(c.min, c.lt, true) { return crossed("min", "lt") }
+    if is_crossed(c.gt, c.max, true) { return crossed("gt", "max") }
+    if is_crossed(c.gt, c.lt, true) { return crossed("gt", "lt") }
+    if c.min_len is .Some(low) {
+        if c.max_len is .Some(high) { if low > high { return crossed("min_len", "max_len") } }
+    }
+    if c.min_items is .Some(low) {
+        if c.max_items is .Some(high) { if low > high { return crossed("min_items", "max_items") } }
+    }
+    .None
+}
+
+priv fn is_number(limit: Option<str>) -> bool {
+    let .Some(text) = limit else { return true }
+    (try shape.internal.parse_exact_decimal(text)).is_ok()
+}
+
+priv fn crossed(lower: str, upper: str) -> Option<str> { .Some("no value can meet both `$lower` and `$upper`") }
+
+priv fn is_crossed(lower: Option<str>, upper: Option<str>, exclusive: bool) -> bool {
+    let .Some(low_text) = lower else { return false }
+    let .Some(high_text) = upper else { return false }
+    let low = shape.internal.parse_exact_decimal(low_text) catch { shape.internal.NumError { .. } => return false }
+    let high = shape.internal.parse_exact_decimal(high_text) catch { shape.internal.NumError { .. } => return false }
+    let order = shape.internal.decimal_cmp(low, high)
+    order == .Greater || (exclusive && order == .Equal)
+}
+
+priv fn field_problem(fields: [FieldSchema], owner: str, variant: Option<view str>) -> Option<str> {
+    for f in fields {
+        if limit_problem(f.constraints) is .Some(problem) {
+            return .Some(field_message(f, owner, variant, problem))
+        }
+    }
+    .None
+}
+
+// A call that belongs to another kind of model, so the description has no place for it.
+priv fn foreign_call(m: Model) -> Option<str> {
+    let (record, choice, held) = match m.kind {
+        .Record => (true, false, "a record"),
+        .Enum => (false, true, "an enum"),
+        .Value { .. } => (false, false, "a value"),
+    }
+    let (call, needs) = if !record && m.fields.len() > 0 { ("`field`", "records") }
+    else if !choice && m.variants.len() > 0 { ("`unit` or `variant`", "enums") }
+    else if !choice && m.tag.is_some() { ("`tag`", "enums") }
+    else if !record && !choice && m.deny_unknown { ("`deny_unknown_fields`", "records and enums") }
+    else { return .None }
+    .Some("$call is for $needs, not for $held")
+}
+
+// The first reason why this model cannot keep every rule it was given.
+priv fn model_problem(m: Model) -> Option<str> {
+    let own = match m.kind {
+        .Record => first_misfit(m.constraints, m.format.is_some(), .None, "an object"),
+        .Enum => first_misfit(m.constraints, m.format.is_some(), .None, "an enum"),
+        .Value { .. } => limit_problem(m.constraints),
+    }
+    if foreign_call(m) is .Some(problem) { return .Some("Model `${m.id}`: $problem") }
+    if own is .Some(problem) { return .Some("Model `${m.id}`: $problem") }
+    if field_problem(m.fields, m.id, .None) is .Some(problem) { return .Some(problem) }
+    for v in m.variants {
+        if field_problem(v.fields, m.id, .Some(v.wire_name)) is .Some(problem) { return .Some(problem) }
+    }
+    .None
+}

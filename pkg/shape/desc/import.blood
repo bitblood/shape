@@ -1,0 +1,858 @@
+namespace shape
+
+// --- Reading JSON Schema ---
+
+priv struct SchemaImportCtx {
+    root_id: str = "root"
+    legacy_defs: bool = false
+    reserved: Vec<str> = []
+    defs: Vec<TypeSchema> = []
+    // Keep the keyword family until forward references and aliases resolve.
+    ref_counts: Vec<(str, bool)> = []
+    // The named definition around the current schema, and how many it holds without a name.
+    owner: Option<str> = .None
+    anon_counter: u64 = 0
+}
+
+// A schema without a name gets a short one from the definition around it, such as
+// `Address.inline_1`, or `inline_1` in the root. So the names in a definition do not depend on the
+// rest of the document, and two imports can be included together. Reserve all explicit definition
+// keys before assigning the first one.
+priv fn SchemaImportCtx.next_id(mut ic: SchemaImportCtx) -> str {
+    loop {
+        ic.anon_counter += 1
+        let id = if ic.owner is .Some(owner) { "$owner.inline_${ic.anon_counter}" } else { "inline_${ic.anon_counter}" }
+        if (try ic.reserved.binary_search(id)).is_err() {
+            return id
+        }
+    }
+}
+
+priv fn SchemaImportCtx.define(
+    mut ic: SchemaImportCtx,
+    requested: Option<str>,
+    move kind: TypeKind,
+    move metadata: Metadata,
+) -> TypeRef {
+    let id = match requested {
+        .Some(name) => name.clone(),
+        .None => ic.next_id(),
+    }
+    let ts = TypeSchema { id: id.clone(), name: default_short_name(id), kind, metadata }
+    // What Shape wrote for a built-in format is that format again.
+    ts.imported = match builtin_format_id(id) {
+        .Some(format) => ts != builtin_format_schema(format),
+        .None => true,
+    }
+    ic.defs.push(move ts)
+    .Named { id: id }
+}
+
+priv fn SchemaImportCtx.resolve_ref_id(ic: SchemaImportCtx, uri: str) -> str fails { Error } {
+    if uri == "#" {
+        return ic.root_id.clone()
+    }
+    if !uri.starts_with("#") {
+        fail Error.single("", .UnsupportedProfile, "only local references are supported")
+    }
+    // A URI fragment is first percent-decoded, then split into JSON Pointer
+    // tokens. A literal slash cannot be part of a single definition token.
+    let pointer = ""
+    std.enc.push_percent_decode(mut pointer, uri[1..uri.len()]) catch {
+        std.Malformed { .. } => fail Error.single("", .UnsupportedProfile, "invalid reference encoding")
+    }
+    let prefix = if ic.legacy_defs { "/definitions/" } else { "/$$defs/" }
+    if !pointer.starts_with(prefix) {
+        fail Error.single("", .UnsupportedProfile, "unsupported local reference")
+    }
+    let token = pointer[prefix.len()..pointer.len()].clone()
+    let name = token.replace("~1", "/").replace("~0", "~")
+    if name.replace("~", "~0").replace("/", "~1") != token || (try ic.reserved.binary_search(name)).is_err() {
+        fail Error.single("", .UnsupportedProfile, "invalid or dangling local reference")
+    }
+    name
+}
+
+priv fn import_fields_from_object(
+    mut ic: SchemaImportCtx,
+    obj: std.json.Value,
+    tag: Option<str>,
+    depth: u64,
+) -> Vec<FieldSchema> fails { Error } {
+    let req = required_names(obj)?
+    let seen_required: u64 = 0
+    let fields: Vec<FieldSchema> = []
+    if obj.get_view("properties") is .Some(pv) {
+        let .Object { keys, values } = pv else {
+            fail Error.single("", .Decode, "properties must be an object")
+        }
+        for i in 0..keys.len() {
+            let k = keys[i]
+            let required = (try req.binary_search(k)).is_ok()
+            if required {
+                seen_required += 1
+            }
+            if tag is .Some(t) {
+                if k == t {
+                    if !required {
+                        fail Error.single("", .UnsupportedProfile, "enum discriminator must be required")
+                    }
+                    continue
+                }
+            }
+            let prop = values[i]
+            // Draft defaults are annotations, unlike populated Blood defaults.
+            let def_val: DefaultValue = match import_default(prop) {
+                .Some(value) => .Literal { value },
+                .None => .None,
+            }
+            let (ty, constraints, labels) = import_schema_node(mut ic, prop, .None, depth + 1)?
+            let meta = match labels { .Some(m) => m, .None => import_metadata(prop)? }
+            fields.push(move FieldSchema {
+                name: k.clone(),
+                wire_name: k.clone(),
+                ty: ty,
+                presence: if required { .Required } else { .Optional },
+                default_value: def_val,
+                constraints: constraints,
+                metadata: meta,
+            })
+        }
+    }
+    if seen_required != req.len() {
+        fail Error.single("", .UnsupportedProfile, "required key absent from properties")
+    }
+    fields
+}
+
+priv fn with_nullability(move ty: TypeRef, nullable: bool) -> TypeRef {
+    if nullable { TypeRef.nullable(move ty) } else { ty }
+}
+
+// TypeRef has no place for its own constraints. Materialize a value type
+// wherever a constrained schema appears without a containing FieldSchema.
+priv fn import_standalone(
+    mut ic: SchemaImportCtx,
+    node: std.json.Value,
+    name: Option<str>,
+    depth: u64,
+) -> TypeRef fails { Error } {
+    let (ty, constraints, labels) = import_schema_node(mut ic, node, name, depth)?
+    let meta = match labels { .Some(m) => m, .None => import_metadata(node)? }
+    if constraints == (Constraints {}) {
+        if name.is_none() && meta == (Metadata {}) {
+            return ty
+        }
+        if ty is .Named { id } {
+            if name.is_none() && node.get_view("$$ref").is_none() {
+                return ty
+            }
+            if name is .Some(requested) {
+                if id == requested && node.get_view("$$ref").is_none() {
+                    return ty
+                }
+            }
+        }
+    }
+    ic.define(name, move TypeKind.Value {
+        inner: ty, constraints: constraints, format: .None,
+    }, move meta)
+}
+
+// The last value holds the annotations of the node, unless a new definition already has them.
+priv fn import_schema_node(
+    mut ic: SchemaImportCtx,
+    node: std.json.Value,
+    name: Option<str>,
+    depth: u64,
+) -> (TypeRef, Constraints, Option<Metadata>) fails { Error } {
+    if depth >= std.json.MAX_DEPTH {
+        fail Error.single("", .LimitExceeded, "JSON Schema exceeds maximum nesting depth")
+    }
+    if node.get_view("$$ref") is .Some(rv) {
+        check_schema_keywords(node, [
+            "$$ref", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
+            "multipleOf", "minLength", "maxLength", "minItems", "maxItems", "uniqueItems",
+            "minProperties", "maxProperties",
+        ], depth)?
+        let .Some(uri) = rv.as_str() else {
+            fail Error.single("", .Decode, "$$ref must be a string")
+        }
+        let target = ic.resolve_ref_id(uri)?
+        let properties = node.get_view("minProperties").is_some() || node.get_view("maxProperties").is_some()
+        let items = node.get_view("minItems").is_some() || node.get_view("maxItems").is_some()
+            || node.get_view("uniqueItems").is_some()
+        if properties && items {
+            fail Error.single("", .UnsupportedProfile, "cannot mix array and map bounds on one reference")
+        }
+        if properties || items { ic.ref_counts.push((target.clone(), properties)) }
+        return (.Named { id: target }, import_constraints(node, properties)?, .Some(import_metadata(node)?))
+    }
+    if node.get_view("enum") is .Some(ev) {
+        let kind = import_string_enum(node, ev, depth)?
+        let ty = ic.define(name, move kind, move import_metadata(node)?)
+        return (ty, Constraints {}, .None)
+    }
+    for keyword in ["anyOf", "oneOf"] {
+        if node.get_view(keyword) is .Some(branches) {
+            check_schema_keywords(node, [keyword.clone()], depth)?
+            let .List { items } = branches else {
+                fail Error.single("", .Decode, "oneOf/anyOf must be an array")
+            }
+            if nullable_branch(node) is .Some(branch) {
+                let (ty, c, labels) = import_schema_node(mut ic, branch, .None, depth + 1)?
+                return (TypeRef.nullable(move ty), c, .Some(import_metadata_over(node, labels ?? Metadata {})?))
+            }
+            let kind = import_enum_branches(mut ic, items.slice(0, items.len()), depth + 1)?
+            let ty = ic.define(name, move kind, move import_metadata(node)?)
+            return (ty, Constraints {}, .None)
+        }
+    }
+    let (kind, nullable) = match unwrap_nullable_type_list(node) {
+        .Some(t) => (t.clone(), true),
+        .None => {
+            let .Some(tv) = node.get_view("type") else {
+                fail Error.single("", .UnsupportedProfile, "schema node requires a supported type or reference")
+            }
+            let .Some(t) = tv.as_str() else {
+                fail Error.single("", .UnsupportedProfile, "unsupported type keyword")
+            }
+            (t, false)
+        }
+    }
+    if kind == "boolean" {
+        check_schema_keywords(node, ["type"], depth)?
+        return (with_nullability(.Bool, nullable), Constraints {}, .Some(import_metadata(node)?))
+    }
+    if kind == "string" {
+        check_schema_keywords(node, ["type", "minLength", "maxLength", "format"], depth)?
+        let c = import_constraints(node, false)?
+        if node.get_view("format") is .Some(fv) {
+            let .Some(fmt) = fv.as_str() else {
+                fail Error.single("", .Decode, "format must be a string")
+            }
+            // Use an ordinary value type, so an explicit definition called
+            // shape.Email cannot take the place of this inline format.
+            let id: Option<str> = if nullable { .None } else { name.clone() }
+            let ty = ic.define(id, move TypeKind.Value {
+                inner: .Str, constraints: c, format: .Some(fmt),
+            }, move import_metadata(node)?)
+            return (with_nullability(move ty, nullable), Constraints {}, .None)
+        }
+        return (with_nullability(.Str, nullable), c, .Some(import_metadata(node)?))
+    }
+    if kind == "integer" || kind == "number" {
+        check_schema_keywords(node, [
+            "type", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+            if kind == "number" { "format" } else { "type" },
+        ], depth)?
+        let c = import_constraints(node, false)?
+        let ty: TypeRef = if kind == "integer" { import_int_type_ref(c)? } else { import_float_type_ref(node)? }
+        return (with_nullability(move ty, nullable), c, .Some(import_metadata(node)?))
+    }
+    if kind == "array" {
+        check_schema_keywords(node, ["type", "items", "minItems", "maxItems", "uniqueItems"], depth)?
+        let .Some(items) = node.get_view("items") else {
+            fail Error.single("", .UnsupportedProfile, "array schema must specify items")
+        }
+        let item = import_standalone(mut ic, items, .None, depth + 1)?
+        return (with_nullability(TypeRef.list(move item), nullable), import_constraints(node, false)?, .Some(import_metadata(node)?))
+    }
+    if kind == "object" {
+        if node.get_view("additionalProperties") is .Some(ap) {
+            if ap.is_object() && node.get_view("properties").is_none() {
+                check_schema_keywords(node, ["type", "additionalProperties", "minProperties", "maxProperties"], depth)?
+                let value = import_standalone(mut ic, ap, .None, depth + 1)?
+                return (with_nullability(TypeRef.map(move value), nullable), import_constraints(node, true)?, .Some(import_metadata(node)?))
+            }
+        }
+        check_schema_keywords(node, ["type", "properties", "required", "additionalProperties"], depth)?
+        let deny = record_is_closed(node)?
+        let fields = import_fields_from_object(mut ic, node, .None, depth + 1)?
+        let id: Option<str> = if nullable { .None } else { name.clone() }
+        let ty = ic.define(id, move TypeKind.Record {
+            fields: fields, deny_unknown_fields: deny,
+        }, move import_metadata(node)?)
+        return (with_nullability(move ty, nullable), Constraints {}, .None)
+    }
+    fail Error.single("", .UnsupportedProfile, "unsupported JSON Schema type")
+}
+
+/// Import the supported Draft 2020-12 subset from an in-memory JSON value.
+pub fn Description.from_json_schema_value(doc: std.json.Value) -> Description fails { Error } {
+    if !doc.is_object() {
+        fail Error.single("", .Decode, "JSON Schema root must be an object")
+    }
+    check_schema_tree(doc, 0)?
+    if doc.get_view("$$schema") is .Some(dialect) {
+        let .Some(uri) = dialect.as_str() else {
+            fail Error.single("", .Decode, "schema dialect must be a string")
+        }
+        if uri != DRAFT_2020_12_URI && uri != "${DRAFT_2020_12_URI}#" {
+            fail Error.single("", .UnsupportedProfile, "only Draft 2020-12 is supported")
+        }
+    }
+    let legacy = doc.get_view("definitions").is_some()
+    if legacy && doc.get_view("$$defs").is_some() {
+        fail Error.single("", .UnsupportedProfile, "cannot combine definitions and $$defs")
+    }
+    let key = if legacy { "definitions" } else { "$$defs" }
+    let ic = SchemaImportCtx { legacy_defs: legacy }
+    if doc.get_view(key) is .Some(defs) {
+        let .Object { keys, .. } = defs else {
+            fail Error.single("", .Decode, "definitions must be an object")
+        }
+        for i in 0..keys.len() {
+            ic.reserved.push(keys[i].clone())
+        }
+        ic.reserved.sort()
+        if (try ic.reserved.binary_search(ic.root_id)).is_ok() {
+            ic.root_id = ic.next_id()
+        }
+    }
+    let root_id = ic.root_id.clone()
+    let root = import_standalone(mut ic, doc, .Some(root_id), 0)?
+    if doc.get_view(key) is .Some(defs) {
+        if defs is .Object { keys, values } {
+            for i in 0..keys.len() {
+                ic.owner = .Some(keys[i].clone())
+                ic.anon_counter = 0
+                let _ty = import_standalone(mut ic, values[i], .Some(keys[i].clone()), 1)?
+            }
+        }
+    }
+    let desc = checked_description(move root, move ic.defs)?
+    // Shape stores one count range. Never reinterpret an array limit as a
+    // map limit, or vice versa, when re-rendering a referenced value.
+    for (id, properties) in ic.ref_counts {
+        let .Some(pos) = position_of(desc, id) else {
+            fail Error.single("", .UnsupportedProfile, "referenced definition not found")
+        }
+        if desc.index.targets[pos].is_map != properties {
+            fail Error.single("", .UnsupportedProfile, "collection bounds do not match referenced type")
+        }
+    }
+    desc
+}
+
+/// Parse a string in the supported Draft 2020-12 subset into a description.
+pub fn Description.from_json_schema(raw: str) -> Description fails { Error } {
+    if raw.len() > MAX_SCHEMA_BYTES {
+        fail Error.single("", .LimitExceeded, "JSON Schema input exceeds 4 MiB limit")
+    }
+    let doc = std.json.Value.parse(raw) catch { bad => fail Error.from_json_bad(bad, 4096) }
+    Description.from_json_schema_value(doc)?
+}
+
+// --- Keywords ---
+
+// The DOM is also a public input. Check it before looking up any keys: callers
+// can construct mismatched Object buffers, and the parser preserves duplicates.
+priv fn check_schema_tree(node: std.json.Value, depth: u64) fails { Error } {
+    if depth >= std.json.MAX_DEPTH && (node.is_array() || node.is_object()) {
+        fail Error.single("", .LimitExceeded, "JSON Schema exceeds maximum nesting depth")
+    }
+    match node {
+        .Object { keys, values } => {
+            if keys.len() != values.len() {
+                fail Error.single("", .Decode, "invalid schema object members")
+            }
+            let names = keys.slice(0, keys.len())
+            if has_duplicate_keys(names, sorted_key_positions(names)) {
+                fail Error.single("", .Decode, "duplicate schema object member")
+            }
+            for i in 0..values.len() {
+                check_schema_tree(values[i], depth + 1)?
+            }
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                check_schema_tree(items[i], depth + 1)?
+            }
+        }
+        .Number { value } => {
+            // Directly constructed Number.text must still contain one JSON number.
+            if (try shape.internal.parse_exact_decimal(value.text)).is_err() {
+                let parsed = std.json.Value.parse(value.text) catch {
+                    std.json.Bad { .. } => fail Error.single("", .Decode, "invalid JSON number")
+                }
+                if parsed != node {
+                    fail Error.single("", .Decode, "invalid JSON number")
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+// Every accepted assertion must have a representation in the shape graph.
+// Check per production, so a supported keyword cannot disappear on a branch
+// such as an enum, a nullable wrapper or a reference.
+priv fn check_schema_keywords(node: std.json.Value, allowed: [str], depth: u64) fails { Error } {
+    let .Object { keys, .. } = node else {
+        fail Error.single("", .UnsupportedProfile, "expected a schema object")
+    }
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k == "title" || k == "description" || k == "deprecated" ||
+            k == "readOnly" || k == "writeOnly" || k == "default" || k == "examples" || k == "$$comment" {
+            continue
+        }
+        if depth == 0 && (k == "$$schema" || k == "$$id" || k == "$$defs" || k == "definitions") {
+            continue
+        }
+        let accepted = for kw in allowed {
+            if k == kw {
+                break true
+            }
+        } else {
+            false
+        }
+        if !accepted {
+            fail Error.single("", .UnsupportedProfile, "unsupported JSON Schema keyword combination")
+        }
+    }
+}
+
+priv fn parse_non_neg_u64_json(v: std.json.Value, kw: str) -> u64 fails { Error } {
+    if v is .Number { value } {
+        if (try shape.internal.parse_exact_decimal(value.text)) is .Ok(dec) {
+            if decimal_to_u64(dec) is .Some(n) {
+                return n
+            }
+        }
+    }
+    fail Error.single("", .Decode, "expected non-negative integer for ${kw}")
+}
+
+priv fn parse_num_bound_json(v: std.json.Value, kw: str, must_be_positive: bool) -> str fails { Error } {
+    match v {
+        .Number { value } => {
+            let dec = shape.internal.parse_exact_decimal(value.text) catch {
+                shape.internal.NumError { .. } => fail Error.single("", .Decode, "invalid numeric bound for ${kw}"),
+            }
+            if must_be_positive && !decimal_is_positive(dec) {
+                fail Error.single("", .Decode, "${kw} must be strictly positive")
+            }
+            value.text.clone()
+        }
+        _ => fail Error.single("", .Decode, "expected number for ${kw}"),
+    }
+}
+
+priv fn import_metadata(obj: std.json.Value) -> Metadata fails { Error } {
+    let m = Metadata {}
+    if obj.get_view("title") is .Some(v) {
+        let .Some(s) = v.as_str() else {
+            fail Error.single("", .Decode, "title must be a string")
+        }
+        m.title = .Some(s.clone())
+    }
+    if obj.get_view("description") is .Some(v) {
+        let .Some(s) = v.as_str() else {
+            fail Error.single("", .Decode, "description must be a string")
+        }
+        m.description = .Some(s.clone())
+    }
+    if obj.get_view("deprecated") is .Some(v) {
+        let .Some(b) = v.as_bool() else {
+            fail Error.single("", .Decode, "deprecated must be a boolean")
+        }
+        m.deprecated = b
+    }
+    if obj.get_view("readOnly") is .Some(v) {
+        let .Some(b) = v.as_bool() else {
+            fail Error.single("", .Decode, "readOnly must be a boolean")
+        }
+        m.read_only = b
+    }
+    if obj.get_view("writeOnly") is .Some(v) {
+        let .Some(b) = v.as_bool() else {
+            fail Error.single("", .Decode, "writeOnly must be a boolean")
+        }
+        m.write_only = b
+    }
+    if obj.get_view("examples") is .Some(v) {
+        let .List { items } = v else {
+            fail Error.single("", .Decode, "examples must be an array")
+        }
+        for i in 0..items.len() { m.examples.push(items[i].clone()) }
+    }
+    m
+}
+
+// The annotations of a node around a nullable branch. Its own win over those of the branch.
+priv fn import_metadata_over(node: std.json.Value, branch: Metadata) -> Metadata fails { Error } {
+    let own = import_metadata(node)?
+    Metadata {
+        title: if own.title.is_some() { own.title } else { branch.title.clone() },
+        description: if own.description.is_some() { own.description } else { branch.description.clone() },
+        deprecated: if node.get_view("deprecated").is_some() { own.deprecated } else { branch.deprecated },
+        read_only: if node.get_view("readOnly").is_some() { own.read_only } else { branch.read_only },
+        write_only: if node.get_view("writeOnly").is_some() { own.write_only } else { branch.write_only },
+        examples: if node.get_view("examples").is_some() { own.examples } else { branch.examples.clone() },
+    }
+}
+
+priv fn import_constraints(obj: std.json.Value, is_map: bool) -> Constraints fails { Error } {
+    let c = Constraints {}
+    if obj.get_view("minimum") is .Some(v) {
+        c.min = .Some(parse_num_bound_json(v, "minimum", false)?)
+    }
+    if obj.get_view("exclusiveMinimum") is .Some(v) {
+        c.gt = .Some(parse_num_bound_json(v, "exclusiveMinimum", false)?)
+    }
+    if obj.get_view("maximum") is .Some(v) {
+        c.max = .Some(parse_num_bound_json(v, "maximum", false)?)
+    }
+    if obj.get_view("exclusiveMaximum") is .Some(v) {
+        c.lt = .Some(parse_num_bound_json(v, "exclusiveMaximum", false)?)
+    }
+    if obj.get_view("multipleOf") is .Some(v) {
+        c.multiple_of = .Some(parse_num_bound_json(v, "multipleOf", true)?)
+    }
+    if obj.get_view("minLength") is .Some(v) {
+        c.min_len = .Some(parse_non_neg_u64_json(v, "minLength")?)
+    }
+    if obj.get_view("maxLength") is .Some(v) {
+        c.max_len = .Some(parse_non_neg_u64_json(v, "maxLength")?)
+    }
+    if is_map {
+        if obj.get_view("minProperties") is .Some(v) {
+            c.min_items = .Some(parse_non_neg_u64_json(v, "minProperties")?)
+        }
+        if obj.get_view("maxProperties") is .Some(v) {
+            c.max_items = .Some(parse_non_neg_u64_json(v, "maxProperties")?)
+        }
+    } else {
+        if obj.get_view("minItems") is .Some(v) {
+            c.min_items = .Some(parse_non_neg_u64_json(v, "minItems")?)
+        }
+        if obj.get_view("maxItems") is .Some(v) {
+            c.max_items = .Some(parse_non_neg_u64_json(v, "maxItems")?)
+        }
+        if obj.get_view("uniqueItems") is .Some(v) {
+            let .Some(b) = v.as_bool() else {
+                fail Error.single("", .Decode, "uniqueItems must be a boolean")
+            }
+            c.unique_items = b
+            c.unique_items_schema = b
+        }
+    }
+    c
+}
+
+priv fn is_null_type_schema(node: std.json.Value) -> bool {
+    match node {
+        .Object { keys, .. } => {
+            if keys.len() != 1 {
+                return false
+            }
+            match node.get_view("type") {
+                .Some(v) => v.as_str() == .Some("null"),
+                .None => false,
+            }
+        }
+        _ => false,
+    }
+}
+// The other branch of `anyOf: [T, null]`, in either order.
+priv fn nullable_branch(node: std.json.Value) -> Option<view std.json.Value> {
+    let .Some(branches) = node.get_view("anyOf") else { return .None }
+    let .List { items } = branches else { return .None }
+    if items.len() != 2 || is_null_type_schema(items[0]) == is_null_type_schema(items[1]) { return .None }
+    if is_null_type_schema(items[0]) { branches.at_view(1) } else { branches.at_view(0) }
+}
+
+// The default of a property, which may be written inside a nullable branch. The outer one wins.
+priv fn import_default(node: std.json.Value) -> Option<std.json.Value> {
+    if node.get_view("default") is .Some(value) { return .Some(value.to_owned()) }
+    let .Some(branch) = nullable_branch(node) else { return .None }
+    import_default(branch)
+}
+
+/// If `node` has `"type": ["<T>", "null"]` (in either order), return `"<T>"`.
+priv fn unwrap_nullable_type_list(node: std.json.Value) -> Option<str> {
+    let .Some(ty_v) = node.get_view("type") else {
+        return .None
+    }
+    match ty_v {
+        .List { items } => {
+            if items.len() != 2 {
+                return .None
+            }
+            let .Some(a) = items[0].as_str() else { return .None }
+            let .Some(b) = items[1].as_str() else { return .None }
+            if a == "null" && b != "null" {
+                return .Some(b.clone())
+            }
+            if b == "null" && a != "null" {
+                return .Some(a.clone())
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+// Check the first integers beyond the representable range. This handles
+// fractional, exclusive and simultaneous inclusive/exclusive bounds without
+// rounding the bound or trying to add one to a 64-bit endpoint.
+priv fn integer_bound_allows(
+    inclusive: Option<str>,
+    exclusive: Option<str>,
+    candidate: DecimalValue,
+    outside: Ordering,
+) -> bool fails { Error } {
+    if inclusive is .Some(text) {
+        if shape.internal.decimal_cmp(candidate, schema_decimal(text)?) == outside {
+            return false
+        }
+    }
+    if exclusive is .Some(text) {
+        let cmp = shape.internal.decimal_cmp(candidate, schema_decimal(text)?)
+        if cmp == outside || cmp == .Equal {
+            return false
+        }
+    }
+    true
+}
+
+priv fn import_int_type_ref(c: Constraints) -> TypeRef fails { Error } {
+    let has_lower = c.min.is_some() || c.gt.is_some()
+    let has_upper = c.max.is_some() || c.lt.is_some()
+    let negative = integer_bound_allows(c.min, c.gt, decimal_from_i64(-1), .Less)?
+    let wide = integer_bound_allows(c.max, c.lt, decimal_from_u64(9_223_372_036_854_775_808), .Greater)?
+    if (has_lower && negative && integer_bound_allows(c.min, c.gt, schema_decimal("-9223372036854775809")?, .Less)?) ||
+        (has_upper && wide && integer_bound_allows(c.max, c.lt, schema_decimal("18446744073709551616")?, .Greater)?) ||
+        (has_upper && wide && negative) {
+        fail Error.single("", .UnsupportedProfile, "integer range cannot be represented by i64 or u64")
+    }
+    .Int { signed: negative || !wide, bits: 64 }
+}
+
+// A plain `number` is read as an `f64`. OpenAPI names the two float widths.
+priv fn import_float_type_ref(node: std.json.Value) -> TypeRef fails { Error } {
+    let .Some(format) = node.get_view("format") else { return .Float { bits: 64 } }
+    let .Some(name) = format.as_str() else {
+        fail Error.single("", .Decode, "format must be a string")
+    }
+    if name == "float" { return .Float { bits: 32 } }
+    if name == "double" { return .Float { bits: 64 } }
+    fail Error.single("", .UnsupportedProfile, "unsupported number format")
+}
+
+priv fn required_names(obj: std.json.Value) -> Vec<str> fails { Error } {
+    let req: Vec<str> = []
+    if obj.get_view("required") is .Some(rv) {
+        let .List { items } = rv else {
+            fail Error.single("", .Decode, "required must be an array of strings")
+        }
+        for i in 0..items.len() {
+            let .Some(name) = items[i].as_str() else {
+                fail Error.single("", .Decode, "required entries must be strings")
+            }
+            req.push(move name)
+        }
+        req.sort()
+        for i in 1..req.len() {
+            if req[i] == req[i - 1] {
+                fail Error.single("", .Decode, "duplicate required property")
+            }
+        }
+    }
+    req
+}
+
+priv fn record_is_closed(node: std.json.Value) -> bool fails { Error } {
+    if node.get_view("additionalProperties") is .Some(ap) {
+        if ap.as_bool() is .Some(open) {
+            return !open
+        }
+        if ap.is_object() {
+            fail Error.single("", .UnsupportedProfile, "cannot combine record fields and a typed map")
+        }
+        fail Error.single("", .Decode, "additionalProperties must be a boolean or schema")
+    }
+    false
+}
+
+// --- Enums ---
+
+priv fn extract_singleton_string(node: std.json.Value) -> Option<str> {
+    if node.get_view("const") is .Some(cv) {
+        if cv.as_str() is .Some(s) {
+            return .Some(s.clone())
+        }
+    }
+    if node.get_view("enum") is .Some(ev) {
+        if ev is .List { items } {
+            if items.len() == 1 {
+                if items[0].as_str() is .Some(s) {
+                    return .Some(s.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Detect internally tagged enum: every branch is an object with a shared property having a singleton string const/enum.
+priv fn detect_internal_tag(branches: [std.json.Value]) -> Option<str> {
+    if branches.len() == 0 {
+        return .None
+    }
+    let .Some(props0) = branches[0].get_view("properties") else {
+        return .None
+    }
+    let .Object { keys: keys0, values: vals0 } = props0 else {
+        return .None
+    }
+    for ci in 0..keys0.len() {
+        let cand = keys0[ci]
+        if extract_singleton_string(vals0[ci]).is_none() {
+            continue
+        }
+        let all_ok = for bi in 1..branches.len() {
+            let .Some(bprops) = branches[bi].get_view("properties") else {
+                break false
+            }
+            let .Some(bprop) = bprops.get_view(cand) else {
+                break false
+            }
+            if extract_singleton_string(bprop).is_none() {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_ok {
+            return .Some(cand.clone())
+        }
+    }
+    .None
+}
+
+priv fn require_object_branch(node: std.json.Value) fails { Error } {
+    check_schema_keywords(node, ["type", "properties", "required", "additionalProperties"], 1)?
+    let .Some(ty) = node.get_view("type") else {
+        fail Error.single("", .UnsupportedProfile, "enum payload must specify object type")
+    }
+    if ty.as_str() != .Some("object") {
+        fail Error.single("", .UnsupportedProfile, "enum payload must be an object")
+    }
+}
+
+priv fn check_singleton_branch(node: std.json.Value) fails { Error } {
+    if node.get_view("const").is_some() {
+        check_schema_keywords(node, ["type", "const"], 1)?
+    } else {
+        check_schema_keywords(node, ["type", "enum"], 1)?
+    }
+    if node.get_view("type") is .Some(t) {
+        if t.as_str() != .Some("string") {
+            fail Error.single("", .UnsupportedProfile, "expected string discriminator")
+        }
+    }
+}
+
+priv fn check_variant_names(variants: [VariantSchema]) fails { Error } {
+    let names: Vec<str> = []
+    for v in variants {
+        names.push(v.wire_name.clone())
+    }
+    if has_duplicate_keys(names, sorted_key_positions(names)) {
+        fail Error.single("", .UnsupportedProfile, "enum variants must have distinct names")
+    }
+}
+
+priv fn import_string_enum(node: std.json.Value, ev: std.json.Value, depth: u64) -> TypeKind fails { Error } {
+    check_schema_keywords(node, ["type", "enum"], depth)?
+    if node.get_view("type") is .Some(t) {
+        if t.as_str() != .Some("string") {
+            fail Error.single("", .UnsupportedProfile, "only string enums are supported")
+        }
+    }
+    let .List { items } = ev else {
+        fail Error.single("", .Decode, "enum must be an array")
+    }
+    if items.len() == 0 {
+        fail Error.single("", .Decode, "enum must be non-empty")
+    }
+    let variants: Vec<VariantSchema> = []
+    for i in 0..items.len() {
+        let .Some(vs) = items[i].as_str() else {
+            fail Error.single("", .UnsupportedProfile, "only string enums are supported")
+        }
+        variants.push(move VariantSchema { name: vs.clone(), wire_name: vs })
+    }
+    check_variant_names(variants)?
+    .Enum { variants: variants, tag: .None, deny_unknown_fields: false }
+}
+
+priv fn import_enum_branches(
+    mut ic: SchemaImportCtx,
+    branches: [std.json.Value],
+    depth: u64,
+) -> TypeKind fails { Error } {
+    if branches.len() == 0 {
+        fail Error.single("", .Decode, "oneOf/anyOf must be non-empty")
+    }
+    let tag = detect_internal_tag(branches)
+    let variants: Vec<VariantSchema> = []
+    let closed: Option<bool> = .None
+    for br in branches {
+        let meta = import_metadata(br)?
+        let (name, fields, deny): (str, Vec<FieldSchema>, Option<bool>) = if tag is .Some(t) {
+            require_object_branch(br)?
+            let .Some(props) = br.get_view("properties") else {
+                fail Error.single("", .UnsupportedProfile, "missing discriminator properties")
+            }
+            let .Some(prop) = props.get_view(t) else {
+                fail Error.single("", .UnsupportedProfile, "missing discriminator property")
+            }
+            check_singleton_branch(prop)?
+            let .Some(vname) = extract_singleton_string(prop) else {
+                fail Error.single("", .UnsupportedProfile, "expected string discriminator")
+            }
+            let fields = import_fields_from_object(mut ic, br, tag, depth + 1)?
+            (vname, fields, .Some(record_is_closed(br)?))
+        } else if extract_singleton_string(br) is .Some(vname) {
+            check_singleton_branch(br)?
+            (vname.clone(), [], .None)
+        } else {
+            require_object_branch(br)?
+            let .Some(props) = br.get_view("properties") else {
+                fail Error.single("", .UnsupportedProfile, "missing external variant property")
+            }
+            let .Object { keys, values } = props else {
+                fail Error.single("", .Decode, "properties must be an object")
+            }
+            let req = required_names(br)?
+            if keys.len() != 1 || req.len() != 1 || keys[0] != req[0] || !record_is_closed(br)? {
+                fail Error.single("", .UnsupportedProfile, "external enum requires a single closed wrapper")
+            }
+            let inner = values[0]
+            require_object_branch(inner)?
+            let fields = import_fields_from_object(mut ic, inner, .None, depth + 1)?
+            if fields.is_empty() {
+                fail Error.single("", .UnsupportedProfile, "external enum payload must have fields")
+            }
+            (keys[0].clone(), fields, .Some(record_is_closed(inner)?))
+        }
+        if deny is .Some(policy) {
+            if closed.is_some() && closed != deny {
+                fail Error.single("", .UnsupportedProfile, "all enum payloads must share the same object policy")
+            }
+            closed = .Some(policy)
+        }
+        variants.push(move VariantSchema {
+            name: name.clone(),
+            wire_name: name,
+            fields: fields,
+            metadata: meta,
+        })
+    }
+    check_variant_names(variants)?
+    .Enum { variants: variants, tag: tag, deny_unknown_fields: closed ?? false }
+}

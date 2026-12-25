@@ -1,0 +1,446 @@
+namespace shape
+
+priv fn assert_all_refused(attempts: Vec<Option<Error>>, field: str, rule: str) needs { std.r#test.Asserts } {
+    for attempt in attempts {
+        let .Some(err) = attempt else {
+            std.r#test.fail_msg("$field accepted $rule")
+            return
+        }
+        assert err.issues.len() == 1
+        assert err.issues[0].code == .UnsupportedProfile
+        let message = err.issues[0].message
+        if !message.contains(field) || !message.contains("`$rule`") { std.r#test.fail_msg(message) }
+    }
+}
+
+// The build must refuse the model, and name the field and the rule.
+priv fn assert_refused(move built: Result<Description, Error>, field: str, rule: str) needs { std.r#test.Asserts } {
+    assert_all_refused([built.err()], field, rule)
+}
+
+priv fn one_field(move f: Field) -> Description fails { Error } { Model.record("app.Form").field(move f).build()? }
+
+priv fn described(move ts: TypeSchema, move more: Vec<TypeSchema>) -> Description fails { Error } {
+    let g = GraphBuilder.new()
+    let root = TypeRef.named(ts.id)
+    g.add_type(move ts)
+    for other in more { g.add_type(other.clone()) }
+    g.finish(move root)?
+}
+
+priv fn handmade(ty: TypeRef, c: Constraints) -> Description fails { Error } {
+    described(TypeSchema { id: "app.Form", name: "Form", kind: .Record {
+        fields: [FieldSchema { name: "x", wire_name: "x", ty: ty.clone(), presence: .Required, constraints: c.clone() }],
+        deny_unknown_fields: false,
+    } }, [])?
+}
+
+test "a number rule on a field that is no number is refused" {
+    assert_refused(try one_field(Field.str("name").min(5)), "name", "min")
+    assert_refused(try one_field(Field.str("name").gt_exact("0.5")), "name", "gt")
+    assert_refused(try one_field(Field.bool("name").max(5)), "name", "max")
+    assert_refused(try one_field(Field.list("name", .Str).lt(5)), "name", "lt")
+    assert_refused(try one_field(Field.email("name").multiple_of(5)), "name", "multiple_of")
+    assert_refused(try one_field(Field.map("name", .Str).min(5).nullable()), "name", "min")
+}
+
+test "a text rule on a field that is no text is refused" {
+    assert_refused(try one_field(Field.list("tags", .Str).min_len(3)), "tags", "min_len")
+    assert_refused(try one_field(Field.i32("tags").max_len(3)), "tags", "max_len")
+    assert_refused(try one_field(Field.bool("tags").starts_with("a")), "tags", "starts_with")
+    assert_refused(try one_field(Field.new("tags", TypeRef.nullable(.Float { bits: 32 })).ends_with("a")), "tags", "ends_with")
+}
+
+test "a list rule on a field that is no collection is refused" {
+    assert_refused(try one_field(Field.str("name").min_items(1)), "name", "min_items")
+    assert_refused(try one_field(Field.u8("name").max_items(1)), "name", "max_items")
+    assert_refused(try one_field(Field.date("name").unique_items()), "name", "unique_items")
+    assert_refused(try one_field(Field.map("name", .Str).unique_items()), "name", "unique_items")
+}
+
+test "a rule on a reference is judged by the type behind it" {
+    let code = Model.value("app.Code", TypeRef.nullable(.Str)).build()?
+    let alias = Model.value("app.Alias", TypeRef.nullable(TypeRef.named("app.Code"))).include(code).build()?
+    let sized = Model.record("app.Form").include(alias)
+    assert_refused(try sized.clone().field(Field.model("code", "app.Alias").min(1)).build(), "code", "min")
+    let good = sized.field(Field.model("code", "app.Alias").min_len(2)).build()?
+    assert good.is_valid_json(r#"{"code":"ab"}"#)
+    assert !good.is_valid_json(r#"{"code":"a"}"#)
+
+    let part = Model.record("app.Part").field(Field.str("id")).build()?
+    let holder = Model.record("app.Form").include(part).field(Field.model("part", "app.Part").min_items(1))
+    assert_refused(try holder.clone().build(), "part", "min_items")
+}
+
+test "text rules fit an enum that is always text and no other enum" {
+    let role = Model.r#enum("app.Role").unit("admin").unit("me").build()?
+    let good = Model.record("app.Form").include(role).field(Field.model("role", "app.Role").min_len(3)).build()?
+    assert good.is_valid_json(r#"{"role":"admin"}"#)
+    assert !good.is_valid_json(r#"{"role":"me"}"#)
+    assert good.render(.Draft2020_12)?.is_object()
+    assert_refused(try Model.record("app.Form").include(role).field(Field.model("role", "app.Role").min(3)).build(), "role", "min")
+
+    let event = Model.r#enum("app.Event").tag("kind").unit("ping").build()?
+    assert_refused(try Model.record("app.Form").include(event).field(Field.model("event", "app.Event").min_len(3)).build(), "event", "min_len")
+}
+
+test "rules on fields of a variant are checked too" {
+    let event = Model.r#enum("app.Event").variant("sent", [Field.str("body").min(1)])
+    assert_refused(try event.clone().build(), "body", "min")
+    assert_refused(try event.build(), "app.Event.sent", "min")
+}
+
+test "rules given to a record or enum model do not vanish" {
+    assert_refused(try Model.record("app.Form").min_items(3).build(), "app.Form", "min_items")
+    assert_refused(try Model.record("app.Form").unique_items().build(), "app.Form", "unique_items")
+    assert_refused(try Model.record("app.Form").format("email").build(), "app.Form", "format")
+    assert_refused(try Model.record("app.Form").format("phone").build(), "app.Form", "format")
+    assert_refused(try Model.r#enum("app.Role").unit("admin").min_len(3).build(), "app.Role", "min_len")
+}
+
+test "rules and built-in formats of a value model must fit its type" {
+    assert_refused(try Model.value("app.Size", .Str).min(3).build(), "app.Size", "min")
+    assert_refused(try Model.value("app.Size", TypeRef.list(.Str)).non_empty().build(), "app.Size", "min_len")
+    assert_refused(try Model.value("app.Size", .Bool).format("email").build(), "app.Size", "format")
+    // A format of your own is only a label.
+    assert Model.value("app.Size", .Bool).format("switch").build()?.is_valid_json("true")
+    assert !Model.value("app.Mail", TypeRef.nullable(.Str)).format("email").build()?.is_valid_json(r#""x""#)
+}
+
+test "handwritten item rules must fit the items and need a collection" {
+    let short = Constraints { min_len: .Some(2) }
+    let nested = shape.internal.with_item_constraints(Constraints {}, short)
+    assert_refused(try handmade(.Str, nested), "`x`", "items")
+    assert_refused(try handmade(TypeRef.list(.Bool), nested), "`x`", "min_len")
+    assert_refused(try handmade(TypeRef.map(TypeRef.list(.Str)), nested), "`x`", "min_len")
+    let good = handmade(TypeRef.map(TypeRef.nullable(.Str)), nested)?
+    assert good.is_valid_json(r#"{"x":{"a":"ab","b":null}}"#)
+    let deep = handmade(TypeRef.list(TypeRef.list(.Str)), shape.internal.with_item_constraints(Constraints {}, nested))?
+    assert deep.is_valid_json(r#"{"x":[["ab"]]}"#)
+    assert !deep.is_valid_json(r#"{"x":[["a"]]}"#)
+}
+
+test "two fields cannot share a name or alias" {
+    let base = Model.record("app.Form").field(Field.str("a").alias("b"))
+    assert_refused(try base.clone().field(Field.str("a")).build(), "app.Form", "a")
+    assert_refused(try base.clone().field(Field.str("b")).build(), "app.Form", "b")
+    assert_refused(try base.clone().field(Field.str("c").alias("b")).build(), "app.Form", "b")
+    assert_refused(try base.clone().field(Field.str("c").rename("a")).build(), "app.Form", "a")
+    assert_refused(try one_field(Field.str("a").alias("a")), "app.Form", "a")
+    assert base.field(Field.str("c").alias("d")).build()?.is_valid_json(r#"{"b":"1","d":"2"}"#)
+
+    // Enough fields to leave the pairwise scan.
+    let wide = Model.record("app.Form")
+    for i in 0..40 { wide = wide.field(Field.str("f$i").alias("g$i").optional()) }
+    assert wide.clone().build()?.is_valid_json("{}")
+    assert_refused(try wide.field(Field.str("last").alias("g7")).build(), "app.Form", "g7")
+}
+
+test "a field cannot use the tag of its enum" {
+    for f in [Field.str("kind"), Field.str("other").alias("kind")] {
+        let event = Model.r#enum("app.Event").tag("kind").unit("ping").variant("sent", [f.clone()])
+        assert_refused(try event.build(), "app.Event.sent", "kind")
+    }
+    // Variants are separate, so they can use the same field name.
+    let event = Model.r#enum("app.Event").tag("kind")
+        .variant("sent", [Field.str("to")]).variant("read", [Field.str("to")]).build()?
+    assert event.is_valid_json(r#"{"kind":"read","to":"me"}"#)
+}
+
+test "builder limits that no value can meet are refused" {
+    assert_refused(try one_field(Field.i32("n").min(5).max(4)), "`n`", "max")
+    assert_refused(try one_field(Field.f64("n").gt_exact("0.5").lt_exact("0.50")), "`n`", "lt")
+    assert_refused(try one_field(Field.f64("n").min_exact("0.5").lt_exact("0.5")), "`n`", "lt")
+    assert_refused(try one_field(Field.str("n").min_len(5).max_len(4)), "`n`", "max_len")
+    assert_refused(try one_field(Field.list("n", .Str).min_items(5).max_items(4)), "`n`", "max_items")
+    assert_refused(try Model.value("app.Size", .Str).min_len(5).max_len(4).build(), "app.Size", "max_len")
+    let event = Model.r#enum("app.Event").variant("sent", [Field.i8("n").min(2).max(1)])
+    assert_refused(try event.clone().build(), "app.Event.sent", "max")
+    let exact = one_field(Field.f64("n").min_exact("0.5").max_exact("0.50"))?
+    assert exact.is_valid_json(r#"{"n":0.5}"#)
+    assert one_field(Field.str("n").min_len(4).max_len(4))?.is_valid_json(r#"{"n":"abcd"}"#)
+}
+
+test "an import keeps contradictory limits and keywords for other types" {
+    // Valid JSON Schema that matches nothing.
+    let none = Description.from_json_schema(r#"{"type":"object","properties":{"n":{"type":"integer","minimum":5,"maximum":4}}}"#)?
+    assert none.is_valid_json("{}")
+    assert !none.is_valid_json(r#"{"n":5}"#)
+    assert none.render(.Draft2020_12)?.is_object()
+    // JSON Schema ignores a keyword that is for another type.
+    let mixed = Description.from_json_schema(r##"{"type":"object","properties":{
+        "n":{"$ref":"#/$defs/N","minLength":9},"r":{"$ref":"#/$defs/R","minLength":3}},
+        "$defs":{"N":{"type":"integer"},"R":{"enum":["me","admin"]}}}"##)?
+    assert mixed.is_valid_json(r#"{"n":1,"r":"admin"}"#)
+    assert !mixed.is_valid_json(r#"{"r":"me"}"#)
+    // Also as a part of a built model.
+    let form = Model.record("app.Form").include(mixed).field(Field.model("m", "root")).build()?
+    assert form.is_valid_json(r#"{"m":{"n":1}}"#)
+}
+
+@derive(Schema, Copy)
+priv struct ConflictingLimits {
+    @shape.Number(min: 5)
+    @shape.Decimal(max: "4.5")
+    n: f64
+}
+
+test "limits that conflict across two annotations still describe" {
+    let d = describe<ConflictingLimits>()?
+    assert d.render(.Draft2020_12)?.is_object()
+    let .Err(err) = try d.validate_json(r#"{"n":5}"#) else { assert(false); return }
+    assert err.issues[0].code == .Max
+}
+
+test "calls for another kind of model do not vanish" {
+    let record = Model.record("app.Form")
+    let choice = Model.r#enum("app.Form").unit("on")
+    let value = Model.value("app.Form", .Str)
+    assert_refused(try record.clone().tag("kind").build(), "app.Form", "tag")
+    assert_refused(try record.clone().unit("on").build(), "app.Form", "unit")
+    assert_refused(try record.variant("on", [Field.str("a")]).build(), "app.Form", "variant")
+    assert_refused(try choice.field(Field.str("a")).build(), "app.Form", "field")
+    assert_refused(try value.clone().field(Field.str("a")).build(), "app.Form", "field")
+    assert_refused(try value.clone().unit("on").build(), "app.Form", "unit")
+    assert_refused(try value.clone().tag("kind").build(), "app.Form", "tag")
+    assert_refused(try value.deny_unknown_fields().build(), "app.Form", "deny_unknown_fields")
+}
+
+test "two variants cannot share a name" {
+    let twice = Model.r#enum("app.Role").unit("admin").variant("admin", [Field.str("a")])
+    assert_refused(try twice.clone().build(), "app.Role", "admin")
+    assert_refused(try twice.tag("kind").build(), "app.Role", "admin")
+    let wide = Model.r#enum("app.Role")
+    for i in 0..40 { wide = wide.unit("r$i") }
+    assert wide.clone().build()?.is_valid_json(r#""r39""#)
+    assert_refused(try wide.unit("r7").build(), "app.Role", "r7")
+}
+
+test "field options that exclude each other are refused in any order" {
+    let f = Field.str("name")
+    assert_refused(try one_field(f.clone().patch().default_str("a")), "name", "patch")
+    assert_refused(try one_field(f.clone().default_str("a").patch()), "name", "patch")
+    assert_refused(try one_field(f.clone().omit_empty().default_str("a")), "name", "omit_empty")
+    assert_refused(try one_field(f.clone().default_exact("1").omit_empty()), "name", "omit_empty")
+    assert_refused(try one_field(f.clone().patch().omit_empty()), "name", "patch")
+    assert_refused(try one_field(f.clone().omit_empty().patch()), "name", "patch")
+    assert_refused(try one_field(f.clone().optional().patch()), "name", "patch")
+    assert_refused(try one_field(f.clone().patch().optional()), "name", "patch")
+    let event = Model.r#enum("app.Event").variant("sent", [f.clone().patch().optional()])
+    assert_refused(try event.clone().build(), "app.Event.sent", "patch")
+    assert one_field(f.optional().omit_empty())?.is_valid_json("{}")
+}
+
+test "a default is kept before and after optional" {
+    for f in [Field.i32("n").min(1).default_int(0).optional(), Field.i32("n").min(1).optional().default_int(0)] {
+        let d = one_field(f.clone())?
+        assert d.is_valid_json(r#"{"n":null}"#)
+        let .Err(err) = try d.validate_json("{}") else { assert(false); return }
+        assert err.issues[0].path == "/n" && err.issues[0].code == .Min
+    }
+}
+
+test "limits that are no usable number are refused before a value is sent" {
+    assert_refused(try one_field(Field.i32("n").multiple_of(0).optional()), "`n`", "multiple_of")
+    assert_refused(try one_field(Field.f64("n").multiple_of_exact("-0.5").optional()), "`n`", "multiple_of")
+    assert_refused(try one_field(Field.f64("n").multiple_of_exact("zz").optional()), "`n`", "multiple_of")
+    assert_refused(try one_field(Field.f64("n").min_exact("zz").optional()), "`n`", "min")
+    assert_refused(try one_field(Field.f64("n").gt_exact("").optional()), "`n`", "gt")
+    assert_refused(try one_field(Field.f64("n").max_exact("1.").optional()), "`n`", "max")
+    assert_refused(try one_field(Field.f64("n").lt_exact("0x1").optional()), "`n`", "lt")
+    assert_refused(try one_field(Field.f64("n").default_exact("zz")), "`n`", "default_exact")
+    assert_refused(try Model.value("app.Size", .Float { bits: 64 }).multiple_of_exact("0").build(), "app.Size", "multiple_of")
+    let event = Model.r#enum("app.Event").variant("sent", [Field.i8("n").multiple_of(0)])
+    assert_refused(try event.clone().build(), "app.Event.sent", "multiple_of")
+    assert one_field(Field.f64("n").min_exact("-1e-3").multiple_of_exact("0.5").default_exact("1e0"))?.is_valid_json("{}")
+}
+
+test "rules of a type that has its own check are left to that check" {
+    // A third-party type may declare limits that do not fit the plain value it is shown as.
+    let odd = Constraints { min: .Some("5") }
+    for own_check in [true, false] {
+        let field = FieldSchema { name: "x", wire_name: "x", ty: .Str, presence: .Optional, constraints: odd.clone(), has_field_check: own_check }
+        let record = TypeSchema { id: "app.Form", name: "Form", kind: .Record { fields: [field], deny_unknown_fields: false } }
+        let value = TypeSchema { id: "app.Size", name: "Size", has_model_check: own_check, kind: .Value {
+            inner: .Str, format: .None, constraints: odd.clone(),
+        } }
+        if own_check {
+            assert described(record, [])?.is_valid_json(r#"{"x":"a"}"#)
+            assert described(value, [])?.render(.Draft2020_12)?.is_object()
+        } else {
+            assert_refused(try described(record, []), "`x`", "min")
+            assert_refused(try described(value, []), "app.Size", "min")
+        }
+    }
+}
+
+test "a field cannot use the tag in a variant with many fields" {
+    for alias in [false, true] {
+        let fields: Vec<Field> = []
+        for i in 0..12 { fields.push(Field.str("f$i")) }
+        fields.push(if alias { Field.str("last").alias("kind") } else { Field.str("kind") })
+        let event = Model.r#enum("app.Event").tag("kind").variant("sent", fields)
+        assert_refused(try event.clone().build(), "app.Event.sent", "kind")
+    }
+}
+
+priv fn refusal(move built: Result<Description, Error>) -> Option<IssueCode> {
+    if built.err() is .Some(err) { .Some(err.issues[0].code) } else { .None }
+}
+
+test "types and item rules that could exhaust the stack are refused" {
+    let lists = TypeRef.Str
+    let rules = Constraints { min_len: .Some(1) }
+    for _i in 0..9000 {
+        lists = TypeRef.list(move lists)
+        rules = Constraints { items: .Some(Box.new(move rules)) }
+    }
+    assert refusal(try handmade(lists, rules)) == .Some(.LimitExceeded)
+    assert refusal(try handmade(TypeRef.list(.Str), rules)) == .Some(.UnsupportedProfile)
+    for deep in [nullables(5000, .Str), nullables(2, .Str), TypeRef.list(nullables(2, .Str))] {
+        assert refusal(try handmade(deep, Constraints {})) == .Some(.UnsupportedProfile)
+        assert refusal(try Model.record("app.Form").field(Field.new("n", deep.clone()).min_len(1)).build()) == .Some(.UnsupportedProfile)
+        assert refusal(try Model.value("app.Deep", deep.clone()).min(1).build()) == .Some(.UnsupportedProfile)
+    }
+}
+
+priv fn nullables(n: u64, move inner: TypeRef) -> TypeRef {
+    let ty = inner
+    for _i in 0..n { ty = .Nullable { inner: Box.new(move ty) } }
+    ty
+}
+
+test "models that refer to each other are judged together" {
+    let part = Model.record("app.Part").field(Field.model("code", "app.Code").min(1))
+    let text = Model.value("app.Code", .Str)
+    let .Err(alone) = try part.clone().build() else { assert(false); return }
+    assert alone.issues[0].message.contains("`app.Code`")
+    assert_refused(try part.clone().define(text.clone()).build(), "app.Part", "min")
+    assert_refused(try text.define(part.clone()).build(), "app.Part", "min")
+    let good = part.define(Model.value("app.Code", .Int { signed: true, bits: 32 })).build()?
+    assert good.is_valid_json(r#"{"code":1}"#)
+    assert !good.is_valid_json(r#"{"code":0}"#)
+
+    let person = Model.record("app.Person").field(Field.list("teams", TypeRef.named("app.Team")))
+    let team = Model.record("app.Team").field(Field.str("name").min_len(2)).field(Field.list("members", TypeRef.named("app.Person")))
+    let both = person.define(team).build()?
+    assert both.is_valid_json(r#"{"teams":[{"name":"ab","members":[{"teams":[]}]}]}"#)
+    assert !both.is_valid_json(r#"{"teams":[{"name":"ab","members":[{"teams":[{"name":"a","members":[]}]}]}]}"#)
+}
+
+test "a type can be nested up to the limit and no deeper" {
+    for (wrappers, ok) in [(std.json.MAX_DEPTH - 1, true), (std.json.MAX_DEPTH, false)] {
+        let ty = TypeRef.Str
+        for _i in 0..wrappers { ty = TypeRef.list(move ty) }
+        let found = refusal(try handmade(ty, Constraints {}))
+        assert found == (if ok { .None } else { .Some(.LimitExceeded) })
+    }
+}
+
+test "references that only refer to each other can be as long as the limit" {
+    for (links, ok) in [(std.json.MAX_DEPTH - 1, true), (std.json.MAX_DEPTH, false)] {
+        let g = GraphBuilder.new()
+        for i in 0..links {
+            g.add_type(TypeSchema { id: "app.T$i", name: "T$i", kind: .Value {
+                inner: TypeRef.named("app.T${i + 1}"), format: .None, constraints: Constraints {},
+            } })
+        }
+        g.add_type(TypeSchema { id: "app.T$links", name: "T$links", kind: .Value {
+            inner: .Str, format: .None, constraints: Constraints {},
+        } })
+        assert refusal(try g.finish(TypeRef.named("app.T0"))) == (if ok { .None } else { .Some(.LimitExceeded) })
+    }
+}
+
+test "a graph with a repeated or an unfinished definition is refused" {
+    let text = TypeSchema { id: "app.A", name: "A", kind: .Value {
+        inner: .Str, format: .None, constraints: Constraints {},
+    } }
+    // Also when the two are equal: a `Describe` that forgets `begin_type` is a mistake.
+    let .Err(twice) = try described(text.clone(), [text]) else { assert(false); return }
+    assert twice.issues[0].message == "Model `app.A` is defined twice"
+    let g = GraphBuilder.new()
+    assert g.begin_type("app.A") && !g.begin_type("app.A")
+    let .Err(open) = try g.finish(TypeRef.named("app.A")) else { assert(false); return }
+    assert open.issues[0].message == "Model `app.A` is used but not defined"
+}
+
+// Names whose hash without a seed falls into the first of 256 parts of a table for that many names.
+priv fn colliding_names(count: u64) -> Vec<str> {
+    let size: u64 = 16
+    while size < (count * 2 + 1) * 2 { size *= 2 }
+    let out: Vec<str> = []
+    let n: u64 = 0
+    while out.len() < count {
+        let name = "$n"
+        n += 1
+        if (std.hash.wyhash(name, 0) & (size - 1)) < size / 256 { out.push(name) }
+    }
+    out
+}
+
+// Steps are counted, not timed. Sorting these names takes less than 6 million; a hash table without a
+// seed took more than 256 million.
+@budget(max_steps: 24_000_000)
+priv fn repeated_within_budget(names: [str]) -> Option<u64> { first_repeated(names.len(), { at => .Some(names[at]) }) }
+
+test "names that somebody chose to collide cost no more than others" {
+    let names = colliding_names(4_000)
+    assert repeated_within_budget(names).is_none()
+    names.push(names[7].clone())
+    names.push(names[3].clone())
+    assert repeated_within_budget(names) == .Some(4_000)
+}
+
+// "-" stands for a place without a name.
+priv fn repeated_at(names: Vec<str>) -> Option<u64> {
+    first_repeated(names.len(), { at => if names[at] == "-" { .None } else { .Some(names[at]) } })
+}
+
+test "the first repeated name is found, whatever the order of the names" {
+    assert repeated_at([]).is_none()
+    assert repeated_at(["b", "a", "-", "-", ""]).is_none()
+    assert repeated_at(["b", "a", "b", "a"]) == .Some(2)
+    assert repeated_at(["z", "z", "a", "a"]) == .Some(1)
+    assert repeated_at(["a", "-", "", "b", "", "a", "a"]) == .Some(4)
+}
+
+test "a model can define models to any depth" {
+    let last = Model.record("app.M0").field(Field.email("mail"))
+    for i in 1..20_000 { last = Model.record("app.M$i").field(Field.model("next", "app.M${i - 1}").optional()).define(move last) }
+    let d = last.build()?
+    // The built-in format counts too.
+    assert d.defs.len() == 20_001
+    assert d.is_valid_json(r#"{"next":{"next":{}}}"#)
+    assert !d.is_valid_json(r#"{"next":{"next":1}}"#)
+}
+
+test "a mistake in a nested model is found, and defined models keep their order" {
+    let part = Model.record("app.C").define(Model.record("app.D"))
+    let form = Model.record("app.A").define(Model.record("app.B").define(part.clone())).define(Model.record("app.E"))
+    let ids = [ts.id.clone() for ts in form.build()?.defs]
+    assert ids == ["app.A", "app.B", "app.C", "app.D", "app.E"]
+    let bad = Model.record("app.A").define(Model.record("app.B").define(part.define(Model.value("app.F", .Str).min(1))))
+    assert_refused(try bad.build(), "app.F", "min")
+}
+
+test "a default that is no JSON value is refused" {
+    let number: std.json.Value = .Number { value: std.json.Number { text: "zz" } }
+    let nested: Vec<std.json.Value> = [number.clone()]
+    for value in [number, std.json.Value.List { items: nested.items }] {
+        let field = FieldSchema { name: "n", wire_name: "n", ty: .Str, presence: .Defaulted, default_value: .Literal { value: value.clone() } }
+        let form = TypeSchema { id: "app.Form", name: "Form", kind: .Record { fields: [field], deny_unknown_fields: false } }
+        let .Err(err) = try described(form, []) else { assert(false); return }
+        assert err.issues[0].message == "Field `n` of `app.Form`: the default is not valid JSON"
+    }
+}
+
+test "a value model over a built-in format brings the format" {
+    for ty in [TypeRef.email(), TypeRef.nullable(TypeRef.email()), TypeRef.list(TypeRef.email())] {
+        let d = Model.value("app.Mail", ty.clone()).build()?
+        assert d.find_def("shape.Email").is_some()
+    }
+    let d = Model.value("app.Mail", TypeRef.email()).max_len(8).build()?
+    assert d.is_valid_json(r#""a@b.co""#)
+    assert !d.is_valid_json(r#""x""#) && !d.is_valid_json(r#""abc@def.co""#)
+}

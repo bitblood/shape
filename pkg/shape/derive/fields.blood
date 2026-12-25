@@ -1,0 +1,1091 @@
+namespace shape
+
+// --- Attributes of a model ---
+
+@derive(Copy, Eq, Show)
+priv enum TargetKind {
+    Bool,
+    Str,
+    Int { signed: bool, bits: u8 },
+    Float { bits: u8 },
+    BuiltinFormat { id: u8 },
+    Vec,
+    Map,
+    /// A third-party type, checked by its `shape.FieldRules`.
+    Custom,
+    Named,
+}
+
+@derive(Copy, Eq, Show)
+priv enum FieldCarrier {
+    Plain,
+    Option,
+    FieldPatch,
+}
+
+/// What a `Vec` or a `Map` holds, for rules that apply to each item.
+@derive(Copy)
+priv struct ItemTarget {
+    pub carrier: FieldCarrier
+    pub kind: TargetKind
+    // The item's type, without the `Option` around it.
+    pub ty: std.meta.Ty
+}
+
+/// How a field reaches the rules of a third-party type.
+priv struct CustomField {
+    // The author's rules struct. Its type argument is the model.
+    pub rules: std.meta.Def
+    // The plain value's type, and the name of the field that holds it.
+    pub base: std.meta.Ty
+    pub value: str
+}
+
+priv struct ParsedField {
+    // Position in declaration order, counted across all enum variants.
+    pub slot: u64
+    pub name: str
+    pub wire_name: str
+    pub alias: Option<str>
+    pub ty: std.meta.Ty
+    pub unwrapped_ty: std.meta.Ty
+    pub carrier: FieldCarrier
+    pub target_kind: TargetKind
+    pub item: Option<ItemTarget>
+    // Set when the value, or each item, is a third-party type.
+    pub custom: Option<CustomField>
+    pub has_default_attr: bool
+    pub default_kind: std.meta.Default
+    pub omit_empty: bool
+    pub metadata: Metadata
+    pub check_fn: Option<std.meta.Def>
+    pub check_message: Option<str>
+}
+
+priv struct ParsedVariant {
+    pub index: u64
+    pub name: str
+    pub wire_name: str
+    pub fields: Vec<ParsedField>
+    pub metadata: Metadata
+}
+
+priv struct ParsedHeader {
+    pub transparent: bool
+    pub rename_all: str
+    pub tag: Option<str>
+    pub deny_unknown_fields: bool
+    pub format: Option<str>
+    pub metadata: Metadata
+    pub check_fn: Option<std.meta.Def>
+    pub check_message: Option<str>
+    pub has_patch_field: bool
+}
+
+priv struct ParsedTarget {
+    pub header: ParsedHeader
+    pub fields: Vec<ParsedField>
+    pub variants: Vec<ParsedVariant>
+}
+
+priv fn parse_metadata(attrs: Vec<std.meta.AttrArg>, doc: str, loc: str) -> Metadata fails { std.meta.Refused } {
+    let title = attr_str(attrs, "title", loc)?
+    let description: Option<str> = if doc.len() > 0 { .Some(doc.clone()) } else { .None }
+    let deprecated = attr_bool(attrs, "deprecated", loc)? ?? false
+    let read_only = attr_bool(attrs, "read_only", loc)? ?? false
+    let write_only = attr_bool(attrs, "write_only", loc)? ?? false
+    if read_only && write_only {
+        fail std.meta.Refused { field: loc.clone(), reason: "cannot combine `read_only` and `write_only`" }
+    }
+    let examples: Vec<std.json.Value> = match attr_str(attrs, "examples", loc)? {
+        .Some(text) => match parse_examples(text) {
+            .Some(values) => values,
+            .None => fail std.meta.Refused {
+                field: loc.clone(),
+                reason: "`examples` needs a JSON list with at least one value, such as `[1, 2]`",
+            },
+        },
+        .None => [],
+    }
+    Metadata {
+        title: title,
+        description: description,
+        deprecated: deprecated,
+        read_only: read_only,
+        write_only: write_only,
+        examples: examples,
+    }
+}
+
+priv fn parse_check_and_msg(
+    attrs: Vec<std.meta.AttrArg>,
+    loc: str,
+) -> (Option<std.meta.Def>, Option<str>) fails { std.meta.Refused } {
+    let check_fn = attr_fn(attrs, "check", loc)?
+    let msg = attr_str(attrs, "message", loc)?
+    if msg is .Some(m) {
+        if check_fn.is_none() {
+            fail std.meta.Refused { field: loc.clone(), reason: "`message` requires `check`" }
+        }
+        if m.len() == 0 {
+            fail std.meta.Refused { field: loc.clone(), reason: "`message` must be nonempty" }
+        }
+    }
+    (check_fn, msg)
+}
+
+priv fn refuse_header_keys(f: std.meta.Field) fails { std.meta.Refused } {
+    let loc = f.name
+    if attr_str(f.attrs, "format", loc)?.is_some() {
+        fail std.meta.Refused { field: loc.clone(), reason: "`format` is only allowed on a transparent wrapper type header, not on a field" }
+    }
+    if (attr_bool(f.attrs, "transparent", loc)? ?? false) ||
+        attr_str(f.attrs, "rename_all", loc)?.is_some() ||
+        attr_str(f.attrs, "tag", loc)?.is_some() ||
+        (attr_bool(f.attrs, "deny_unknown_fields", loc)? ?? false) {
+        fail std.meta.Refused { field: loc.clone(), reason: "header-only attribute placed on field" }
+    }
+}
+
+// The names of a field in JSON: its own and its alias. `seen_wire` holds those of the fields before it.
+priv fn parse_wire_names(
+    f: std.meta.Field, rename_all: str, tag_name: Option<str>, mut seen_wire: Vec<str>,
+) -> (str, Option<str>) fails { std.meta.Refused } {
+    let loc = f.name
+    let wire_name = match attr_str(f.attrs, "rename", loc)? {
+        .Some(r) => {
+            if r.len() == 0 {
+                fail std.meta.Refused { field: loc.clone(), reason: "`rename` must be nonempty" }
+            }
+            r
+        }
+        .None => apply_rename_all(f.name, rename_all)?,
+    }
+    let alias = attr_str(f.attrs, "alias", loc)?
+    if alias is .Some(a) {
+        if a.len() == 0 {
+            fail std.meta.Refused { field: loc.clone(), reason: "`alias` must be nonempty" }
+        }
+        if a == wire_name {
+            fail std.meta.Refused { field: loc.clone(), reason: "`alias` cannot equal canonical wire name" }
+        }
+    }
+
+    // Check tag and wire-name/alias collisions
+    if tag_name is .Some(tn) {
+        if wire_name == tn {
+            fail std.meta.Refused { field: loc.clone(), reason: "field wire name collides with enum `tag`" }
+        }
+        if alias is .Some(a) {
+            if a == tn {
+                fail std.meta.Refused { field: loc.clone(), reason: "field alias collides with enum `tag`" }
+            }
+        }
+    }
+    for k in 0..seen_wire.len() {
+        if seen_wire[k] == wire_name {
+            fail std.meta.Refused { field: loc.clone(), reason: "duplicate wire name `${wire_name}`" }
+        }
+        if alias is .Some(a) {
+            if seen_wire[k] == a {
+                fail std.meta.Refused { field: loc.clone(), reason: "alias `${a}` collides with another field wire name or alias" }
+            }
+        }
+    }
+    seen_wire.push(wire_name.clone())
+    if alias is .Some(a) {
+        seen_wire.push(a.clone())
+    }
+    (wire_name, alias)
+}
+
+priv fn refuse_default_conflicts(
+    loc: str, carrier: FieldCarrier, target_kind: TargetKind, has_default_attr: bool, has_init: bool, omit_empty: bool,
+) fails { std.meta.Refused } {
+    if has_default_attr && has_init {
+        fail std.meta.Refused { field: loc.clone(), reason: "cannot combine `default` attribute with a declared field initializer" }
+    }
+    if carrier == .FieldPatch && (has_default_attr || has_init || omit_empty) {
+        fail std.meta.Refused { field: loc.clone(), reason: "`std.FieldPatch<T>` fields cannot use `default`, initializers, or `omit_empty`" }
+    }
+    if omit_empty {
+        if has_default_attr || has_init {
+            fail std.meta.Refused { field: loc.clone(), reason: "cannot combine `omit_empty` with `default` or an initializer" }
+        }
+        let omit_ok = carrier == .Option || target_kind == .Str || target_kind == .Vec || target_kind == .Map
+        if !omit_ok {
+            fail std.meta.Refused { field: loc.clone(), reason: "`omit_empty` is only supported on Option, str, Vec, or Map fields" }
+        }
+    }
+}
+
+priv fn parse_field_list(
+    s: std.meta.Schema,
+    fields: Vec<std.meta.Field>,
+    rename_all: str,
+    first_slot: u64,
+    allow_patch: bool,
+    tag_name: Option<str>,
+) -> (Vec<ParsedField>, bool) fails { std.meta.Refused } {
+    let out: Vec<ParsedField> = []
+    let seen_wire: Vec<str> = []
+    let has_patch = false
+
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let loc = f.name
+
+        refuse_header_keys(f)?
+
+        let (carrier, unwrapped_ty) = unwrap_field_carrier(s, f.ty, allow_patch, loc)?
+        if carrier == .FieldPatch {
+            has_patch = true
+        }
+        let (target_kind, _ord) = classify_unwrapped_ty(s, unwrapped_ty, loc)?
+
+        let (wire_name, alias) = parse_wire_names(f, rename_all, tag_name, mut seen_wire)?
+
+        let has_default_attr = attr_bool(f.attrs, "default", loc)? ?? false
+        let omit_empty = attr_bool(f.attrs, "omit_empty", loc)? ?? false
+        let has_init = !(f.default is .Required)
+
+        refuse_default_conflicts(loc, carrier, target_kind, has_default_attr, has_init, omit_empty)?
+
+        let metadata = parse_metadata(f.attrs, f.doc, loc)?
+        let (check_fn, check_message) = parse_check_and_msg(f.attrs, loc)?
+
+        let item = item_target(s, unwrapped_ty, target_kind, loc)?
+        out.push(move ParsedField {
+            slot: first_slot + i,
+            name: f.name.clone(),
+            wire_name: wire_name,
+            alias: alias,
+            ty: f.ty,
+            unwrapped_ty: unwrapped_ty,
+            carrier: carrier,
+            target_kind: target_kind,
+            item,
+            custom: field_custom_type(s, unwrapped_ty, target_kind, item, loc)?,
+            has_default_attr: has_default_attr,
+            default_kind: f.default.clone(),
+            omit_empty: omit_empty,
+            metadata: metadata,
+            check_fn: check_fn,
+            check_message: check_message,
+        })
+    }
+    (out, has_patch)
+}
+
+priv fn def_is_transparent(s: std.meta.Schema, def: std.meta.Def) -> bool {
+    let attrs = std.meta.def_attrs(s, def)
+    for i in 0..attrs.len() {
+        if attrs[i].key == "transparent" {
+            if attrs[i].value is .Bool { value } {
+                return value
+            }
+        }
+    }
+    false
+}
+
+// The only field of a `transparent` struct. `rename_all` and `deny_unknown_fields` have no meaning there.
+priv fn parse_transparent_field(
+    s: std.meta.Schema, fields: Vec<std.meta.Field>, rename_all: str, deny_unknown_fields: bool, format: Option<str>, has_check: bool,
+) -> ParsedField fails { std.meta.Refused } {
+    if fields.len() != 1 {
+        fail std.meta.Refused { field: "", reason: "`transparent` requires a single-field struct" }
+    }
+    if rename_all != "" || deny_unknown_fields {
+        fail std.meta.Refused { field: "", reason: "`transparent` cannot be combined with `rename_all` or `deny_unknown_fields`" }
+    }
+    let f0 = fields[0]
+    let (c0, unwrapped0) = unwrap_field_carrier(s, f0.ty, true, f0.name)?
+    if c0 != .Plain {
+        fail std.meta.Refused { field: f0.name.clone(), reason: "`transparent` cannot wrap `Option<T>` or `std.FieldPatch<T>`" }
+    }
+    let (kind0, _ord) = classify_unwrapped_ty(s, unwrapped0, f0.name)?
+    if kind0 == .Named {
+        if s.types[unwrapped0.id] is .Named { def, .. } {
+            if def_is_transparent(s, def) {
+                fail std.meta.Refused { field: f0.name.clone(), reason: "`transparent` cannot wrap another user-defined `transparent` wrapper" }
+            }
+        }
+    }
+    if format is .Some(fmt_name) {
+        match kind0 {
+            .Str => {
+                if !is_valid_custom_format(fmt_name) {
+                    fail std.meta.Refused { field: "", reason: "invalid or reserved custom `format` name `${fmt_name}`" }
+                }
+                if !has_check {
+                    fail std.meta.Refused { field: "", reason: "custom `format` requires a header `check` function" }
+                }
+            }
+            .BuiltinFormat { .. } => {
+                fail std.meta.Refused { field: "", reason: "cannot override `format` on a transparent wrapper around a built-in format" }
+            }
+            _ => {
+                fail std.meta.Refused { field: "", reason: "custom `format` is only allowed on a transparent struct wrapping `str`" }
+            }
+        }
+    }
+    if f0.attrs.len() > 0 {
+        fail std.meta.Refused { field: f0.name.clone(), reason: "put `@shape.Schema` options on the transparent type, not on its inner field" }
+    }
+    let item0 = item_target(s, unwrapped0, kind0, f0.name)?
+    ParsedField {
+        slot: 0,
+        name: f0.name.clone(),
+        wire_name: f0.name.clone(),
+        alias: .None,
+        ty: f0.ty,
+        unwrapped_ty: unwrapped0,
+        carrier: .Plain,
+        target_kind: kind0,
+        item: item0,
+        custom: field_custom_type(s, unwrapped0, kind0, item0, f0.name)?,
+        has_default_attr: false,
+        default_kind: f0.default.clone(),
+        omit_empty: false,
+        metadata: Metadata {},
+        check_fn: .None,
+        check_message: .None,
+    }
+}
+
+priv fn parse_variant(
+    s: std.meta.Schema, v: std.meta.Variant, index: u64, first_slot: u64, rename_all: str, tag: Option<str>, mut seen_vnames: Vec<str>,
+) -> ParsedVariant fails { std.meta.Refused } {
+    if v.positional {
+        fail std.meta.Refused { field: v.name.clone(), reason: "positional tuple enum variants are not supported in v1" }
+    }
+    if attr_fn(v.attrs, "check", v.name)?.is_some() || attr_str(v.attrs, "message", v.name)?.is_some() {
+        fail std.meta.Refused { field: v.name.clone(), reason: "`check` and `message` are not supported on an enum variant; put them on a field or on the enum" }
+    }
+    if attr_str(v.attrs, "format", v.name)?.is_some() {
+        fail std.meta.Refused { field: v.name.clone(), reason: "`format` is only allowed on a transparent wrapper type header, not on an enum variant" }
+    }
+    // The JSON deriver would rename the variant, but the description would not.
+    if attr_str(v.attrs, "rename_all", v.name)?.is_some() {
+        fail std.meta.Refused { field: v.name.clone(), reason: "put `rename_all` on the enum, or `rename` on the variant" }
+    }
+    let vwire = match attr_str(v.attrs, "rename", v.name)? {
+        .Some(r) => {
+            if r.len() == 0 {
+                fail std.meta.Refused { field: v.name.clone(), reason: "`rename` must be nonempty" }
+            }
+            r
+        }
+        .None => apply_rename_all(v.name, rename_all)?,
+    }
+    for k in 0..seen_vnames.len() {
+        if seen_vnames[k] == vwire {
+            fail std.meta.Refused { field: v.name.clone(), reason: "duplicate variant wire name `${vwire}`" }
+        }
+    }
+    seen_vnames.push(vwire.clone())
+
+    // Refuse direct self-recursion in internally tagged enums
+    if tag.is_some() {
+        for j in 0..v.fields.len() {
+            if field_mentions_def(s, v.fields[j].ty, s.target) {
+                fail std.meta.Refused { field: v.fields[j].name.clone(), reason: "recursive internally tagged enums are not supported in v1" }
+            }
+        }
+    }
+
+    let (vfields, _hp) = parse_field_list(s, v.fields, "", first_slot, false, tag)?
+    let vmeta = parse_metadata(v.attrs, v.doc, v.name)?
+    ParsedVariant {
+        index,
+        name: v.name.clone(),
+        wire_name: vwire,
+        fields: vfields,
+        metadata: vmeta,
+    }
+}
+
+/// Parse and statically validate all header, field, and variant attributes for `s`.
+priv fn parse_target(s: std.meta.Schema) -> ParsedTarget fails { std.meta.Refused } {
+    let info = s.defs[s.target.id]
+    if info.type_args.len() > 0 && info.generic_path == "" {
+        fail std.meta.Refused { field: "", reason: "open generic model declarations are not supported in v1" }
+    }
+    let hattrs = std.meta.def_attrs(s, s.target)
+
+    let transparent = attr_bool(hattrs, "transparent", "")? ?? false
+    let rename_all = attr_str(hattrs, "rename_all", "")? ?? ""
+    if rename_all != "" {
+        let _ok = apply_rename_all("test_name", rename_all)?
+    }
+    let tag = attr_str(hattrs, "tag", "")?
+    if tag is .Some(t) {
+        if t.len() == 0 {
+            fail std.meta.Refused { field: "", reason: "`tag` must be nonempty" }
+        }
+    }
+    let deny_unknown_fields = attr_bool(hattrs, "deny_unknown_fields", "")? ?? false
+    let format = attr_str(hattrs, "format", "")?
+    let metadata = parse_metadata(hattrs, info.doc, "")?
+    let (check_fn, check_message) = parse_check_and_msg(hattrs, "")?
+
+    let header = ParsedHeader {
+        transparent, rename_all, tag, deny_unknown_fields, format, metadata, check_fn, check_message, has_patch_field: false,
+    }
+
+    match info.shape {
+        .Struct { linear, fields } => {
+            if linear {
+                fail std.meta.Refused { field: "", reason: "linear structs are not supported" }
+            }
+            if header.tag.is_some() {
+                fail std.meta.Refused { field: "", reason: "`tag` is only valid on enums" }
+            }
+            if transparent {
+                let field = parse_transparent_field(s, fields, header.rename_all, deny_unknown_fields, header.format, header.check_fn.is_some())?
+                return ParsedTarget { header, fields: [field], variants: [] }
+            }
+
+            // Regular multi-field or zero-field record
+            if header.format.is_some() {
+                fail std.meta.Refused { field: "", reason: "`format` is only allowed on a `transparent` wrapper around `str`" }
+            }
+            let (pfields, has_patch) = parse_field_list(s, fields, header.rename_all, 0, true, .None)?
+            header.has_patch_field = has_patch
+            ParsedTarget { header, fields: pfields, variants: [] }
+        }
+        .Enum { linear, variants } => {
+            if linear {
+                fail std.meta.Refused { field: "", reason: "linear enums are not supported" }
+            }
+            if transparent {
+                fail std.meta.Refused { field: "", reason: "`transparent` is only valid on single-field structs" }
+            }
+            if header.format.is_some() {
+                fail std.meta.Refused { field: "", reason: "`format` is not allowed on enums" }
+            }
+            let pvariants: Vec<ParsedVariant> = []
+            let seen_vnames: Vec<str> = []
+            let next_slot: u64 = 0
+            for i in 0..variants.len() {
+                pvariants.push(parse_variant(s, variants[i], i, next_slot, header.rename_all, header.tag, mut seen_vnames)?)
+                next_slot += variants[i].fields.len()
+            }
+            ParsedTarget { header, fields: [], variants: pvariants }
+        }
+        _ => fail std.meta.Refused { field: "", reason: "derive target must be a concrete struct or enum" },
+    }
+}
+
+// --- Field types ---
+
+// What a field holds: the carrier around it, its kind, and the items of a collection.
+
+priv fn named_path_and_args(s: std.meta.Schema, def: std.meta.Def, args: Vec<std.meta.Ty>) -> (str, Vec<std.meta.Ty>) {
+    let info = s.defs[def.id]
+    if info.generic_path != "" {
+        let a = if args.len() > 0 { args.clone() } else { info.type_args.clone() }
+        (info.generic_path.clone(), a)
+    } else {
+        (info.path.clone(), args.clone())
+    }
+}
+
+priv fn is_carrier_path(p: str) -> FieldCarrier {
+    if p == "std.Option" || p == "Option" {
+        .Option
+    } else if p == "std.FieldPatch" || p == "FieldPatch" {
+        .FieldPatch
+    } else {
+        .Plain
+    }
+}
+
+priv fn is_ord_element_ty(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    match s.types[ty.id] {
+        .Bool => true,
+        .Str => true,
+        .Scalar { kind } => match kind {
+            .I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 | .U64 => true,
+            _ => false,
+        },
+        .Named { def, .. } => {
+            let info = s.defs[def.id]
+            builtin_format_id(info.path).is_some()
+        }
+        _ => false,
+    }
+}
+
+priv fn classify_unwrapped_ty(
+    s: std.meta.Schema,
+    ty: std.meta.Ty,
+    loc: str,
+) -> (TargetKind, bool) fails { std.meta.Refused } {
+    match s.types[ty.id] {
+        .Bool => (.Bool, false),
+        .Str => (.Str, false),
+        .Scalar { kind } => match kind {
+            .I8 => (.Int { signed: true, bits: 8 }, false),
+            .I16 => (.Int { signed: true, bits: 16 }, false),
+            .I32 => (.Int { signed: true, bits: 32 }, false),
+            .I64 => (.Int { signed: true, bits: 64 }, false),
+            .U8 => (.Int { signed: false, bits: 8 }, false),
+            .U16 => (.Int { signed: false, bits: 16 }, false),
+            .U32 => (.Int { signed: false, bits: 32 }, false),
+            .U64 => (.Int { signed: false, bits: 64 }, false),
+            .F32 => (.Float { bits: 32 }, false),
+            .F64 => (.Float { bits: 64 }, false),
+            _ => fail std.meta.Refused { field: loc.clone(), reason: "unsupported scalar type" },
+        },
+        .Named { def, args } => {
+            let (p, targs) = named_path_and_args(s, def, args)
+            if p == "std.Box" || p == "Box" {
+                fail std.meta.Refused { field: loc.clone(), reason: "`Box<T>` is not supported in v1; use `Vec<T>` for recursive models" }
+            }
+            if p == "std.FieldPatch" || p == "FieldPatch" {
+                fail std.meta.Refused { field: loc.clone(), reason: "`std.FieldPatch<T>` is only allowed directly on struct record fields" }
+            }
+            if p == "std.Option" || p == "Option" {
+                fail std.meta.Refused { field: loc.clone(), reason: "nested null carriers (`Option<Option<T>>`, `FieldPatch<Option<T>>`, etc.) are not allowed" }
+            }
+            if p == "std.Vec" || p == "Vec" {
+                if targs.len() != 1 {
+                    fail std.meta.Refused { field: loc.clone(), reason: "`Vec` must have 1 type argument" }
+                }
+                // Recursively check inner element for forbidden FieldPatch / Box / Set
+                let _inner = check_container_elem_ty(s, targs[0], loc)?
+                let ord_elem = is_ord_element_ty(s, targs[0])
+                return (.Vec, ord_elem)
+            }
+            if p == "std.Map" || p == "Map" {
+                if targs.len() != 2 {
+                    fail std.meta.Refused { field: loc.clone(), reason: "`Map` must have 2 type arguments" }
+                }
+                match s.types[targs[0].id] {
+                    .Str => {}
+                    _ => fail std.meta.Refused { field: loc.clone(), reason: "only `Map<str, T>` is supported" },
+                }
+                let _inner = check_container_elem_ty(s, targs[1], loc)?
+                return (.Map, false)
+            }
+            if p == "std.Set" || p == "Set" {
+                fail std.meta.Refused { field: loc.clone(), reason: "`Set<T>` is not supported; use `Vec<T>` with `@shape.List(unique_items: true)`" }
+            }
+            if builtin_format_id(p) is .Some(fid) {
+                return (.BuiltinFormat { id: fid }, false)
+            }
+            if custom_type_of(s, ty, loc)?.is_some() {
+                return (.Custom, false)
+            }
+            (.Named, false)
+        }
+        .Param { .. } => {
+            fail std.meta.Refused { field: loc.clone(), reason: "open generic model declarations are not supported in v1" }
+        }
+        _ => fail std.meta.Refused { field: loc.clone(), reason: "unsupported field type" },
+    }
+}
+
+priv fn check_container_elem_ty(
+    s: std.meta.Schema,
+    ty: std.meta.Ty,
+    loc: str,
+) -> TargetKind fails { std.meta.Refused } {
+    match s.types[ty.id] {
+        .Named { def, args } => {
+            let (p, targs) = named_path_and_args(s, def, args)
+            if p == "std.Option" || p == "Option" {
+                if targs.len() != 1 {
+                    fail std.meta.Refused { field: loc.clone(), reason: "`Option` must have 1 type argument" }
+                }
+                let (k, _ord) = classify_unwrapped_ty(s, targs[0], loc)?
+                return k
+            }
+            let (k, _ord) = classify_unwrapped_ty(s, ty, loc)?
+            k
+        }
+        _ => {
+            let (k, _ord) = classify_unwrapped_ty(s, ty, loc)?
+            k
+        }
+    }
+}
+
+// `ty` is the collection itself, without the `Option` or `std.FieldPatch` around it.
+priv fn item_target(
+    s: std.meta.Schema,
+    ty: std.meta.Ty,
+    kind: TargetKind,
+    loc: str,
+) -> Option<ItemTarget> fails { std.meta.Refused } {
+    if kind != .Vec && kind != .Map { return .None }
+    let .Named { def, args } = s.types[ty.id] else { return .None }
+    let (_path, targs) = named_path_and_args(s, def, args)
+    let (carrier, inner) = unwrap_field_carrier(s, targs[targs.len() - 1], false, loc)?
+    let (item_kind, _ord) = classify_unwrapped_ty(s, inner, loc)?
+    .Some(ItemTarget { carrier, kind: item_kind, ty: inner })
+}
+
+priv fn unwrap_field_carrier(
+    s: std.meta.Schema,
+    ty: std.meta.Ty,
+    allow_patch: bool,
+    loc: str,
+) -> (FieldCarrier, std.meta.Ty) fails { std.meta.Refused } {
+    match s.types[ty.id] {
+        .Named { def, args } => {
+            let (p, targs) = named_path_and_args(s, def, args)
+            let c = is_carrier_path(p)
+            if c == .Option {
+                if targs.len() != 1 {
+                    fail std.meta.Refused { field: loc.clone(), reason: "`Option` must have 1 type argument" }
+                }
+                return (.Option, targs[0])
+            }
+            if c == .FieldPatch {
+                if !allow_patch {
+                    fail std.meta.Refused { field: loc.clone(), reason: "`std.FieldPatch<T>` is only allowed directly on struct record fields" }
+                }
+                if targs.len() != 1 {
+                    fail std.meta.Refused { field: loc.clone(), reason: "`FieldPatch` must have 1 type argument" }
+                }
+                return (.FieldPatch, targs[0])
+            }
+            (.Plain, ty)
+        }
+        _ => (.Plain, ty),
+    }
+}
+
+priv fn field_mentions_def(s: std.meta.Schema, ty: std.meta.Ty, target: std.meta.Def) -> bool {
+    match s.types[ty.id] {
+        .Named { def, args } => {
+            if def.id == target.id {
+                return true
+            }
+            for i in 0..args.len() {
+                if field_mentions_def(s, args[i], target) {
+                    return true
+                }
+            }
+            let info = s.defs[def.id]
+            for i in 0..info.type_args.len() {
+                if field_mentions_def(s, info.type_args[i], target) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+// --- Forwarded attributes and limits ---
+
+priv fn is_json_wire_key(k: str) -> bool {
+    k == "omit_empty" || k == "rename" || k == "alias" || k == "rename_all" ||
+    k == "default" || k == "transparent" || k == "tag" || k == "deny_unknown_fields"
+}
+
+/// Keep only `std.json.Attrs`-compatible keys before forwarding to `std.meta.derive_json`.
+priv fn filter_json_attrs(attrs: Vec<std.meta.AttrArg>) -> Vec<std.meta.AttrArg> {
+    let out: Vec<std.meta.AttrArg> = []
+    for i in 0..attrs.len() {
+        if is_json_wire_key(attrs[i].key) {
+            out.push(attrs[i].clone())
+        }
+    }
+    out
+}
+
+priv fn attr_bool(attrs: Vec<std.meta.AttrArg>, key: str, loc: str) -> Option<bool> fails { std.meta.Refused } {
+    let .Some(v) = std.meta.attr(attrs, key)? else {
+        return .None
+    }
+    match v {
+        .Bool { value } => .Some(value),
+        _ => fail std.meta.Refused { field: loc.clone(), reason: "attribute `${key}` expects a bool" },
+    }
+}
+
+priv fn attr_int(attrs: Vec<std.meta.AttrArg>, key: str, loc: str) -> Option<i64> fails { std.meta.Refused } {
+    let .Some(v) = std.meta.attr(attrs, key)? else {
+        return .None
+    }
+    match v {
+        .Int { value } => .Some(value),
+        _ => fail std.meta.Refused { field: loc.clone(), reason: "attribute `${key}` expects an integer" },
+    }
+}
+
+priv fn attr_str(attrs: Vec<std.meta.AttrArg>, key: str, loc: str) -> Option<str> fails { std.meta.Refused } {
+    let .Some(v) = std.meta.attr(attrs, key)? else {
+        return .None
+    }
+    match v {
+        .Str { value } => .Some(value),
+        _ => fail std.meta.Refused { field: loc.clone(), reason: "attribute `${key}` expects a string" },
+    }
+}
+
+priv fn attr_fn(attrs: Vec<std.meta.AttrArg>, key: str, loc: str) -> Option<std.meta.Def> fails { std.meta.Refused } {
+    let .Some(v) = std.meta.attr(attrs, key)? else {
+        return .None
+    }
+    match v {
+        .Fn { def } => .Some(def),
+        _ => fail std.meta.Refused { field: loc.clone(), reason: "attribute `${key}` expects a function" },
+    }
+}
+
+/// The four rule annotations. Each one fits a single family of field types.
+@derive(Copy, Eq, Show)
+priv enum RuleKind {
+    Str,
+    Number,
+    Decimal,
+    List,
+}
+
+priv struct TextBounds {
+    min_len: Option<u64> = .None
+    max_len: Option<u64> = .None
+    starts_with: Option<str> = .None
+    ends_with: Option<str> = .None
+}
+
+@derive(Copy)
+priv struct ListBounds {
+    min_items: Option<u64> = .None
+    max_items: Option<u64> = .None
+    unique_items: bool = false
+    // The items have an order, which finds duplicates faster.
+    unique_items_ord: bool = false
+}
+
+/// Rules read from one annotated field. Only the part for its kind of field is set.
+priv struct ParsedBounds {
+    num: NumBounds = NumBounds {}
+    text: TextBounds = TextBounds {}
+    list: ListBounds = ListBounds {}
+}
+
+priv fn rule_name(rule: RuleKind) -> str {
+    match rule {
+        .Str => "@shape.Str",
+        .Number => "@shape.Number",
+        .Decimal => "@shape.Decimal",
+        .List => "@shape.List",
+    }
+}
+
+priv fn rule_purpose(rule: RuleKind) -> str {
+    match rule {
+        .Str => "text fields",
+        .Number | .Decimal => "number fields",
+        .List => "Vec and Map fields",
+    }
+}
+
+priv fn rule_fits(rule: RuleKind, kind: TargetKind) -> bool {
+    match kind {
+        .Str | .BuiltinFormat { .. } => rule == .Str,
+        .Int { .. } | .Float { .. } => rule == .Number || rule == .Decimal,
+        .Vec | .Map => rule == .List,
+        .Bool | .Custom | .Named => false,
+    }
+}
+
+priv fn is_rule_option(rule: RuleKind, key: str) -> bool {
+    match rule {
+        .Str => key == "min_len" || key == "max_len" || key == "starts_with" || key == "ends_with",
+        .Number | .Decimal => key == "min" || key == "gt" || key == "max" || key == "lt" || key == "multiple_of",
+        .List => key == "min_items" || key == "max_items" || key == "unique_items",
+    }
+}
+
+/// Read and check the options of one annotation on a field of type `kind`.
+priv fn parse_rule(
+    rule: RuleKind,
+    attrs: Vec<std.meta.AttrArg>,
+    kind: TargetKind,
+    vec_elem_ord: bool,
+    loc: str,
+) -> ParsedBounds fails { std.meta.Refused } {
+    let name = rule_name(rule)
+    if !rule_fits(rule, kind) {
+        let hint = match kind {
+            .Named => "; put the rule on the field inside that type",
+            .Custom => "; a third-party type is checked by its own annotation",
+            _ => "",
+        }
+        fail std.meta.Refused { field: loc.clone(), reason: "${name} is only for ${rule_purpose(rule)}${hint}" }
+    }
+    // The compiler also accepts the trait's function names as keys. They mean nothing here.
+    for arg in attrs {
+        if !is_rule_option(rule, arg.key) {
+            fail std.meta.Refused { field: loc.clone(), reason: "${name} has no option `${arg.key}`" }
+        }
+    }
+    match rule {
+        .Str => parse_text_rule(attrs, kind, loc)?,
+        .Number | .Decimal => parse_number_rule(rule, attrs, kind, loc)?,
+        .List => parse_list_rule(attrs, kind, vec_elem_ord, loc)?,
+    }
+}
+
+priv fn parse_num_bound(
+    rule: RuleKind,
+    attrs: Vec<std.meta.AttrArg>,
+    key: str,
+    loc: str,
+) -> Option<DecimalValue> fails { std.meta.Refused } {
+    if rule == .Number {
+        let .Some(v) = attr_int(attrs, key, loc)? else { return .None }
+        return .Some(decimal_from_i64(v))
+    }
+    let .Some(text) = attr_str(attrs, key, loc)? else { return .None }
+    let d = shape.internal.parse_exact_decimal(text) catch {
+        shape.internal.NumError { message } => fail std.meta.Refused { field: loc.clone(), reason: "invalid `${key}`: ${message}" }
+    }
+    .Some(d)
+}
+
+priv fn parse_number_rule(
+    rule: RuleKind,
+    attrs: Vec<std.meta.AttrArg>,
+    kind: TargetKind,
+    loc: str,
+) -> ParsedBounds fails { std.meta.Refused } {
+    let num = NumBounds {
+        min: parse_num_bound(rule, attrs, "min", loc)?,
+        gt: parse_num_bound(rule, attrs, "gt", loc)?,
+        max: parse_num_bound(rule, attrs, "max", loc)?,
+        lt: parse_num_bound(rule, attrs, "lt", loc)?,
+        multiple_of: parse_num_bound(rule, attrs, "multiple_of", loc)?,
+    }
+    let target: NumKind = match kind {
+        .Int { signed, bits } => if signed { .Signed { bits } } else { .Unsigned { bits } },
+        .Float { bits } => .Float { bits },
+        _ => fail std.meta.Refused { field: loc.clone(), reason: "expected a number field" },
+    }
+    validate_num_bounds(num, target) catch {
+        shape.internal.NumError { message } => fail std.meta.Refused { field: loc.clone(), reason: message }
+    }
+    ParsedBounds { num }
+}
+
+priv fn parse_count(attrs: Vec<std.meta.AttrArg>, key: str, loc: str) -> Option<u64> fails { std.meta.Refused } {
+    let .Some(v) = attr_int(attrs, key, loc)? else { return .None }
+    if v < 0 {
+        fail std.meta.Refused { field: loc.clone(), reason: "`${key}` must be non-negative" }
+    }
+    .Some(v.to_u64())
+}
+
+priv fn check_count_order(lo: Option<u64>, hi: Option<u64>, lo_key: str, hi_key: str, loc: str) fails { std.meta.Refused } {
+    let .Some(a) = lo else { return }
+    let .Some(b) = hi else { return }
+    if a > b {
+        fail std.meta.Refused { field: loc.clone(), reason: "`${lo_key}` cannot exceed `${hi_key}`" }
+    }
+}
+
+priv fn parse_affix(attrs: Vec<std.meta.AttrArg>, key: str, loc: str) -> Option<str> fails { std.meta.Refused } {
+    let .Some(text) = attr_str(attrs, key, loc)? else { return .None }
+    if text.len() == 0 {
+        fail std.meta.Refused { field: loc.clone(), reason: "`${key}` must be nonempty" }
+    }
+    .Some(text)
+}
+
+priv fn parse_text_rule(attrs: Vec<std.meta.AttrArg>, kind: TargetKind, loc: str) -> ParsedBounds fails { std.meta.Refused } {
+    let min_len = parse_count(attrs, "min_len", loc)?
+    let max_len = parse_count(attrs, "max_len", loc)?
+    check_count_order(min_len, max_len, "min_len", "max_len", loc)?
+    let text = TextBounds {
+        min_len,
+        max_len,
+        starts_with: parse_affix(attrs, "starts_with", loc)?,
+        ends_with: parse_affix(attrs, "ends_with", loc)?,
+    }
+    refuse_empty_text_rule(text, kind, loc)?
+    ParsedBounds { text }
+}
+
+priv fn parse_list_rule(
+    attrs: Vec<std.meta.AttrArg>,
+    kind: TargetKind,
+    vec_elem_ord: bool,
+    loc: str,
+) -> ParsedBounds fails { std.meta.Refused } {
+    let min_items = parse_count(attrs, "min_items", loc)?
+    let max_items = parse_count(attrs, "max_items", loc)?
+    check_count_order(min_items, max_items, "min_items", "max_items", loc)?
+    let unique = attr_bool(attrs, "unique_items", loc)?
+    if kind == .Map && unique.is_some() {
+        fail std.meta.Refused { field: loc.clone(), reason: "`unique_items` is only for Vec fields" }
+    }
+    let unique_items = unique ?? false
+    ParsedBounds {
+        list: ListBounds { min_items, max_items, unique_items, unique_items_ord: unique_items && vec_elem_ord },
+    }
+}
+
+// --- Names in JSON ---
+
+/// Custom format name rule: `^[a-z][a-z0-9.-]*$`, excluding the built-in names.
+priv fn is_valid_custom_format(name: str) -> bool {
+    let n = name.len()
+    if n == 0 {
+        return false
+    }
+    if builtin_format_named(name).is_some() {
+        return false
+    }
+    let first = name.byte(0)
+    if first < 0x61 || first > 0x7a {
+        return false
+    }
+    for i in 1..n {
+        let b = name.byte(i)
+        let ok = (b >= 0x61 && b <= 0x7a) ||
+            (b >= 0x30 && b <= 0x39) ||
+            b == 0x2e || b == 0x2d
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn split_ident_words(name: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let n = name.len()
+    let i: u64 = 0
+    while i < n {
+        let b = name.byte(i)
+        if b == 0x5f || b == 0x2d { // '_' or '-'
+            if cur.len() > 0 {
+                let w = cur.to_str() catch {
+                    std.Malformed { .. } => "w"
+                }
+                words.push(move w)
+                cur.clear()
+            }
+            i += 1
+            continue
+        }
+        let is_upper = b >= 0x41 && b <= 0x5a
+        if is_upper && cur.len() > 0 {
+            let prev = name.byte(i - 1)
+            let prev_lower = prev >= 0x61 && prev <= 0x7a
+            let prev_digit = prev >= 0x30 && prev <= 0x39
+            let next_lower = (i + 1 < n) && (name.byte(i + 1) >= 0x61 && name.byte(i + 1) <= 0x7a)
+            if prev_lower || prev_digit || next_lower {
+                let w = cur.to_str() catch {
+                    std.Malformed { .. } => "w"
+                }
+                words.push(move w)
+                cur.clear()
+            }
+        }
+        cur.push_byte(b)
+        i += 1
+    }
+    if cur.len() > 0 {
+        let w = cur.to_str() catch {
+            std.Malformed { .. } => "w"
+        }
+        words.push(move w)
+    }
+    words
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 0x41 && b <= 0x5a { b + 32 } else { b }
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 0x61 && b <= 0x7a { b - 32 } else { b }
+}
+
+priv fn push_lower(mut out: std.bytes.Bytes, w: str) {
+    for i in 0..w.len() {
+        out.push_byte(ascii_lower_byte(w.byte(i)))
+    }
+}
+
+priv fn push_upper(mut out: std.bytes.Bytes, w: str) {
+    for i in 0..w.len() {
+        out.push_byte(ascii_upper_byte(w.byte(i)))
+    }
+}
+
+priv fn push_capitalized(mut out: std.bytes.Bytes, w: str) {
+    for i in 0..w.len() {
+        let b = w.byte(i)
+        if i == 0 {
+            out.push_byte(ascii_upper_byte(b))
+        } else {
+            out.push_byte(ascii_lower_byte(b))
+        }
+    }
+}
+
+/// Apply `std.json.Attrs` case-renaming styles (`snake_case`, `camelCase`, `kebab-case`,
+/// `lowercase`, `UPPERCASE`, `PascalCase`, `SCREAMING_SNAKE_CASE`).
+priv fn apply_rename_all(name: str, style: str) -> str fails { std.meta.Refused } {
+    if style == "" {
+        return name.clone()
+    }
+    let words = split_ident_words(name)
+    let out = std.bytes.Bytes.new()
+    if style == "snake_case" {
+        for i in 0..words.len() {
+            if i > 0 { out.push_byte(0x5f) }
+            push_lower(mut out, words[i])
+        }
+    } else if style == "SCREAMING_SNAKE_CASE" {
+        for i in 0..words.len() {
+            if i > 0 { out.push_byte(0x5f) }
+            push_upper(mut out, words[i])
+        }
+    } else if style == "kebab-case" {
+        for i in 0..words.len() {
+            if i > 0 { out.push_byte(0x2d) }
+            push_lower(mut out, words[i])
+        }
+    } else if style == "camelCase" {
+        for i in 0..words.len() {
+            if i == 0 {
+                push_lower(mut out, words[i])
+            } else {
+                push_capitalized(mut out, words[i])
+            }
+        }
+    } else if style == "PascalCase" {
+        for i in 0..words.len() {
+            push_capitalized(mut out, words[i])
+        }
+    } else if style == "lowercase" {
+        for i in 0..words.len() {
+            push_lower(mut out, words[i])
+        }
+    } else if style == "UPPERCASE" {
+        for i in 0..words.len() {
+            push_upper(mut out, words[i])
+        }
+    } else {
+        fail std.meta.Refused {
+            field: "",
+            reason: "unsupported rename_all style: ${style}",
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => name.clone()
+    }
+}

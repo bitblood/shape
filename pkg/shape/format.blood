@@ -1,0 +1,709 @@
+namespace shape
+
+// --- The built-in formats ---
+
+// The built-in text formats, in one place. A position in `BUILTIN_FORMATS` is the format's id,
+// which derives keep in `TargetKind.BuiltinFormat`. To add a format, add a line here, its type in
+// "Format types" below, its check in `passes_builtin_format` and its length in `format_length`. The test
+// "every built-in format is known everywhere" fails until all of them agree.
+
+priv struct BuiltinFormat {
+    // The Blood type `shape.<type_name>`, which is also the id of its definition.
+    type_name: str
+    // The JSON Schema `format`.
+    name: str
+    message: str
+}
+
+priv const BUILTIN_FORMATS: [BuiltinFormat; 8] = [
+    BuiltinFormat { type_name: "Email", name: "email", message: "Must be a valid email address" },
+    BuiltinFormat { type_name: "Uuid", name: "uuid", message: "Must be a valid UUID" },
+    BuiltinFormat { type_name: "Uri", name: "uri", message: "Must be a valid URI" },
+    BuiltinFormat { type_name: "Date", name: "date", message: "Must be a valid date in YYYY-MM-DD format" },
+    BuiltinFormat { type_name: "DateTime", name: "date-time", message: "Must be a valid date and time with a time zone" },
+    BuiltinFormat { type_name: "Ipv4", name: "ipv4", message: "Must be a valid IPv4 address" },
+    BuiltinFormat { type_name: "Ipv6", name: "ipv6", message: "Must be a valid IPv6 address" },
+    BuiltinFormat { type_name: "Hostname", name: "hostname", message: "Must be a valid hostname" },
+]
+
+/// The id of the built-in format whose Blood type has this full path.
+priv fn builtin_format_id(path: str) -> Option<u8> {
+    // Derives ask this for every named type, so leave early for the types of other packages.
+    if !path.starts_with("shape.") { return .None }
+    let type_name: view str = path[6..path.len()]
+    for i in 0..BUILTIN_FORMATS.len() {
+        if BUILTIN_FORMATS[i].type_name == type_name { return .Some(i.to_u8()) }
+    }
+    .None
+}
+
+priv fn builtin_format_named(name: str) -> Option<u8> {
+    for i in 0..BUILTIN_FORMATS.len() {
+        if BUILTIN_FORMATS[i].name == name { return .Some(i.to_u8()) }
+    }
+    .None
+}
+
+/// Whether Shape checks this JSON Schema `format`, such as `email`. Any other format is a label.
+pub fn is_builtin_format(name: str) -> bool { builtin_format_named(name).is_some() }
+
+priv fn builtin_format_name(id: u8) -> str {
+    if id.to_u64() < BUILTIN_FORMATS.len() { BUILTIN_FORMATS[id.to_u64()].name.clone() } else { "" }
+}
+
+priv fn passes_builtin_format(id: u8, s: str) -> bool {
+    match id {
+        0 => is_valid_email(s),
+        1 => is_valid_uuid(s),
+        2 => is_valid_uri(s),
+        3 => is_valid_date(s),
+        4 => is_valid_date_time(s),
+        5 => is_valid_ipv4(s),
+        6 => is_valid_ipv6(s),
+        7 => is_valid_hostname(s),
+        _ => true,
+    }
+}
+
+// The definition that every use of a built-in format refers to.
+priv fn builtin_format_schema(id: u8) -> TypeSchema {
+    let type_name = BUILTIN_FORMATS[id.to_u64()].type_name
+    TypeSchema {
+        id: "shape.$type_name",
+        name: type_name.clone(),
+        kind: .Value {
+            inner: .Str,
+            format: .Some(builtin_format_name(id)),
+            constraints: Constraints {},
+        },
+    }
+}
+
+// --- Format types ---
+
+priv fn describe_builtin_format(mut g: GraphBuilder, path: str) -> TypeRef {
+    if builtin_format_id(path) is .Some(id) {
+        if g.begin_type(path) { g.add_type(move builtin_format_schema(id)) }
+    }
+    .Named { id: path.clone() }
+}
+
+@derive(Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct Email {
+    pub value: str
+}
+
+impl Validate for Email {
+    fn validate_into(x: Email, mut ctx: Context) {
+        if !is_valid_email(x.value) {
+            ctx.record(.Format, format_message("email"))
+        }
+    }
+}
+
+impl Describe for Email {
+    fn describe_ref(mut g: GraphBuilder) -> TypeRef {
+        describe_builtin_format(mut g, "shape.Email")
+    }
+}
+
+@derive(Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct Uuid {
+    pub value: str
+}
+
+impl Validate for Uuid {
+    fn validate_into(x: Uuid, mut ctx: Context) {
+        if !is_valid_uuid(x.value) {
+            ctx.record(.Format, format_message("uuid"))
+        }
+    }
+}
+
+impl Describe for Uuid {
+    fn describe_ref(mut g: GraphBuilder) -> TypeRef {
+        describe_builtin_format(mut g, "shape.Uuid")
+    }
+}
+
+@derive(Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct Uri {
+    pub value: str
+}
+
+impl Validate for Uri {
+    fn validate_into(x: Uri, mut ctx: Context) {
+        if !is_valid_uri(x.value) {
+            ctx.record(.Format, format_message("uri"))
+        }
+    }
+}
+
+impl Describe for Uri {
+    fn describe_ref(mut g: GraphBuilder) -> TypeRef {
+        describe_builtin_format(mut g, "shape.Uri")
+    }
+}
+
+@derive(Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct Date {
+    pub value: str
+}
+
+impl Validate for Date {
+    fn validate_into(x: Date, mut ctx: Context) {
+        if !is_valid_date(x.value) {
+            ctx.record(.Format, format_message("date"))
+        }
+    }
+}
+
+impl Describe for Date {
+    fn describe_ref(mut g: GraphBuilder) -> TypeRef {
+        describe_builtin_format(mut g, "shape.Date")
+    }
+}
+
+@derive(Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct DateTime {
+    pub value: str
+}
+
+impl Validate for DateTime {
+    fn validate_into(x: DateTime, mut ctx: Context) {
+        if !is_valid_date_time(x.value) {
+            ctx.record(.Format, format_message("date-time"))
+        }
+    }
+}
+
+impl Describe for DateTime {
+    fn describe_ref(mut g: GraphBuilder) -> TypeRef {
+        describe_builtin_format(mut g, "shape.DateTime")
+    }
+}
+
+@derive(Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct Ipv4 {
+    pub value: str
+}
+
+impl Validate for Ipv4 {
+    fn validate_into(x: Ipv4, mut ctx: Context) {
+        if !is_valid_ipv4(x.value) {
+            ctx.record(.Format, format_message("ipv4"))
+        }
+    }
+}
+
+impl Describe for Ipv4 {
+    fn describe_ref(mut g: GraphBuilder) -> TypeRef {
+        describe_builtin_format(mut g, "shape.Ipv4")
+    }
+}
+
+@derive(Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct Ipv6 {
+    pub value: str
+}
+
+impl Validate for Ipv6 {
+    fn validate_into(x: Ipv6, mut ctx: Context) {
+        if !is_valid_ipv6(x.value) {
+            ctx.record(.Format, format_message("ipv6"))
+        }
+    }
+}
+
+impl Describe for Ipv6 {
+    fn describe_ref(mut g: GraphBuilder) -> TypeRef {
+        describe_builtin_format(mut g, "shape.Ipv6")
+    }
+}
+
+@derive(Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct Hostname {
+    pub value: str
+}
+
+impl Validate for Hostname {
+    fn validate_into(x: Hostname, mut ctx: Context) {
+        if !is_valid_hostname(x.value) {
+            ctx.record(.Format, format_message("hostname"))
+        }
+    }
+}
+
+impl Describe for Hostname {
+    fn describe_ref(mut g: GraphBuilder) -> TypeRef {
+        describe_builtin_format(mut g, "shape.Hostname")
+    }
+}
+
+// --- IP addresses and host names ---
+
+priv fn is_valid_ipv4_range(s: str, start: u64, end: u64) -> bool {
+    (try std.sys.Ipv4Addr.parse_bytes(s[start..end])).is_ok()
+}
+
+/// RFC 3986 dotted-quad IPv4 validator (0..=255, no leading zeros).
+pub fn is_valid_ipv4(s: str) -> bool {
+    is_valid_ipv4_range(s, 0, s.len())
+}
+
+priv fn is_valid_ipv6_range(s: str, start: u64, end: u64) -> bool {
+    (try std.sys.Ipv6Addr.parse_bytes(s[start..end])).is_ok()
+}
+
+/// RFC 4291 / 3986 IPv6 validator (at most one `::`, optional IPv4-mapped suffix, no zone ID or brackets).
+pub fn is_valid_ipv6(s: str) -> bool {
+    is_valid_ipv6_range(s, 0, s.len())
+}
+
+priv fn is_valid_hostname_range(s: str, start: u64, end: u64) -> bool {
+    let n = end - start
+    if n == 0 || n > 253 {
+        return false
+    }
+    let i = start
+    while i < end {
+        let label_start = i
+        while i < end && s.byte(i) != 0x2e {
+            let b = s.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != 0x2d {
+                return false
+            }
+            i += 1
+        }
+        let label_len = i - label_start
+        if label_len == 0 || label_len > 63 {
+            return false
+        }
+        if s.byte(label_start) == 0x2d || s.byte(i - 1) == 0x2d {
+            return false
+        }
+        if i < end {
+            // Reject trailing dot
+            i += 1
+            if i == end {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// RFC 1123 ASCII hostname validator (labels 1..=63, total <= 253, no leading/trailing hyphen or underscore).
+pub fn is_valid_hostname(s: str) -> bool {
+    is_valid_hostname_range(s, 0, s.len())
+}
+
+// --- Email, UUID and URI ---
+
+// Not `std.text.is_ascii_hexdigit`, which makes a UUID check cost almost twice as many instructions.
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66)
+}
+
+/// RFC 4122 / Draft 2020-12 36-char ASCII UUID validator (`8-4-4-4-12` hex).
+pub fn is_valid_uuid(s: str) -> bool {
+    if s.len() != 36 {
+        return false
+    }
+    for i in 0..36 {
+        let b = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != 0x2d {
+                return false
+            }
+        } else if !is_ascii_hex(b) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_email_atext(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) ||
+    b == 0x21 || b == 0x23 || b == 0x24 || b == 0x25 || b == 0x26 ||
+    b == 0x27 || b == 0x2a || b == 0x2b || b == 0x2d || b == 0x2f ||
+    b == 0x3d || b == 0x3f || b == 0x5e || b == 0x5f || b == 0x60 ||
+    b == 0x7b || b == 0x7c || b == 0x7d || b == 0x7e
+}
+
+priv fn is_valid_email_local(s: str, end: u64) -> bool {
+    if end == 0 || end > 64 {
+        return false
+    }
+    // Quoted-string local part: "..."
+    if s.byte(0) == 0x22 {
+        if end < 2 || s.byte(end - 1) != 0x22 {
+            return false
+        }
+        let i: u64 = 1
+        while i < end - 1 {
+            let b = s.byte(i)
+            if b == 0x5c { // '\'
+                i += 1
+                if i >= end - 1 {
+                    return false
+                }
+                let esc = s.byte(i)
+                if esc < 0x20 || esc > 0x7e {
+                    return false
+                }
+            } else if b == 0x22 || b < 0x20 || b > 0x7e {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    // Dot-atom local part
+    if s.byte(0) == 0x2e || s.byte(end - 1) == 0x2e {
+        return false
+    }
+    let prev_dot = false
+    for i in 0..end {
+        let b = s.byte(i)
+        if b == 0x2e {
+            if prev_dot {
+                return false
+            }
+            prev_dot = true
+        } else if is_email_atext(b) {
+            prev_dot = false
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_email_domain(s: str, start: u64, end: u64) -> bool {
+    if start >= end {
+        return false
+    }
+    // Address literal: [IPv4] or [IPv6:...]
+    if s.byte(start) == 0x5b { // '['
+        if end - start < 4 || s.byte(end - 1) != 0x5d {
+            return false
+        }
+        let inner_start = start + 1
+        let inner_end = end - 1
+        if inner_end - inner_start > 5 &&
+            (s.byte(inner_start) == 0x49 || s.byte(inner_start) == 0x69) &&
+            (s.byte(inner_start + 1) == 0x50 || s.byte(inner_start + 1) == 0x70) &&
+            (s.byte(inner_start + 2) == 0x76 || s.byte(inner_start + 2) == 0x56) &&
+            s.byte(inner_start + 3) == 0x36 &&
+            s.byte(inner_start + 4) == 0x3a {
+            return is_valid_ipv6_range(s, inner_start + 5, inner_end)
+        }
+        return is_valid_ipv4_range(s, inner_start, inner_end)
+    }
+    is_valid_hostname_range(s, start, end)
+}
+
+/// RFC 5321 ASCII mailbox validator (local <= 64, total <= 254, valid domain or address literal).
+pub fn is_valid_email(s: str) -> bool {
+    let n = s.len()
+    if n < 3 || n > 254 {
+        return false
+    }
+    // Reject control bytes and non-ASCII bytes upfront; locate the last '@'
+    let at_pos: u64 = n
+    for i in 0..n {
+        let b = s.byte(i)
+        if b < 0x20 || b >= 0x7f {
+            return false
+        }
+        if b == 0x40 { // '@'
+            at_pos = i
+        }
+    }
+    if at_pos == 0 || at_pos >= n - 1 {
+        return false
+    }
+    is_valid_email_local(s, at_pos) && is_valid_email_domain(s, at_pos + 1, n)
+}
+
+priv fn is_uri_unreserved_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 0x2d || b == 0x2e || b == 0x5f || b == 0x7e
+}
+
+priv fn is_uri_sub_delim(b: u8) -> bool {
+    b == 0x21 || b == 0x24 || b == 0x26 || b == 0x27 || b == 0x28 || b == 0x29 ||
+    b == 0x2a || b == 0x2b || b == 0x2c || b == 0x3b || b == 0x3d
+}
+
+priv fn is_uri_pchar_non_pct(b: u8) -> bool {
+    is_uri_unreserved_byte(b) || is_uri_sub_delim(b) || b == 0x3a || b == 0x40
+}
+
+priv fn is_uri_qf_non_pct(b: u8) -> bool {
+    is_uri_pchar_non_pct(b) || b == 0x2f || b == 0x3f
+}
+
+priv fn check_pct_at(s: str, i: u64, end: u64) -> bool {
+    i + 2 < end && is_ascii_hex(s.byte(i + 1)) && is_ascii_hex(s.byte(i + 2))
+}
+
+// IPvFuture of RFC 3986: "v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" )
+priv fn is_ip_future_range(s: str, start: u64, end: u64) -> bool {
+    if start >= end || (s.byte(start) != 0x76 && s.byte(start) != 0x56) {
+        return false
+    }
+    let dot = start + 1
+    while dot < end && is_ascii_hex(s.byte(dot)) {
+        dot += 1
+    }
+    // At least one version digit, then the dot, then at least one address byte.
+    if dot == start + 1 || dot + 1 >= end || s.byte(dot) != 0x2e {
+        return false
+    }
+    for i in (dot + 1)..end {
+        let b = s.byte(i)
+        if !is_uri_unreserved_byte(b) && !is_uri_sub_delim(b) && b != 0x3a {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_uri_userinfo_byte(b: u8) -> bool { is_uri_reg_name_byte(b) || b == 0x3a }
+
+priv fn is_uri_reg_name_byte(b: u8) -> bool { is_uri_unreserved_byte(b) || is_uri_sub_delim(b) }
+
+priv fn is_uri_path_byte(b: u8) -> bool { is_uri_pchar_non_pct(b) || b == 0x2f }
+
+// Whether `s[start..end]` holds only allowed bytes and percent escapes.
+priv fn is_uri_part(s: str, start: u64, end: u64, allowed: (u8) -> bool) -> bool {
+    let i = start
+    while i < end {
+        let b = s.byte(i)
+        if b == 0x25 {
+            if !check_pct_at(s, i, end) { return false }
+            i += 3
+        } else if allowed(b) {
+            i += 1
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+// The position of the first `wanted` byte in `s[start..end]`, or `end`.
+priv fn find_byte(s: str, start: u64, end: u64, wanted: u8) -> u64 {
+    let i = start
+    while i < end && s.byte(i) != wanted { i += 1 }
+    i
+}
+
+priv fn is_valid_uri_authority(s: str, start: u64, end: u64) -> bool {
+    // Optional userinfo@
+    let host_start = start
+    let at_sign = find_byte(s, start, end, 0x40)
+    if at_sign < end {
+        if !is_uri_part(s, start, at_sign, is_uri_userinfo_byte) { return false }
+        host_start = at_sign + 1
+    }
+    if host_start >= end {
+        return true // empty host allowed by RFC 3986 (e.g. file:///path)
+    }
+
+    // Host + optional :port
+    let host_end = end
+    if s.byte(host_start) == 0x5b { // IP-literal [IPv6] or [IPvFuture]
+        let close = find_byte(s, host_start + 1, end, 0x5d)
+        if close >= end { return false }
+        if !is_valid_ipv6_range(s, host_start + 1, close) && !is_ip_future_range(s, host_start + 1, close) {
+            return false
+        }
+        host_end = close + 1
+        if host_end < end && s.byte(host_end) != 0x3a { return false }
+    } else {
+        // reg-name or IPv4
+        host_end = find_byte(s, host_start, end, 0x3a)
+        if !is_uri_part(s, host_start, host_end, is_uri_reg_name_byte) { return false }
+    }
+
+    // Port: *DIGIT
+    for p in (host_end + 1)..end {
+        if !std.text.is_ascii_digit(s.byte(p)) { return false }
+    }
+    true
+}
+
+// The end of `scheme ":"` at the start of `s`: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
+priv fn uri_scheme_end(s: str) -> Option<u64> {
+    let colon = find_byte(s, 0, s.len(), 0x3a)
+    if colon == 0 || colon >= s.len() || !std.text.is_ascii_alpha(s.byte(0)) { return .None }
+    for i in 1..colon {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 0x2b && b != 0x2d && b != 0x2e { return .None }
+    }
+    .Some(colon + 1)
+}
+
+/// RFC 3986 absolute URI validator (`scheme ":" hier-part [ "?" query ] [ "#" fragment ]`).
+pub fn is_valid_uri(s: str) -> bool {
+    let n = s.len()
+    // Reject non-ASCII and control bytes
+    for k in 0..n {
+        let b = s.byte(k)
+        if b <= 0x20 || b >= 0x7f { return false }
+    }
+    let .Some(i) = uri_scheme_end(s) else { return false }
+
+    // The fragment starts at the first '#', and the query at the first '?' before it.
+    let fragment = find_byte(s, i, n, 0x23)
+    let query = find_byte(s, i, fragment, 0x3f)
+
+    // Authority if starts with "//"
+    let path = i
+    if i + 1 < query && s.byte(i) == 0x2f && s.byte(i + 1) == 0x2f {
+        path = find_byte(s, i + 2, query, 0x2f)
+        if !is_valid_uri_authority(s, i + 2, path) { return false }
+    }
+    is_uri_part(s, path, query, is_uri_path_byte) &&
+        (query == fragment || is_uri_part(s, query + 1, fragment, is_uri_qf_non_pct)) &&
+        (fragment == n || is_uri_part(s, fragment + 1, n, is_uri_qf_non_pct))
+}
+
+// --- Dates and times ---
+
+priv fn parse_2_digits(s: str, at: u64) -> Option<u64> {
+    let a = s.byte(at)
+    let b = s.byte(at + 1)
+    if !std.text.is_ascii_digit(a) || !std.text.is_ascii_digit(b) {
+        return .None
+    }
+    .Some((a - 0x30).to_u64() * 10 + (b - 0x30).to_u64())
+}
+
+priv fn parse_4_digits(s: str, at: u64) -> Option<u64> {
+    let .Some(hi) = parse_2_digits(s, at) else {
+        return .None
+    }
+    let .Some(lo) = parse_2_digits(s, at + 2) else {
+        return .None
+    }
+    .Some(hi * 100 + lo)
+}
+
+priv fn is_valid_date_prefix(s: str, at: u64) -> bool {
+    if at + 10 > s.len() {
+        return false
+    }
+    if s.byte(at + 4) != 0x2d || s.byte(at + 7) != 0x2d {
+        return false
+    }
+    let .Some(year) = parse_4_digits(s, at) else {
+        return false
+    }
+    let .Some(month) = parse_2_digits(s, at + 5) else {
+        return false
+    }
+    let .Some(day) = parse_2_digits(s, at + 8) else {
+        return false
+    }
+    if month < 1 || month > 12 {
+        return false
+    }
+    let max_day = std.time.days_in_month(year.to_i32(), std.time.Month(month.to_u8())).to_u64()
+    day >= 1 && day <= max_day
+}
+
+/// RFC 3339 full-date validator (`YYYY-MM-DD`, real Gregorian calendar days).
+pub fn is_valid_date(s: str) -> bool {
+    s.len() == 10 && is_valid_date_prefix(s, 0)
+}
+
+/// RFC 3339 date-time validator (`YYYY-MM-DD[T|t]HH:MM:SS[.frac](Z|z|±HH:MM)`),
+/// including UTC-adjusted `23:59:60` leap-second validation.
+pub fn is_valid_date_time(s: str) -> bool {
+    let n = s.len()
+    if n < 20 {
+        return false
+    }
+    if !is_valid_date_prefix(s, 0) {
+        return false
+    }
+    let sep = s.byte(10)
+    if sep != 0x54 && sep != 0x74 { // 'T' or 't'
+        return false
+    }
+    if s.byte(13) != 0x3a || s.byte(16) != 0x3a { // ':'
+        return false
+    }
+    let .Some(hour) = parse_2_digits(s, 11) else {
+        return false
+    }
+    let .Some(minute) = parse_2_digits(s, 14) else {
+        return false
+    }
+    let .Some(second) = parse_2_digits(s, 17) else {
+        return false
+    }
+    if hour > 23 || minute > 59 || second > 60 {
+        return false
+    }
+
+    let i: u64 = 19
+    if i < n && s.byte(i) == 0x2e { // '.'
+        i += 1
+        let frac_digits: u64 = 0
+        while i < n && std.text.is_ascii_digit(s.byte(i)) {
+            frac_digits += 1
+            i += 1
+        }
+        if frac_digits == 0 {
+            return false
+        }
+    }
+    if i >= n {
+        return false
+    }
+
+    let offset_min: i64 = 0
+    let tz = s.byte(i)
+    if tz == 0x5a || tz == 0x7a { // 'Z' or 'z'
+        if i + 1 != n {
+            return false
+        }
+    } else if tz == 0x2b || tz == 0x2d { // '+' or '-'
+        if i + 6 != n || s.byte(i + 3) != 0x3a {
+            return false
+        }
+        let .Some(tz_h) = parse_2_digits(s, i + 1) else {
+            return false
+        }
+        let .Some(tz_m) = parse_2_digits(s, i + 4) else {
+            return false
+        }
+        if tz_h > 23 || tz_m > 59 {
+            return false
+        }
+        let raw_off = (tz_h * 60 + tz_m).to_i64()
+        offset_min = if tz == 0x2d { -raw_off } else { raw_off }
+    } else {
+        return false
+    }
+
+    if second == 60 {
+        // Leap second must correspond to 23:59 UTC after subtracting the timezone offset.
+        let local_min = (hour * 60 + minute).to_i64()
+        let utc_min = ((local_min - offset_min) % 1440 + 1440) % 1440
+        return utc_min == 1439
+    }
+    true
+}

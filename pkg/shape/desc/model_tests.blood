@@ -1,0 +1,1065 @@
+namespace shape
+
+// --- Descriptions ---
+
+priv fn make_email_def() -> TypeSchema {
+    TypeSchema {
+        id: "shape.Email",
+        name: "Email",
+        kind: .Value {
+            inner: .Str,
+            format: .Some("email"),
+            constraints: Constraints {},
+        },
+    }
+}
+
+/// Offline Draft 2020-12 meta-schema checker for calibration & verification.
+priv fn is_valid_json_schema_type(s: str) -> bool {
+    s == "null" || s == "boolean" || s == "object" || s == "array" ||
+    s == "number" || s == "string" || s == "integer"
+}
+
+priv fn is_non_neg_integer_json(v: std.json.Value) -> bool {
+    match v {
+        .Number { value } => {
+            let t = value.text
+            if t.len() == 0 {
+                return false
+            }
+            for i in 0..t.len() {
+                let b = t.byte(i)
+                if b < 0x30 || b > 0x39 {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn is_strictly_positive_json_number(v: std.json.Value) -> bool {
+    match v {
+        .Number { value } => {
+            let dec = shape.internal.parse_exact_decimal(value.text) catch {
+                shape.internal.NumError { .. } => return false
+            }
+            decimal_is_positive(dec)
+        }
+        _ => false,
+    }
+}
+
+priv fn is_unique_string_list(v: std.json.Value) -> bool {
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                let .Some(si) = items[i].as_str() else {
+                    return false
+                }
+                for j in (i + 1)..items.len() {
+                    let .Some(sj) = items[j].as_str() else {
+                        return false
+                    }
+                    if si == sj {
+                        return false
+                    }
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn check_draft_2020_12_valid(doc: std.json.Value) -> bool {
+    let .Some(schema_uri) = doc.get_view("$$schema") else {
+        return false
+    }
+    if schema_uri.as_str() != .Some("https://json-schema.org/draft/2020-12/schema") {
+        return false
+    }
+    let defs_opt = doc.get_view("$$defs")
+    check_draft_node(doc, defs_opt, true)
+}
+
+priv fn check_draft_node(node: std.json.Value, defs: Option<view std.json.Value>, is_root: bool) -> bool {
+    match node {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let v = values[i]
+                if k == "$$ref" {
+                    let .Some(ref_s) = v.as_str() else {
+                        return false
+                    }
+                    if ref_s == "#" {
+                        // ok
+                    } else if ref_s.starts_with("#/$$defs/") {
+                        let frag = ref_s[8..ref_s.len()]
+                        let .Some(defs_v) = defs else {
+                            return false
+                        }
+                        if !defs_has_escaped_key(defs_v, frag) {
+                            return false
+                        }
+                    } else {
+                        return false
+                    }
+                } else if k == "type" {
+                    match v {
+                        .Str { value: ts } => {
+                            if !is_valid_json_schema_type(ts) {
+                                return false
+                            }
+                        }
+                        .List { items } => {
+                            if items.len() == 0 || !is_unique_string_list(v) {
+                                return false
+                            }
+                            for j in 0..items.len() {
+                                let .Some(ts) = items[j].as_str() else {
+                                    return false
+                                }
+                                if !is_valid_json_schema_type(ts) {
+                                    return false
+                                }
+                            }
+                        }
+                        _ => return false,
+                    }
+                } else if k == "required" {
+                    if !is_unique_string_list(v) {
+                        return false
+                    }
+                } else if k == "enum" {
+                    match v {
+                        .List { items } => {
+                            if items.len() == 0 {
+                                return false
+                            }
+                        }
+                        _ => return false,
+                    }
+                } else if k == "const" || k == "default" {
+                    // any JSON value is valid
+                } else if k == "properties" || k == "$$defs" {
+                    match v {
+                        .Object { values: sub_vals, .. } => {
+                            for j in 0..sub_vals.len() {
+                                if !check_draft_node(sub_vals[j], defs, false) {
+                                    return false
+                                }
+                            }
+                        }
+                        _ => return false,
+                    }
+                } else if k == "items" || k == "additionalProperties" {
+                    if !v.is_bool() && !check_draft_node(v, defs, false) {
+                        return false
+                    }
+                } else if k == "anyOf" || k == "oneOf" || k == "allOf" {
+                    match v {
+                        .List { items } => {
+                            if items.len() == 0 {
+                                return false
+                            }
+                            for j in 0..items.len() {
+                                if !check_draft_node(items[j], defs, false) {
+                                    return false
+                                }
+                            }
+                        }
+                        _ => return false,
+                    }
+                } else if k == "minimum" || k == "maximum" || k == "exclusiveMinimum" || k == "exclusiveMaximum" {
+                    if !v.is_number() {
+                        return false
+                    }
+                } else if k == "multipleOf" {
+                    if !is_strictly_positive_json_number(v) {
+                        return false
+                    }
+                } else if k == "minLength" || k == "maxLength" || k == "minItems" || k == "maxItems" || k == "minProperties" || k == "maxProperties" {
+                    if !is_non_neg_integer_json(v) {
+                        return false
+                    }
+                } else if k == "uniqueItems" || k == "deprecated" || k == "readOnly" || k == "writeOnly" {
+                    if !v.is_bool() {
+                        return false
+                    }
+                } else if k == "title" || k == "description" || k == "format" {
+                    if !v.is_str() {
+                        return false
+                    }
+                } else if k == "$$schema" {
+                    if !is_root || !v.is_str() {
+                        return false
+                    }
+                } else {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn defs_has_escaped_key(defs: std.json.Value, frag: str) -> bool {
+    match defs {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                if shape.internal.escape_ref_fragment(keys[i]) == frag {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Offline LlmStrict keyword-whitelist & closed-object checker.
+priv fn check_llm_strict_valid(doc: std.json.Value) -> bool {
+    let defs_opt = doc.get_view("$$defs")
+    check_strict_node(doc, defs_opt)
+}
+
+priv fn is_strict_allowed_key(k: str) -> bool {
+    k == "type" || k == "properties" || k == "required" || k == "additionalProperties" ||
+    k == "items" || k == "enum" || k == "anyOf" || k == "$$defs" || k == "$$ref" ||
+    k == "title" || k == "description"
+}
+
+priv fn check_strict_node(node: std.json.Value, defs: Option<view std.json.Value>) -> bool {
+    match node {
+        .Object { keys, values } => {
+            let is_object_type = false
+            let has_ap_false = false
+            let prop_keys: Vec<str> = []
+            let req_keys: Vec<str> = []
+            let has_required = false
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let v = values[i]
+                if !is_strict_allowed_key(k) {
+                    return false
+                }
+                if k == "type" {
+                    let .Some(ts) = v.as_str() else {
+                        return false
+                    }
+                    if !is_valid_json_schema_type(ts) {
+                        return false
+                    }
+                    if ts == "object" {
+                        is_object_type = true
+                    }
+                } else if k == "additionalProperties" {
+                    if v.as_bool() == .Some(false) {
+                        has_ap_false = true
+                    } else {
+                        return false
+                    }
+                } else if k == "required" {
+                    has_required = true
+                    if !is_unique_string_list(v) {
+                        return false
+                    }
+                    match v {
+                        .List { items } => {
+                            for j in 0..items.len() {
+                                if items[j].as_str() is .Some(rs) {
+                                    req_keys.push(rs.clone())
+                                }
+                            }
+                        }
+                        _ => return false,
+                    }
+                } else if k == "enum" {
+                    match v {
+                        .List { items } => {
+                            if items.len() == 0 {
+                                return false
+                            }
+                            for j in 0..items.len() {
+                                if !items[j].is_str() {
+                                    return false
+                                }
+                            }
+                        }
+                        _ => return false,
+                    }
+                } else if k == "title" || k == "description" {
+                    if !v.is_str() {
+                        return false
+                    }
+                } else if k == "$$ref" {
+                    let .Some(ref_s) = v.as_str() else {
+                        return false
+                    }
+                    if ref_s != "#" {
+                        if !ref_s.starts_with("#/$$defs/") {
+                            return false
+                        }
+                        let frag = ref_s[8..ref_s.len()]
+                        let .Some(defs_v) = defs else {
+                            return false
+                        }
+                        if !defs_has_escaped_key(defs_v, frag) {
+                            return false
+                        }
+                    }
+                } else if k == "properties" {
+                    match v {
+                        .Object { keys: sub_keys, values: sub_vals } => {
+                            for j in 0..sub_keys.len() {
+                                prop_keys.push(sub_keys[j].clone())
+                                if !check_strict_node(sub_vals[j], defs) {
+                                    return false
+                                }
+                            }
+                        }
+                        _ => return false,
+                    }
+                } else if k == "$$defs" {
+                    match v {
+                        .Object { values: sub_vals, .. } => {
+                            for j in 0..sub_vals.len() {
+                                if !check_strict_node(sub_vals[j], defs) {
+                                    return false
+                                }
+                            }
+                        }
+                        _ => return false,
+                    }
+                } else if k == "items" {
+                    if !check_strict_node(v, defs) {
+                        return false
+                    }
+                } else if k == "anyOf" {
+                    match v {
+                        .List { items } => {
+                            if items.len() == 0 {
+                                return false
+                            }
+                            for j in 0..items.len() {
+                                if !check_strict_node(items[j], defs) {
+                                    return false
+                                }
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            if is_object_type {
+                if !has_ap_false || !has_required {
+                    return false
+                }
+                if prop_keys.len() != req_keys.len() {
+                    return false
+                }
+                for pi in 0..prop_keys.len() {
+                    let found = false
+                    for ri in 0..req_keys.len() {
+                        if req_keys[ri] == prop_keys[pi] {
+                            found = true
+                            break
+                        }
+                    }
+                    if !found {
+                        return false
+                    }
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+test "graph_builder_dedup_cycles_and_distinct_namespaces" {
+    let g = GraphBuilder.new()
+    assert(g.begin_type("app.Node"))
+    assert(!g.begin_type("app.Node")) // cycle back-edge
+    assert(g.begin_type("a.User"))
+    assert(g.begin_type("b.User"))
+    g.add_type(move TypeSchema {
+        id: "b.User",
+        name: "User",
+        kind: .Record { fields: [], deny_unknown_fields: false },
+    })
+    g.add_type(move TypeSchema {
+        id: "a.User",
+        name: "User",
+        kind: .Record { fields: [], deny_unknown_fields: false },
+    })
+    g.add_type(move TypeSchema {
+        id: "app.Node",
+        name: "Node",
+        kind: .Record {
+            fields: [
+                FieldSchema {
+                    name: "children",
+                    wire_name: "children",
+                    ty: .Vec { item: Box.new(move TypeRef.Named { id: "app.Node" }) },
+                    presence: .Required,
+                },
+            ],
+            deny_unknown_fields: false,
+        },
+    })
+    let desc = g.finish(move TypeRef.Named { id: "app.Node" })?
+    assert(desc.defs.len() == 3)
+    assert(desc.defs[0].id == "app.Node")
+    assert(desc.defs[1].id == "a.User")
+    assert(desc.defs[2].id == "b.User")
+
+    // Render recursive Vec<Node> in both Draft2020_12 and LlmStrict
+    let draft = desc.render(.Draft2020_12) catch {
+        Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+    assert(check_draft_2020_12_valid(draft))
+    assert(std.json.encode(draft).contains("\"$$ref\":\"#\""))
+
+    let strict = desc.render(.LlmStrict) catch {
+        Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+    assert(check_llm_strict_valid(strict))
+    assert(std.json.encode(strict).contains("\"$$ref\":\"#\""))
+}
+
+test "draft_2020_12_sibling_keywords_and_fragment_escaping" {
+    let g = GraphBuilder.new()
+    assert(g.begin_type("app.Contact"))
+    assert(g.begin_type("shape.Email"))
+    assert(g.begin_type("ns/v1~beta.Tag"))
+    g.add_type(move make_email_def())
+    g.add_type(move TypeSchema {
+        id: "ns/v1~beta.Tag",
+        name: "Tag",
+        kind: .Value {
+            inner: .Str,
+            format: .None,
+            constraints: Constraints { min_len: .Some(1) },
+        },
+    })
+    g.add_type(move TypeSchema {
+        id: "app.Contact",
+        name: "Contact",
+        kind: .Record {
+            fields: [
+                FieldSchema {
+                    name: "email",
+                    wire_name: "email",
+                    ty: .Named { id: "shape.Email" },
+                    presence: .Required,
+                    constraints: Constraints { max_len: .Some(120) },
+                },
+                FieldSchema {
+                    name: "backup_email",
+                    wire_name: "backup_email",
+                    ty: TypeRef.nullable(.Named { id: "shape.Email" }),
+                    presence: .Optional,
+                    constraints: Constraints { max_len: .Some(120) },
+                },
+                FieldSchema {
+                    name: "age",
+                    wire_name: "age",
+                    ty: .Int { signed: false, bits: 8 },
+                    presence: .Required,
+                    constraints: Constraints { min: .Some("18"), max: .Some("120") },
+                },
+                FieldSchema {
+                    name: "tag",
+                    wire_name: "tag",
+                    ty: .Named { id: "ns/v1~beta.Tag" },
+                    presence: .Defaulted,
+                    default_value: .Literal { value: std.json.Value.Str { value: "core" } },
+                },
+            ],
+            deny_unknown_fields: true,
+        },
+    })
+    let desc = g.finish(move TypeRef.Named { id: "app.Contact" })?
+    let doc = desc.render(.Draft2020_12) catch {
+        Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+    assert(check_draft_2020_12_valid(doc))
+    let raw = std.json.encode(doc)
+    // Sibling maxLength alongside $$ref
+    assert(raw.contains("\"$$ref\":\"#/$$defs/shape.Email\",\"maxLength\":120"))
+    // Escaped RFC 6901 §6 fragment for ns/v1~beta.Tag -> ns~1v1~0beta.Tag
+    assert(raw.contains("\"$$ref\":\"#/$$defs/ns~1v1~0beta.Tag\""))
+    // Exact JSON number bounds (not strings)
+    assert(raw.contains("\"minimum\":18,\"maximum\":120"))
+    assert(raw.contains("\"default\":\"core\""))
+    assert(raw.contains("\"additionalProperties\":false"))
+}
+
+test "llm_strict_rejects_enum_root_map_and_patch_with_canonical_paths" {
+    // 1. Enum root rejected at ""
+    let g_enum = GraphBuilder.new()
+    assert(g_enum.begin_type("app.Color"))
+    g_enum.add_type(move TypeSchema {
+        id: "app.Color",
+        name: "Color",
+        kind: .Enum {
+            variants: [
+                VariantSchema { name: "Red", wire_name: "red" },
+            ],
+            tag: .None,
+            deny_unknown_fields: false,
+        },
+    })
+    let d_enum = g_enum.finish(move TypeRef.Named { id: "app.Color" })?
+    match (try d_enum.render(.LlmStrict)) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].code == .UnsupportedProfile)
+            assert(err.issues[0].path == "")
+        }
+    }
+
+    // 2. Map field rejected at "/meta"
+    let g_map = GraphBuilder.new()
+    assert(g_map.begin_type("app.Doc"))
+    g_map.add_type(move TypeSchema {
+        id: "app.Doc",
+        name: "Doc",
+        kind: .Record {
+            fields: [
+                FieldSchema {
+                    name: "meta",
+                    wire_name: "meta",
+                    ty: .Map { value: Box.new(move TypeRef.Str) },
+                    presence: .Required,
+                },
+            ],
+            deny_unknown_fields: false,
+        },
+    })
+    let d_map = g_map.finish(move TypeRef.Named { id: "app.Doc" })?
+    match (try d_map.render(.LlmStrict)) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues[0].code == .UnsupportedProfile)
+            assert(err.issues[0].path == "/meta")
+        }
+    }
+
+    // 3. Patch field rejected at "/email"
+    let g_patch = GraphBuilder.new()
+    assert(g_patch.begin_type("app.UserPatch"))
+    g_patch.add_type(move TypeSchema {
+        id: "app.UserPatch",
+        name: "UserPatch",
+        kind: .Record {
+            fields: [
+                FieldSchema {
+                    name: "email",
+                    wire_name: "email",
+                    ty: TypeRef.nullable(.Str),
+                    presence: .Patch,
+                },
+            ],
+            deny_unknown_fields: false,
+        },
+    })
+    let d_patch = g_patch.finish(move TypeRef.Named { id: "app.UserPatch" })?
+    match (try d_patch.render(.LlmStrict)) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues[0].code == .UnsupportedProfile)
+            assert(err.issues[0].path == "/email")
+        }
+    }
+
+    // 4. External enum variant with Map rejected at canonical path "/event/Click/meta"
+    let g_ev = GraphBuilder.new()
+    assert(g_ev.begin_type("app.Wrapper"))
+    assert(g_ev.begin_type("app.ExtEv"))
+    g_ev.add_type(move TypeSchema {
+        id: "app.ExtEv",
+        name: "ExtEv",
+        kind: .Enum {
+            variants: [
+                VariantSchema {
+                    name: "Click",
+                    wire_name: "Click",
+                    fields: [
+                        FieldSchema {
+                            name: "meta",
+                            wire_name: "meta",
+                            ty: .Map { value: Box.new(move TypeRef.Str) },
+                            presence: .Required,
+                        },
+                    ],
+                },
+            ],
+            tag: .None,
+            deny_unknown_fields: false,
+        },
+    })
+    g_ev.add_type(move TypeSchema {
+        id: "app.Wrapper",
+        name: "Wrapper",
+        kind: .Record {
+            fields: [
+                FieldSchema {
+                    name: "event",
+                    wire_name: "event",
+                    ty: .Named { id: "app.ExtEv" },
+                    presence: .Required,
+                },
+            ],
+            deny_unknown_fields: false,
+        },
+    })
+    let d_ev = g_ev.finish(move TypeRef.Named { id: "app.Wrapper" })?
+    match (try d_ev.render(.LlmStrict)) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues[0].code == .UnsupportedProfile)
+            assert(err.issues[0].path == "/event/Click/meta")
+        }
+    }
+}
+
+test "corrupt_trace_calibration_catches_broken_schemas" {
+    let parse_or_null: Vec<str> = [
+        // 1. Dangling $$ref
+        "{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$$ref\":\"#/$$defs/Missing\"}",
+        // 2. Invalid type and non-array required
+        "{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"bogus\",\"required\":42}",
+        // 3. Duplicate entries in required
+        "{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\",\"required\":[\"a\",\"a\"]}",
+        // 4. Negative minLength
+        "{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"string\",\"minLength\":-1}",
+        // 5. Fractional minItems
+        "{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"array\",\"minItems\":1.5}",
+        // 6. Non-positive multipleOf
+        "{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"number\",\"multipleOf\":0}",
+        // 7. Empty enum / oneOf / anyOf
+        "{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"enum\":[]}",
+        "{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"oneOf\":[]}",
+        // 8. Wrong metadata/boolean keyword types & unknown keyword
+        "{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"string\",\"title\":123}",
+        "{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"array\",\"uniqueItems\":\"yes\"}",
+        "{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"string\",\"bogusKeyword\":true}",
+    ]
+    for i in 0..parse_or_null.len() {
+        let doc = std.json.Value.parse(parse_or_null[i]) catch {
+            std.json.Bad { .. } => std.json.Value.Null
+        }
+        assert(!check_draft_2020_12_valid(doc))
+    }
+
+    let bad_strict: Vec<str> = [
+        // Forbidden `minimum`
+        "{\"type\":\"object\",\"properties\":{\"age\":{\"type\":\"integer\",\"minimum\":18}},\"required\":[\"age\"],\"additionalProperties\":false}",
+        // Missing additionalProperties: false
+        "{\"type\":\"object\",\"properties\":{},\"required\":[]}",
+        // Missing required property
+        "{\"type\":\"object\",\"properties\":{\"age\":{\"type\":\"integer\"}},\"required\":[],\"additionalProperties\":false}",
+        // Extra required property not in properties
+        "{\"type\":\"object\",\"properties\":{},\"required\":[\"ghost\"],\"additionalProperties\":false}",
+        // Invalid type string
+        "{\"type\":\"bogus\"}",
+    ]
+    for i in 0..bad_strict.len() {
+        let doc = std.json.Value.parse(bad_strict[i]) catch {
+            std.json.Bad { .. } => std.json.Value.Null
+        }
+        assert(!check_llm_strict_valid(doc))
+    }
+}
+
+test "nullable_container_elements_and_root_option_preserve_nullability" {
+    // 1. Root Option<str>
+    let root_opt = describe<Option<str>>()?
+    assert(root_opt.root == .Nullable { inner: Box.new(move TypeRef.Str) })
+    let root_draft = root_opt.render(.Draft2020_12) catch {
+        Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+    assert(check_draft_2020_12_valid(root_draft))
+    assert(std.json.encode(root_draft) == "{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]}")
+    // LlmStrict rejects nullable root (must be a record root)
+    assert((try root_opt.render(.LlmStrict)).is_err())
+
+    // 2. Record with Vec<Option<str>> and Map<str, Option<i32>>
+    let g = GraphBuilder.new()
+    assert(g.begin_type("app.Survey"))
+    g.add_type(move TypeSchema {
+        id: "app.Survey",
+        name: "Survey",
+        kind: .Record {
+            fields: [
+                FieldSchema {
+                    name: "answers",
+                    wire_name: "answers",
+                    ty: .Vec { item: Box.new(move TypeRef.Nullable { inner: Box.new(move TypeRef.Str) }) },
+                    presence: .Required,
+                },
+            ],
+            deny_unknown_fields: false,
+        },
+    })
+    let desc = g.finish(move TypeRef.Named { id: "app.Survey" })?
+    let draft = desc.render(.Draft2020_12) catch {
+        Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+    assert(check_draft_2020_12_valid(draft))
+    assert(std.json.encode(draft).contains("\"items\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]}"))
+
+    let strict = desc.render(.LlmStrict) catch {
+        Error { .. } => {
+            assert(false)
+            std.json.Value.Null
+        }
+    }
+    assert(check_llm_strict_valid(strict))
+    assert(std.json.encode(strict).contains("\"items\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]}"))
+}
+
+test "render_size_limit_rejects_over_4_mib" {
+    // Construct a description whose metadata description exceeds 4 MiB
+    let big = std.bytes.Bytes.new()
+    for _i in 0..10000 {
+        big.push_str("01234567890123456789012345678901234567890123456789")
+    }
+    let chunk = big.to_str() catch {
+        std.Malformed { .. } => "x"
+    }
+    // 10 fields * 500 KiB = 5 MiB > 4 MiB
+    let fields: Vec<FieldSchema> = []
+    for i in 0..10 {
+        fields.push(move FieldSchema {
+            name: "f${i}",
+            wire_name: "f${i}",
+            ty: .Str,
+            presence: .Required,
+            metadata: Metadata { description: .Some(chunk.clone()) },
+        })
+    }
+    let g = GraphBuilder.new()
+    assert(g.begin_type("app.Huge"))
+    g.add_type(move TypeSchema {
+        id: "app.Huge",
+        name: "Huge",
+        kind: .Record { fields: fields, deny_unknown_fields: false },
+    })
+    let desc = g.finish(move TypeRef.Named { id: "app.Huge" })?
+    match (try desc.render(.Draft2020_12)) {
+        .Ok(_v) => assert(false),
+        .Err(err) => {
+            assert(err.issues.len() == 1)
+            assert(err.issues[0].code == .LimitExceeded)
+            assert(err.issues[0].path == "")
+        }
+    }
+}
+
+test "llm_strict_renders_only_definitions_the_root_uses" {
+    let unused = Model.record("app.Unused").field(Field.map("open", .Str)).field(Field.uuid("id")).build()?
+    let used = Model.record("app.Used").field(Field.email("mail")).build()?
+    let form = Model.record("app.Form").include(unused).include(used)
+        .field(Field.list("used", TypeRef.named("app.Used"))).build()?
+    let strict = form.render(.LlmStrict)?
+    assert check_llm_strict_valid(strict)
+    let defs = strict.get("$$defs")?
+    for id in ["app.Used", "shape.Email"] { assert defs.get_view(id).is_some() }
+    for id in ["app.Unused", "shape.Uuid", "app.Form"] { assert defs.get_view(id).is_none() }
+
+    let alone = Model.record("app.Form").include(unused).field(Field.str("name")).build()?
+    assert alone.render(.LlmStrict)?.get_view("$$defs").is_none()
+    // The Draft profile still shows every definition.
+    assert alone.render(.Draft2020_12)?.get("$$defs")?.get_view("app.Unused").is_some()
+
+    // A map that is used is still refused, with its path.
+    let open = Model.record("app.Form").include(unused).field(Field.model("extra", "app.Unused")).build()?
+    let .Err(err) = try open.render(.LlmStrict) else { assert(false); return }
+    assert err.issues[0].path == "/extra/open"
+}
+
+// Every byte of this text becomes six bytes of JSON.
+priv fn control_text(n: u64) -> str { "\u{1}".repeat(n) }
+
+test "escapes count for the size limit, in values and in keys" {
+    for (n, ok) in [(690_000u64, true), (700_000, false)] {
+        let in_value = Model.record("app.A").title(control_text(n)).build()?
+        let in_key = Model.record("app.A").field(Field.new(control_text(n), .Bool).optional()).build()?
+        for d in [in_value, in_key] {
+            let found = (try d.render(.Draft2020_12)).err()
+            if found is .Some(err) { assert !ok && err.issues[0].code == .LimitExceeded } else { assert ok }
+        }
+    }
+}
+
+test "a document is at most six times as long as the budget says" {
+    for i in 0..40 {
+        // An empty object is not charged itself, so its key has to cover it.
+        let (keys, keys_budget) = (std.json.object(), RenderBudget {})
+        for _k in 0..i + 1 { obj_push(mut keys, "", std.json.object().finish(), mut keys_budget)? }
+        assert std.json.encode(keys.finish()).len() <= keys_budget.used_bytes * 6
+
+        let (texts, texts_budget) = (std.json.object(), RenderBudget {})
+        obj_push(mut texts, control_text(i), json_str_val(control_text(i), mut texts_budget)?, mut texts_budget)?
+        assert std.json.encode(texts.finish()).len() <= texts_budget.used_bytes * 6
+
+        let (lists, lists_budget) = (std.json.object(), RenderBudget {})
+        let items: Vec<std.json.Value> = [std.json.object().finish() for _k in 0..i]
+        obj_push(mut lists, "", json_list_val(move items, mut lists_budget)?, mut lists_budget)?
+        assert std.json.encode(lists.finish()).len() <= lists_budget.used_bytes * 6
+    }
+}
+
+// --- Combining descriptions ---
+
+// The build must name the definition that somebody wrote, and the way out.
+priv fn conflict_on(move m: Model, id: str) -> bool {
+    let .Err(err) = try m.build() else { return false }
+    let message = err.issues[0].message
+    err.issues[0].code == .UnsupportedProfile && message.contains("Model `$id` has two different definitions")
+        && message.contains("`scoped`")
+}
+
+// Two imports with a root, a shared name and a schema without a name.
+priv fn listing(limit: u64) -> Description fails { Error } {
+    Description.from_json_schema("{\"type\":\"object\",\"properties\":{\"items\":{\"$$ref\":\"#/$$defs/Items\"}},\"$$defs\":{\"Items\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"minLength\":$limit}}}}")?
+}
+
+test "a field holds another description without naming it" {
+    let topic = Model.value("app.Topic", .Str).min_len(2).build()?
+    let form = Model.record("app.Form").field(Field.of("main", topic)).field(Field.list_of("more", topic).max_items(2))
+        .field(Field.map_of("named", topic).optional()).build()?
+    assert form.is_valid_json(r#"{"main":"ab","more":["cd"],"named":{"a":"ef"}}"#)
+    for bad in [r#"{"main":"a","more":[]}"#, r#"{"main":"ab","more":["c"]}"#, r#"{"main":"ab","more":[],"named":{"a":"e"}}"#, r#"{"main":"ab","more":["cd","cd","cd"]}"#] {
+        assert !form.is_valid_json(bad)
+    }
+    let event = Model.r#enum("app.Event").variant("sent", [Field.of("topic", topic)]).build()?
+    assert !event.is_valid_json(r#"{"sent":{"topic":"a"}}"#)
+}
+
+test "one ID cannot have two definitions, wherever it is used" {
+    let (loose, tight) = (listing(1)?, listing(2)?)
+    let base = Model.record("app.Form").field(Field.of("a", loose))
+    // The items differ, which have no name in the schema. The error names the list around them.
+    assert conflict_on(base.clone().field(Field.of("b", tight)), "Items")
+    assert conflict_on(base.clone().include(tight), "Items")
+    let .Err(err) = try base.clone().include(tight).build() else { assert(false); return }
+    assert err.issues[0].message.contains("They differ in `Items.inline_1`")
+    // The same description twice is no conflict, also through another model.
+    let holder = Model.record("app.Holder").field(Field.of("a", loose)).build()?
+    assert base.field(Field.of("h", holder)).build()?.is_valid_json(r#"{"a":{"items":["x"]},"h":{"a":{"items":["x"]}}}"#)
+    let part = Model.record("app.Part").field(Field.str("id")).build()?
+    assert conflict_on(Model.record("app.Part").include(part), "app.Part")
+    assert conflict_on(Model.record("app.Form").define(Model.record("app.Form").field(Field.str("a"))), "app.Form")
+}
+
+test "scoped gives each import names of its own" {
+    let form = Model.record("app.Form").field(Field.of("a", listing(1)?.scoped("one")?)).field(Field.of("b", listing(2)?.scoped("two")?)).build()?
+    let again = Description.from_json_schema_value(form.render(.Draft2020_12)?)?
+    for d in [form.clone(), again] {
+        assert d.is_valid_json(r#"{"a":{"items":["x"]},"b":{"items":["xy"]}}"#)
+        assert !d.is_valid_json(r#"{"a":{"items":["x"]},"b":{"items":["x"]}}"#)
+        assert !d.is_valid_json(r#"{"a":{"items":[""]},"b":{"items":["xy"]}}"#)
+    }
+    assert form.find_def("one").is_some() && form.find_def("one.Items").is_some() && form.find_def("root").is_none()
+    let tree = Description.from_json_schema(r##"{"type":"object","properties":{"kids":{"type":"array","items":{"$ref":"#"}},"n":{"type":"integer"}},"required":["n"]}"##)?.scoped("tree")?
+    assert tree.is_valid_json(r#"{"n":1,"kids":[{"n":2}]}"#)
+    assert !tree.is_valid_json(r#"{"n":1,"kids":[{}]}"#)
+}
+
+test "a built model and the import of its schema are two definitions" {
+    let part = Model.record("app.P").field(Field.i32("n")).build()?
+    let imported = Description.from_json_schema_value(Model.record("app.H").field(Field.of("p", part)).build()?.render(.Draft2020_12)?)?
+    let form = Model.record("app.Form").field(Field.of("p", part))
+    assert conflict_on(form.clone().field(Field.of("h", imported)), "app.P")
+    let both = form.field(Field.of("h", imported.scoped("saved")?)).build()?
+    // Only the import reads 1.0 as an integer.
+    assert both.is_valid_json(r#"{"p":{"n":1},"h":{"p":{"n":1.0}}}"#)
+    assert !both.is_valid_json(r#"{"p":{"n":1.0},"h":{"p":{"n":1}}}"#)
+}
+
+test "built-in formats are shared, and nothing can take their place" {
+    let mail = Model.record("M").field(Field.email("mail")).build()?
+    let saved = Description.from_json_schema_value(mail.render(.Draft2020_12)?)?
+    let form = Model.record("app.Form").field(Field.email("own")).field(Field.of("m", mail.scoped("new")?)).field(Field.of("s", saved)).build()?
+    assert form.is_valid_json(r#"{"own":"a@b.co","m":{"mail":"a@b.co"},"s":{"mail":"a@b.co"}}"#)
+    assert !form.is_valid_json(r#"{"own":"a@b.co","m":{"mail":"a@b.co"},"s":{"mail":"x"}}"#)
+    let odd = Description.from_json_schema(r##"{"$ref":"#/$defs/shape.Email","$defs":{"shape.Email":{"type":"boolean"}}}"##)?
+    assert conflict_on(Model.record("app.Form").field(Field.email("own")).field(Field.of("o", odd)), "shape.Email")
+    let named = Model.record("app.Form").field(Field.email("own")).field(Field.of("o", odd.scoped("odd")?)).build()?
+    assert named.is_valid_json(r#"{"own":"a@b.co","o":true}"#)
+}
+
+priv fn import(schema: str) -> Description fails { Error } { Description.from_json_schema(schema)? }
+
+test "imports with different names can be put together, and share equal definitions" {
+    let x = import(r##"{"$ref":"#/$defs/X","$defs":{"X":{"type":"string","minLength":2}}}"##)?
+    let y = import(r##"{"$ref":"#/$defs/Y","$defs":{"Y":{"type":"integer","minimum":5}}}"##)?
+    // Each root is called `root`, so one of them needs another name.
+    let base = Model.record("app.X").field(Field.of("x", x))
+    assert conflict_on(base.clone().field(Field.of("y", y)), "root")
+    let form = base.field(Field.of("y", y.scoped("y")?)).build()?
+    let again = Description.from_json_schema_value(form.render(.Draft2020_12)?)?
+    for d in [form, again] {
+        assert d.is_valid_json(r#"{"x":"ab","y":5}"#)
+        for bad in [r#"{"x":"a","y":5}"#, r#"{"x":"ab","y":4}"#] { assert !d.is_valid_json(bad) }
+    }
+}
+
+// `name` is a list of `Item`. The root is another list, the same for all.
+priv fn item_list(name: str, limit: u64) -> Description fails { Error } {
+    import("{\"type\":\"boolean\",\"$$defs\":{\"$name\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/$$defs/Item\"}},\"Item\":{\"type\":\"string\",\"minLength\":$limit}}}")?
+}
+
+test "definitions that two imports share must be equal" {
+    let base = Model.record("app.Form").field(Field.model("y", "Y"))
+    assert conflict_on(base.clone().include(item_list("X", 1)?).include(item_list("Y", 2)?), "Item")
+    // It does not matter which definition a field uses.
+    assert conflict_on(Model.record("app.Form").include(item_list("X", 1)?).include(item_list("Y", 2)?), "Item")
+    let same = base.include(item_list("X", 2)?).include(item_list("Y", 2)?).build()?
+    assert same.is_valid_json(r#"{"y":["ab"]}"#)
+    assert !same.is_valid_json(r#"{"y":["a"]}"#)
+}
+
+// `A` refers to itself and, through the alias `B`, to `C`.
+priv fn chain(limit: u64) -> Description fails { Error } {
+    import("{\"$$ref\":\"#/$$defs/A\",\"$$defs\":{\"A\":{\"type\":\"object\",\"properties\":{\"b\":{\"$$ref\":\"#/$$defs/B\"},\"a\":{\"$$ref\":\"#/$$defs/A\"}}},\"B\":{\"$$ref\":\"#/$$defs/C\"},\"C\":{\"type\":\"string\",\"minLength\":$limit}}}")?
+}
+
+test "a difference behind references and a cycle is found and can be scoped away" {
+    let base = Model.record("app.Form").field(Field.of("a", chain(1)?))
+    assert conflict_on(base.clone().field(Field.of("b", chain(2)?)), "C")
+    let form = base.clone().field(Field.of("same", chain(1)?).optional()).field(Field.of("b", chain(2)?.scoped("two")?)).build()?
+    assert form.is_valid_json(r#"{"a":{"a":{"b":"x"}},"b":{"a":{"b":"xy"}}}"#)
+    assert !form.is_valid_json(r#"{"a":{"a":{"b":"x"}},"b":{"a":{"b":"x"}}}"#)
+}
+
+test "models with one ID conflict in any order and through other models" {
+    let part = Model.record("app.Part").field(Field.email("mail")).build()?
+    let other = Model.record("app.Part").field(Field.str("id")).build()?
+    let holder = Model.record("app.Holder").include(other).field(Field.model("part", "app.Part")).build()?
+    let base = Model.record("app.Form")
+    assert conflict_on(base.clone().include(part).include(other), "app.Part")
+    assert conflict_on(base.clone().include(part).include(holder), "app.Part")
+    assert conflict_on(base.clone().include(holder).include(part), "app.Part")
+    // One model can arrive twice, also through another one.
+    let form = base.include(other).include(holder).field(Field.model("holder", "app.Holder")).build()?
+    assert form.is_valid_json(r#"{"holder":{"part":{"id":"a"}}}"#)
+}
+
+test "a definition that takes the ID of a built-in format conflicts with every use of the format" {
+    let odd = import(r##"{"$ref":"#/$defs/shape.Email","$defs":{"shape.Email":{"type":"boolean"}}}"##)?
+    let contact = Model.record("app.Contact").field(Field.email("mail")).build()?
+    let base = Model.record("app.Form")
+    assert conflict_on(base.clone().include(odd).include(contact), "shape.Email")
+    assert conflict_on(base.clone().include(contact).include(odd), "shape.Email")
+    // On its own it means what the import says.
+    let alone = base.field(Field.of("on", odd)).build()?
+    assert alone.is_valid_json(r#"{"on":true}"#) && !alone.is_valid_json(r#"{"on":"a@b.co"}"#)
+}
+
+// `name` is an object that holds an object without a name, which needs `key`.
+priv fn nesting(name: str, key: str) -> Description fails { Error } {
+    import("{\"type\":\"boolean\",\"$$defs\":{\"$name\":{\"type\":\"object\",\"properties\":{\"in\":{\"type\":\"object\",\"properties\":{\"$key\":{\"type\":\"boolean\"}},\"required\":[\"$key\"]}},\"required\":[\"in\"]}}}")?
+}
+
+test "schemas without names inside different definitions do not conflict" {
+    let base = Model.record("app.Form").include(nesting("X", "a")?).include(nesting("Y", "b")?)
+    let form = base.field(Field.model("x", "X")).field(Field.model("y", "Y")).build()?
+    let again = Description.from_json_schema_value(form.render(.Draft2020_12)?)?
+    for d in [form, again] {
+        assert d.is_valid_json(r#"{"x":{"in":{"a":true}},"y":{"in":{"b":true}}}"#)
+        assert !d.is_valid_json(r#"{"x":{"in":{"b":true}},"y":{"in":{"b":true}}}"#)
+        assert !d.is_valid_json(r#"{"x":{"in":{"a":true}},"y":{"in":{"a":true}}}"#)
+    }
+}
+
+test "a definition is the same whatever else its import holds" {
+    let address = r##""Address":{"type":"array","items":{"type":"string","minLength":1}}"##
+    let first = import("{\"type\":\"boolean\",\"$$defs\":{$address}}")?
+    let second = import("{\"type\":\"boolean\",\"$$defs\":{\"Z\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"minLength\":3}},$address}}")?
+    for pair in [(first.clone(), second.clone()), (second, first)] {
+        let form = Model.record("app.Form").include(pair.0).include(pair.1)
+            .field(Field.model("a", "Address")).field(Field.model("z", "Z")).build()?
+        assert form.is_valid_json(r#"{"a":["b"],"z":["abc"]}"#)
+        assert !form.is_valid_json(r#"{"a":[""],"z":["abc"]}"#)
+        assert !form.is_valid_json(r#"{"a":["b"],"z":["b"]}"#)
+    }
+}
+
+test "a generated name avoids the names of the schema" {
+    let d = import(r##"{"$ref":"#/$defs/X","$defs":{"X":{"type":"array","items":{"type":"string","minLength":1}},"X.inline_1":{"type":"boolean"}}}"##)?
+    let form = Model.record("app.Form").include(d).field(Field.model("x", "X")).field(Field.model("b", "X.inline_1")).build()?
+    assert form.is_valid_json(r#"{"x":["a"],"b":true}"#)
+    assert !form.is_valid_json(r#"{"x":[""],"b":true}"#)
+}
+
+test "a conflict in an import without definitions names its root" {
+    let lists = Vec.new<Description>()
+    for limit in 1..3 { lists.push(import("{\"type\":\"array\",\"items\":{\"type\":\"string\",\"minLength\":$limit}}")?) }
+    assert conflict_on(Model.record("app.Form").field(Field.of("a", lists[0])).field(Field.of("b", lists[1])), "root")
+    // A model of your own keeps its name in the error, whatever it is called.
+    let base = Model.record("app.Form").include(Model.record("app.inline_1").field(Field.str("a")).build()?)
+    assert conflict_on(base.include(Model.record("app.inline_1").field(Field.str("b")).build()?), "app.inline_1")
+}
+
+test "a built model and an import that says something else are refused, also one step further" {
+    let inner = Model.record("app.Q").field(Field.i32("n")).build()?
+    let changed = Model.record("app.Q").field(Field.i16("n")).build()?
+    let holder = Model.record("app.P").field(Field.of("q", inner)).build()?
+    let saved = import(std.json.encode(Model.record("app.H").field(Field.of("q", changed)).build()?.render(.Draft2020_12)?))?
+    let base = Model.record("app.Form")
+    assert conflict_on(base.clone().include(holder).include(saved), "app.Q")
+    assert conflict_on(base.include(saved).include(holder), "app.Q")
+}
+
+test "scoped renames references in lists, maps, nullable types, variants and values" {
+    let text = Model.value("T", .Str).min_len(2)
+    let named = TypeRef.named("T")
+    let form = Model.record("F").define(text.clone()).field(Field.map("map", named.clone()).optional())
+        .field(Field.model("maybe", "T").nullable().optional()).field(Field.list("list", TypeRef.nullable(named.clone())).optional())
+        .field(Field.model("plain", "T").optional()).build()?.scoped("one")?
+    assert form.is_valid_json(r#"{"map":{"a":"ab"},"maybe":"ab","list":["ab",null],"plain":"ab"}"#)
+    for bad in [r#"{"map":{"a":"a"}}"#, r#"{"maybe":"a"}"#, r#"{"list":["a"]}"#, r#"{"plain":"a"}"#] { assert !form.is_valid_json(bad) }
+    let event = Model.r#enum("E").define(text.clone()).variant("sent", [Field.model("body", "T")]).unit("read").build()?.scoped("two")?
+    assert event.is_valid_json(r#"{"sent":{"body":"ab"}}"#) && !event.is_valid_json(r#"{"sent":{"body":"a"}}"#)
+    let alias = Model.value("A", TypeRef.map(TypeRef.nullable(named))).define(text).build()?.scoped("three")?
+    assert alias.is_valid_json(r#"{"a":"ab","b":null}"#) && !alias.is_valid_json(r#"{"a":"a"}"#)
+    // All old names are free again, so these fit beside other models that use them.
+    assert form.find_def("T").is_none() && event.find_def("T").is_none() && alias.find_def("T").is_none()
+    let all = Model.record("T").field(Field.of("f", form)).field(Field.of("e", event)).field(Field.of("a", alias)).build()?
+    assert all.is_valid_json(r#"{"f":{"plain":"ab"},"e":"read","a":{}}"#)
+}
+
+test "a form field can have examples" {
+    let form = Model.record("t.Form").field(Field.str("name").examples(r#"["Ada"]"#)).build()?
+    let name = form.render(.Draft2020_12)?.get("properties")?.get("name")?
+    assert std.json.encode(name.get("examples")?) == r#"["Ada"]"#
+    for text in ["Ada", "[]", "{}"] {
+        let .Err(err) = try Model.record("t.Form").field(Field.str("name").examples(text)).build() else { assert(false); return }
+        assert err.issues[0].message.contains("`examples` needs a JSON list")
+    }
+}

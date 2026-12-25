@@ -1,0 +1,227 @@
+namespace shape_reading
+
+// JSON that is legal but unusual: a description of a Blood type reads it like `shape.parse`.
+
+priv fn verdicts<T: std.Json + shape.Validate + shape.Describe>(raw: str) -> (bool, bool) fails { shape.Error } {
+    ((try shape.parse<T>(raw)).is_ok(), shape.describe<T>()?.is_valid_json(raw))
+}
+
+@derive(shape.Schema)
+pub struct Numbers {
+    pub signed: Option<i64>
+    pub unsigned: Option<u64>
+    pub narrow: Option<i8>
+    pub float: Option<f64>
+    @shape.Number(min: 0) pub list: Vec<i32> = []
+    pub map: Map<str, u16> = Map.new()
+    pub patch: std.FieldPatch<i16>
+}
+
+test "integers written with a fraction, an exponent or a minus zero" {
+    let texts = ["0", "-0", "1", "-1", "1.0", "1e0", "1E0", "10e-1", "1e2", "0.0", "-0.0", "0e0", "127", "128", "1.5",
+        "9223372036854775807", "9223372036854775808", "18446744073709551615", "18446744073709551616", "1e19"]
+    let accepted: u64 = 0
+    for text in texts {
+        for shape_of in ["\"signed\":@", "\"unsigned\":@", "\"narrow\":@", "\"float\":@", "\"list\":[@]", "\"map\":{\"a\":@}", "\"patch\":@"] {
+            let (typed, described) = verdicts<Numbers>("{${shape_of.replace("@", text)}}")?
+            assert typed == described
+            if typed { accepted += 1 }
+        }
+    }
+    assert accepted > 40
+    assert verdicts<Numbers>(r#"{"signed":-0}"#)? == (true, true)
+    assert verdicts<Numbers>(r#"{"unsigned":-0}"#)? == (false, false)
+    assert verdicts<Numbers>(r#"{"signed":1.0}"#)? == (false, false)
+    assert verdicts<Vec<u8>>("[1.0]")? == (false, false)
+}
+
+test "an imported JSON Schema reads 1.0 as an integer, also next to Blood types" {
+    let imported = shape.Description.from_json_schema(r##"{
+        "type":"object",
+        "properties":{"n":{"type":"integer","minimum":0},"list":{"type":"array","items":{"type":"integer"}},"ref":{"$ref":"#/$defs/Small"}},
+        "$defs":{"Small":{"type":"integer","maximum":9}}
+    }"##)?
+    for raw in [r#"{"n":1.0}"#, r#"{"n":1e0}"#, r#"{"n":-0}"#, r#"{"list":[1.0,2e1]}"#, r#"{"ref":9.0}"#] {
+        assert imported.is_valid_json(raw)
+    }
+    for raw in [r#"{"n":1.5}"#, r#"{"n":-1.0}"#, r#"{"ref":10.0}"#] {
+        assert !imported.is_valid_json(raw)
+    }
+    // Each type keeps its own meaning when a runtime model combines them.
+    let .Named { id: imported_id } = imported.root.clone() else { return }
+    let typed = shape.describe<Numbers>()?
+    let .Named { id: typed_id } = typed.root.clone() else { return }
+    let both = shape.Model.record("app.Both")
+        .field(shape.Field.model("schema", imported_id).optional())
+        .field(shape.Field.model("typed", typed_id).optional())
+        .include(imported)
+        .include(typed)
+        .build()?
+    assert both.is_valid_json(r#"{"schema":{"n":1.0}}"#)
+    assert !both.is_valid_json(r#"{"typed":{"signed":1.0}}"#)
+    assert both.is_valid_json(r#"{"typed":{"signed":1}}"#)
+}
+
+@derive(shape.Schema, Copy)
+pub enum Choice { Empty, Loose { pub a: Option<u8>, pub b: u8 = 1 }, Strict { pub a: u8 }, Ruled { @shape.Number(min: 5) pub a: u8 = 1 } }
+@derive(shape.Schema, Copy)
+@shape.Schema(deny_unknown_fields)
+pub enum Closed { Empty, Loose { pub a: Option<u8> } }
+@derive(shape.Schema, Copy)
+@shape.Schema(tag: "kind")
+pub enum Kind { Empty, Full { pub a: u8 = 1 } }
+@derive(shape.Schema, Copy)
+@shape.Schema(tag: "kind", deny_unknown_fields)
+pub enum ClosedKind { Empty, Full { pub a: u8 = 1 } }
+
+test "every way to write an enum variant" {
+    let raws = [r#""Empty""#, r#"{"Empty":{}}"#, r#"{"Empty":{"x":1}}"#, r#"{"Empty":{"x":1,"x":2}}"#, r#"{"Empty":null}"#, r#"{"Empty":[]}"#,
+        r#"{"Empty":1}"#, r#"{"Empty":{},"Empty":{}}"#, r#"{}"#, r#""Loose""#, r#"{"Loose":{}}"#, r#"{"Loose":null}"#, r#"{"Loose":{"a":2,"x":1}}"#,
+        r#"{"Loose":{"a":2,"a":2}}"#, r#""Strict""#, r#"{"Strict":{}}"#, r#"{"Strict":{"a":1}}"#, r#""Ruled""#, r#"{"Ruled":{}}"#,
+        r#"{"Ruled":{"a":5}}"#, r#""Other""#, r#"{"Other":{}}"#]
+    for raw in raws {
+        let open = verdicts<Choice>(raw)?
+        assert open.0 == open.1
+        let closed = verdicts<Closed>(raw)?
+        assert closed.0 == closed.1
+    }
+    assert verdicts<Choice>(r#"{"Empty":{"x":1}}"#)? == (true, true) && verdicts<Closed>(r#"{"Empty":{"x":1}}"#)? == (false, false)
+    assert verdicts<Choice>(r#""Loose""#)? == (true, true)
+    assert verdicts<Choice>(r#""Strict""#)? == (false, false) && verdicts<Choice>(r#""Ruled""#)? == (false, false)
+}
+
+test "every way to write a tagged variant" {
+    let raws = [r#"{"kind":"Empty"}"#, r#"{"kind":"Empty","x":1}"#, r#"{"kind":"Empty","x":1,"x":2}"#, r#"{"kind":"Full","kind":"Full"}"#,
+        r#"{"kind":"Empty","kind":"Full"}"#, r#"{"kind":"Other","kind":"Full"}"#, r#"{"x":1,"kind":"Full","x":2}"#, r#"{"kind":"Full","a":1,"a":1}"#,
+        r#"{"a":1}"#, r#""Empty""#, r#"{"kind":1}"#, r#"{"kind":"Full","a":2}"#, r#"{"Empty":{}}"#]
+    for raw in raws {
+        let open = verdicts<Kind>(raw)?
+        assert open.0 == open.1
+        let closed = verdicts<ClosedKind>(raw)?
+        assert closed.0 == closed.1
+    }
+    assert verdicts<Kind>(r#"{"x":1,"kind":"Full","x":2}"#)? == (true, true)
+    assert verdicts<Kind>(r#"{"kind":"Full","kind":"Full"}"#)? == (false, false)
+}
+
+test "an imported variant keeps the one form its schema allows" {
+    let schema = shape.json_schema<Choice>()?
+    let imported = shape.Description.from_json_schema_value(schema)?
+    assert imported.is_valid_json(r#""Empty""#) && imported.is_valid_json(r#"{"Loose":{}}"#)
+    assert !imported.is_valid_json(r#"{"Empty":{}}"#) && !imported.is_valid_json(r#""Loose""#)
+}
+
+@derive(shape.Schema)
+pub struct Open {
+    @shape.Schema(alias: "b") pub a: u8
+    @shape.List(min_items: 2, max_items: 2) @shape.Number(max: 9) pub map: Map<str, u8> = Map.new()
+}
+@derive(shape.Schema)
+@shape.Schema(deny_unknown_fields)
+pub struct Shut { pub a: u8, pub inner: Option<Open> }
+@derive(shape.Schema, Copy)
+pub struct Aliased { @shape.Schema(alias: "b") pub a: u8 }
+@derive(shape.Schema)
+pub struct Maps { @shape.List(max_items: 1) pub models: Map<str, Shut> = Map.new(), pub nested: Map<str, Map<str, u8>> = Map.new() }
+
+test "a map key that is sent twice counts once, and its last value is checked" {
+    let maps = [r#"{"x":1,"x":2}"#, r#"{"x":1,"y":2,"x":3}"#, r#"{"x":1,"y":2}"#, r#"{"x":99,"y":2,"x":3}"#, r#"{"x":3,"y":2,"x":99}"#,
+        r#"{"x":"no","y":2,"x":3}"#, r#"{"x":300,"y":2,"x":3}"#, r#"{"x":1.0,"y":2,"x":3}"#, r#"{"x":1,"y":2,"\u0078":3}"#, r#"{"x":null,"y":1,"x":1}"#]
+    for map in maps {
+        let (typed, described) = verdicts<Open>("{\"a\":1,\"map\":$map}")?
+        assert typed == described
+    }
+    assert verdicts<Open>(r#"{"a":1,"map":{"x":99,"y":2,"x":3}}"#)? == (true, true)
+    assert verdicts<Open>(r#"{"a":1,"map":{"x":3,"y":2,"x":99}}"#)? == (false, false)
+    assert verdicts<Open>(r#"{"a":1,"map":{"x":1,"x":2}}"#)? == (false, false)
+
+    // A replaced model must still be readable, but its rules do not count.
+    let inner = r#"{"a":1,"inner":{"a":1,"map":{"x":99}}}"#
+    for raw in ["{\"m\":$inner,\"m\":{\"a\":2}}", "{\"m\":{\"a\":2},\"m\":$inner}", r#"{"m":{},"m":{"a":2}}"#, r#"{"m":{"a":1,"z":1},"m":{"a":2}}"#] {
+        let (typed, described) = verdicts<Maps>("{\"models\":$raw}")?
+        assert typed == described
+    }
+    assert verdicts<Maps>("{\"models\":{\"m\":$inner,\"m\":{\"a\":2}}}")? == (true, true)
+    assert verdicts<Maps>(r#"{"nested":{"m":{"x":"no","x":1},"m":{}}}"#)? == (false, false)
+}
+
+test "a repeated map key in a reference with its own limits" {
+    let desc = shape.Description.from_json_schema(r##"{
+        "type":"object",
+        "properties":{"m":{"$ref":"#/$defs/Map","maxProperties":1}},
+        "$defs":{"Map":{"type":"object","additionalProperties":{"type":"integer"}}}
+    }"##)?
+    assert desc.is_valid_json(r#"{"m":{"a":1,"a":2}}"#)
+    assert !desc.is_valid_json(r#"{"m":{"a":1,"b":2}}"#)
+}
+
+test "a repeated key is refused only if the model reads it or allows no unknown keys" {
+    for raw in [r#"{"a":1,"x":1,"x":2}"#, r#"{"a":1,"a":1}"#, r#"{"a":1,"b":1}"#, r#"{"b":1,"b":1}"#, r#"{"a":1,"x":1}"#, r#"{"a":1,"\u0061":1}"#] {
+        let open = verdicts<Aliased>(raw)?
+        assert open.0 == open.1
+        let shut = verdicts<Shut>(raw)?
+        assert shut.0 == shut.1
+    }
+    assert verdicts<Aliased>(r#"{"a":1,"x":{"y":1,"y":1},"x":2}"#)? == (true, true)
+    assert verdicts<Shut>(r#"{"a":1,"x":1,"x":2}"#)? == (false, false)
+}
+
+@derive(shape.Schema, Eq)
+pub struct Leaf {
+    @shape.Schema(alias: "k") pub key: str
+    pub size: u8 = 2
+    pub rate: f32 = 0.5
+    pub note: Option<str>
+    pub hint: Option<str> = .Some("h")
+    @shape.Schema(omit_empty) pub tags: Vec<str>
+    pub more: Map<str, Leaf> = Map.new()
+}
+@derive(shape.Schema, Eq)
+pub enum Part { Empty, Leafy { pub leaf: Leaf, pub count: u8 = 1 }, Loose { pub a: u8 = 1 } }
+@derive(shape.Schema, Eq, Copy)
+@shape.Schema(tag: "t")
+pub enum Tag { Empty, Sized { pub size: u8 = 1 } }
+@derive(shape.Schema)
+pub struct Distinct {
+    @shape.List(unique_items: true) pub leaves: Vec<Leaf> = []
+    @shape.List(unique_items: true) pub parts: Vec<Part> = []
+    @shape.List(unique_items: true) pub tags: Vec<Tag> = []
+    @shape.List(unique_items: true) pub maybe: Vec<Option<Leaf>> = []
+    @shape.List(unique_items: true) pub lists: Vec<Pack> = []
+}
+@derive(shape.Schema, Eq)
+@shape.Schema(transparent)
+pub struct Pack { pub items: Vec<f64> }
+
+test "distinct models are compared by what they hold, not by how the JSON is written" {
+    let same = [
+        r#""leaves":[{"key":"a"},{"key":"a","size":2}]"#, r#""leaves":[{"key":"a"},{"k":"a","rate":5e-1}]"#,
+        r#""leaves":[{"key":"a"},{"note":null,"key":"a"}]"#, r#""leaves":[{"key":"a"},{"key":"a","hint":"h","tags":[],"more":{}}]"#,
+        r#""leaves":[{"key":"a"},{"key":"a","other":1}]"#, r#""leaves":[{"key":"a","rate":0.1},{"key":"a","rate":0.10000000001}]"#,
+        r#""leaves":[{"key":"a","more":{"x":{"key":"b"}}},{"key":"a","more":{"x":{"key":"z"},"x":{"key":"b","size":2}}}]"#,
+        r#""parts":["Empty",{"Empty":{}}]"#, r#""parts":["Empty",{"Empty":{"x":1}}]"#, r#""parts":["Loose",{"Loose":{"a":1}}]"#,
+        r#""parts":[{"Leafy":{"leaf":{"key":"a"}}},{"Leafy":{"count":1,"leaf":{"key":"a","size":2}}}]"#,
+        r#""tags":[{"t":"Empty"},{"t":"Empty","x":1}]"#, r#""tags":[{"t":"Sized"},{"size":1,"t":"Sized"}]"#,
+        r#""maybe":[null,null]"#, r#""maybe":[{"key":"a"},{"key":"a","size":2}]"#, r#""lists":[[1,0],[1.0,-0]]"#,
+    ]
+    for list in same {
+        assert verdicts<Distinct>("{$list}")? == (false, false)
+    }
+    let different = [
+        r#""leaves":[{"key":"a"},{"key":"a","size":3}]"#, r#""leaves":[{"key":"a"},{"key":"a","hint":null}]"#,
+        r#""leaves":[{"key":"a"},{"key":"a","note":""}]"#, r#""leaves":[{"key":"a"},{"key":"a","tags":["x"]}]"#,
+        r#""parts":["Empty","Loose"]"#, r#""parts":["Loose",{"Loose":{"a":2}}]"#, r#""tags":[{"t":"Empty"},{"t":"Sized"}]"#,
+        r#""maybe":[null,{"key":"a"}]"#, r#""lists":[[1,0],[0,1]]"#,
+    ]
+    for list in different {
+        assert verdicts<Distinct>("{$list}")? == (true, true)
+    }
+}
+
+test "an imported list compares the JSON itself" {
+    let imported = shape.Description.from_json_schema(
+        r#"{"type":"array","uniqueItems":true,"items":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer","default":0}}}}"#,
+    )?
+    assert imported.is_valid_json(r#"[{"x":1},{"x":1,"y":0}]"#)
+    assert !imported.is_valid_json(r#"[{"x":1},{"x":1.0}]"#)
+}

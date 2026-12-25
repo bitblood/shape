@@ -1,0 +1,206 @@
+namespace qa_slots
+
+// A slot is a field's position. Every field here has its own limit, so a rule that ran on the
+// wrong slot would reject the baseline or miss a violation.
+
+// The kind of each field, in the order the declarations below use them.
+priv const NUMBER: u64 = 0
+priv const TEXT: u64 = 1
+priv const FREE: u64 = 2
+priv const DECIMAL: u64 = 3
+priv const LIST: u64 = 4
+priv const ITEMS: u64 = 5
+priv const CUSTOM: u64 = 6
+priv const OPTION: u64 = 7
+
+@derive(shape.Schema, shape_fixture_password.Password)
+pub struct Wide {
+    @shape.Str(max_len: 1) pub f0: str
+    @shape_fixture_password.Password(min_len: 2) pub f1: shape_fixture_password.PasswordStr
+    @shape.Str(min_len: 3) pub f2: Option<str>
+    @shape.List(max_items: 4) pub f3: Vec<u8>
+    @shape.Number(max: 5) pub f4: u8
+    @shape_fixture_password.Password(min_len: 6) pub f5: Map<str, shape_fixture_password.PasswordStr>
+    @shape.Decimal(max: "7.5") pub f6: f64
+    pub f7: u8
+    @shape.Number(max: 9) pub f8: Vec<u8>
+    @shape.Decimal(max: "10.5") pub f9: f64
+    pub f10: u8
+    @shape_fixture_password.Password(min_len: 12) pub f11: Map<str, shape_fixture_password.PasswordStr>
+    @shape_fixture_password.Password(min_len: 13) pub f12: shape_fixture_password.PasswordStr
+    @shape.Str(min_len: 14) pub f13: Option<str>
+    @shape.Str(max_len: 15) pub f14: str
+    @shape.List(max_items: 16) pub f15: Vec<u8>
+    @shape.Number(max: 17) pub f16: u8
+    @shape.Number(max: 18) pub f17: Vec<u8>
+    @shape_fixture_password.Password(min_len: 19) pub f18: Map<str, shape_fixture_password.PasswordStr>
+    @shape.Number(max: 20) pub f19: Vec<u8>
+    pub f20: u8
+    @shape_fixture_password.Password(min_len: 22) pub f21: shape_fixture_password.PasswordStr
+    @shape.Str(min_len: 23) pub f22: Option<str>
+    @shape.List(max_items: 24) pub f23: Vec<u8>
+    @shape.Number(max: 25) pub f24: u8
+    @shape.Decimal(max: "26.5") pub f25: f64
+    @shape.Str(max_len: 27) pub f26: str
+    @shape.Str(max_len: 28) pub f27: str
+    pub f28: u8
+    @shape.Number(max: 30) pub f29: Vec<u8>
+    @shape.Str(min_len: 31) pub f30: Option<str>
+    @shape_fixture_password.Password(min_len: 32) pub f31: Map<str, shape_fixture_password.PasswordStr>
+    @shape_fixture_password.Password(min_len: 33) pub f32: shape_fixture_password.PasswordStr
+    @shape.List(max_items: 34) pub f33: Vec<u8>
+    @shape.Number(max: 35) pub f34: u8
+    @shape.Decimal(max: "36.5") pub f35: f64
+    @shape.Number(max: 37) pub f36: Vec<u8>
+    @shape.List(max_items: 38) pub f37: Vec<u8>
+    @shape_fixture_password.Password(min_len: 39) pub f38: shape_fixture_password.PasswordStr
+    @shape.Number(max: 40) pub f39: u8
+    @shape.Str(max_len: 41) pub f40: str
+    @shape.Decimal(max: "42.5") pub f41: f64
+    @shape.Str(min_len: 43) pub f42: Option<str>
+    pub f43: u8
+    @shape_fixture_password.Password(min_len: 45) pub f44: Map<str, shape_fixture_password.PasswordStr>
+    @shape.Str(min_len: 46) pub f45: Option<str>
+    @shape_fixture_password.Password(min_len: 47) pub f46: shape_fixture_password.PasswordStr
+    @shape.Decimal(max: "48.5") pub f47: f64
+}
+
+priv fn wide_kinds() -> Vec<u64> { [1, 6, 7, 4, 0, 8, 3, 2, 5, 3, 2, 8, 6, 7, 1, 4, 0, 5, 8, 5, 2, 6, 7, 4, 0, 3, 1, 1, 2, 5, 7, 8, 6, 4, 0, 3, 5, 4, 6, 0, 1, 3, 7, 2, 8, 7, 6, 3] }
+
+@derive(shape.Schema, shape_fixture_password.Password)
+pub enum Several {
+    One {
+        @shape.Decimal(max: "1.5") pub f0: f64
+        @shape.Str(max_len: 2) pub f1: str
+        @shape.List(max_items: 3) pub f2: Vec<u8>
+        pub f3: u8
+        @shape_fixture_password.Password(min_len: 5) pub f4: shape_fixture_password.PasswordStr
+        @shape_fixture_password.Password(min_len: 6) pub f5: Map<str, shape_fixture_password.PasswordStr>
+        @shape.Str(min_len: 7) pub f6: Option<str>
+        @shape.Number(max: 8) pub f7: Vec<u8>
+        @shape.Number(max: 9) pub f8: u8
+    },
+    Two {
+        @shape_fixture_password.Password(min_len: 10) pub f9: Map<str, shape_fixture_password.PasswordStr>
+        @shape.Str(min_len: 11) pub f10: Option<str>
+        @shape.Str(max_len: 12) pub f11: str
+        pub f12: u8
+    },
+    None,
+    Three {
+        @shape.Str(max_len: 14) pub f13: str
+        pub f14: u8
+        @shape.Decimal(max: "16.5") pub f15: f64
+        @shape_fixture_password.Password(min_len: 17) pub f16: shape_fixture_password.PasswordStr
+        @shape.List(max_items: 18) pub f17: Vec<u8>
+        @shape.Str(min_len: 19) pub f18: Option<str>
+        @shape.Number(max: 20) pub f19: u8
+        @shape_fixture_password.Password(min_len: 21) pub f20: Map<str, shape_fixture_password.PasswordStr>
+        @shape.Number(max: 22) pub f21: Vec<u8>
+    },
+    Four {
+        @shape_fixture_password.Password(min_len: 23) pub f22: shape_fixture_password.PasswordStr
+        @shape.Str(min_len: 24) pub f23: Option<str>
+        @shape.Number(max: 25) pub f24: Vec<u8>
+        @shape.Str(max_len: 26) pub f25: str
+        @shape_fixture_password.Password(min_len: 27) pub f26: shape_fixture_password.PasswordStr
+        @shape.List(max_items: 28) pub f27: Vec<u8>
+    },
+}
+
+priv fn repeated(text: str, n: u64) -> str {
+    let out = ""
+    for _i in 0..n { out.push(text) }
+    out
+}
+
+// JSON that sits exactly on the limit `i + 1`, or one step past it.
+priv fn sample(kind: u64, i: u64, past: bool) -> str {
+    let limit = i + 1
+    let above = if past { limit + 1 } else { limit }
+    let below = if past { limit - 1 } else { limit }
+    match kind {
+        NUMBER => "$above",
+        TEXT => "\"${repeated("é", above)}\"",
+        FREE => "255",
+        DECIMAL => if past { "$limit.51" } else { "$limit.5" },
+        LIST => "[9${repeated(",9", above - 1)}]",
+        ITEMS => "[0,$above]",
+        CUSTOM => "\"${repeated("x", below)}\"",
+        OPTION => "\"${repeated("👍", below)}\"",
+        _ => "{\"k\":\"${repeated("x", below)}\"}",
+    }
+}
+
+priv fn suffix(kind: u64) -> str {
+    match kind {
+        ITEMS => "/1 max",
+        NUMBER | DECIMAL => " max",
+        TEXT => " max_len",
+        LIST => " max_items",
+        CUSTOM | OPTION => " min_len",
+        _ => "/k min_len",
+    }
+}
+
+// Fields `first..first + kinds.len()` as one object. `broken` goes one step past its limit.
+priv fn object(kinds: Vec<u64>, first: u64, broken: Option<u64>) -> str {
+    let out = "{"
+    for j in 0..kinds.len() {
+        if j > 0 { out.push(",") }
+        let i = first + j
+        out.push("\"f$i\":${sample(kinds[j], i, broken == .Some(j))}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn found(r: Result<(), shape.Error>) -> str {
+    let .Err(e) = r else { return "" }
+    let out: Vec<str> = []
+    for i in e.issues { out.push("${i.path} ${std.json.encode(i.code).replace("\"", "")}") }
+    std.text.join(out, ", ")
+}
+
+priv fn typed<T: std.Json + shape.Validate>(raw: str) -> str {
+    found(try { let _value = shape.parse<T>(raw)? })
+}
+
+priv fn described(d: shape.Description, raw: str) -> str {
+    found(try { let _value = d.validate_json(raw)? })
+}
+
+test "in a wide model each field reports its own limit and no other" {
+    let kinds = wide_kinds()
+    let desc = shape.describe<Wide>()?
+    let base = object(kinds, 0, .None)
+    assert typed<Wide>(base) == "" && described(desc, base) == ""
+    for j in 0..kinds.len() {
+        if kinds[j] == FREE { continue }
+        let raw = object(kinds, 0, .Some(j))
+        let want = "/f$j${suffix(kinds[j])}"
+        std.r#test.assert_eq("typed f$j", typed<Wide>(raw), want)
+        std.r#test.assert_eq("described f$j", described(desc, raw), want)
+    }
+}
+
+test "in an enum each payload field reports its own limit and no other" {
+    let desc = shape.describe<Several>()?
+    let variants: Vec<(str, u64, Vec<u64>)> = [
+        ("One", 0, [3, 1, 4, 2, 6, 8, 7, 5, 0]),
+        ("Two", 9, [8, 7, 1, 2]),
+        ("Three", 13, [1, 2, 3, 6, 4, 7, 0, 8, 5]),
+        ("Four", 22, [6, 7, 5, 1, 6, 4]),
+    ]
+    for (name, first, kinds) in variants {
+        let base = "{\"$name\":${object(kinds, first, .None)}}"
+        assert typed<Several>(base) == "" && described(desc, base) == ""
+        for j in 0..kinds.len() {
+            if kinds[j] == FREE { continue }
+            let raw = "{\"$name\":${object(kinds, first, .Some(j))}}"
+            let want = "/$name/f${first + j}${suffix(kinds[j])}"
+            std.r#test.assert_eq("typed $name $j", typed<Several>(raw), want)
+            std.r#test.assert_eq("described $name $j", described(desc, raw), want)
+        }
+    }
+}

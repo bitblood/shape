@@ -1,0 +1,662 @@
+namespace shape
+
+// --- Single-pass FieldPatch JSON runtime helpers ---
+
+priv fn jp_put_sep(mut out: [u8], mut at: u64, mut first: bool) {
+    if first {
+        first = false
+    } else {
+        std.json.put(mut out, mut at, ",")
+    }
+}
+
+priv fn jp_put_key(mut out: [u8], mut at: u64, mut first: bool, wire_name: str) {
+    jp_put_sep(mut out, mut at, mut first)
+    std.json.put_str(mut out, mut at, wire_name)
+    std.json.put(mut out, mut at, ":")
+}
+
+pub fn shape.internal.jp_put_patch<T: std.Json>(
+    val: std.FieldPatch<T>,
+    wire_name: str,
+    mut out: [u8],
+    mut at: u64,
+    mut first: bool,
+) {
+    match val {
+        .Unchanged => {}
+        .Clear => {
+            jp_put_key(mut out, mut at, mut first, wire_name)
+            std.json.put(mut out, mut at, "null")
+        }
+        .Set { value } => {
+            jp_put_key(mut out, mut at, mut first, wire_name)
+            std.Json.to_json(value, mut out, mut at)
+        }
+    }
+}
+
+pub fn shape.internal.jp_put_plain<T: std.Json>(
+    val: T,
+    wire_name: str,
+    mut out: [u8],
+    mut at: u64,
+    mut first: bool,
+) {
+    jp_put_key(mut out, mut at, mut first, wire_name)
+    std.Json.to_json(val, mut out, mut at)
+}
+
+pub fn shape.internal.jp_put_opt<T: std.Json>(val: Option<T>, wire_name: str, mut out: [u8], mut at: u64, mut first: bool) {
+    shape.internal.jp_put_plain(val, wire_name, mut out, mut at, mut first)
+}
+
+pub fn shape.internal.jp_put_opt_omit<T: std.Json>(
+    val: Option<T>,
+    wire_name: str,
+    mut out: [u8],
+    mut at: u64,
+    mut first: bool,
+) {
+    if val.is_none() {
+        return
+    }
+    shape.internal.jp_put_plain(val, wire_name, mut out, mut at, mut first)
+}
+
+pub fn shape.internal.jp_put_str_omit(val: str, wire_name: str, mut out: [u8], mut at: u64, mut first: bool) {
+    if val.len() == 0 {
+        return
+    }
+    shape.internal.jp_put_plain(val, wire_name, mut out, mut at, mut first)
+}
+
+pub fn shape.internal.jp_put_vec_omit<T: std.Json>(val: Vec<T>, wire_name: str, mut out: [u8], mut at: u64, mut first: bool) {
+    if val.len() == 0 {
+        return
+    }
+    shape.internal.jp_put_plain(val, wire_name, mut out, mut at, mut first)
+}
+
+pub fn shape.internal.jp_put_map_omit<T: std.Json>(val: Map<str, T>, wire_name: str, mut out: [u8], mut at: u64, mut first: bool) {
+    if val.len() == 0 {
+        return
+    }
+    shape.internal.jp_put_plain(val, wire_name, mut out, mut at, mut first)
+}
+
+pub fn shape.internal.jp_expect_open(bytes: [u8], mut at: u64, depth: u64) fails { std.json.Bad } {
+    std.json.check_depth_at(bytes, at, depth)?
+    let start = std.json.skip_ws(bytes, at)
+    let tok = std.json.lex(bytes, mut at)
+    if tok != .Open {
+        fail std.json.Bad {
+            at: start,
+            field: .None,
+            expected: "{",
+            found: tok,
+        }
+    }
+}
+
+pub fn shape.internal.jp_next_key(bytes: [u8], mut at: u64, mut first: bool) -> Option<str> fails { std.json.Bad } {
+    let probe = at
+    let tok = std.json.lex(bytes, mut probe)
+    if tok == .Close {
+        at = probe
+        return .None
+    }
+    if !first {
+        if tok != .Comma {
+            fail std.json.Bad {
+                at: std.json.skip_ws(bytes, at),
+                field: .None,
+                expected: ",",
+                found: tok,
+            }
+        }
+        at = probe
+    } else {
+        first = false
+    }
+    let key_start = std.json.skip_ws(bytes, at)
+    let key_probe = key_start
+    let ktok = std.json.lex(bytes, mut key_probe)
+    if ktok != .Str {
+        fail std.json.Bad {
+            at: key_start,
+            field: .None,
+            expected: "field name",
+            found: ktok,
+        }
+    }
+    let key = std.Json.from_json_at<str>(bytes, mut at, 0)?
+    let colon_pos = std.json.skip_ws(bytes, at)
+    let ctok = std.json.lex(bytes, mut at)
+    if ctok != .Colon {
+        fail std.json.Bad {
+            at: colon_pos,
+            field: .None,
+            expected: ":",
+            found: ctok,
+        }
+    }
+    .Some(key)
+}
+
+pub fn shape.internal.jp_decode_patch<T: std.Json>(
+    bytes: [u8],
+    mut at: u64,
+    depth: u64,
+    field_name: str,
+) -> std.FieldPatch<T> fails { std.json.Bad } {
+    let start = std.json.skip_ws(bytes, at)
+    let probe = start
+    let tok = std.json.lex(bytes, mut probe)
+    if tok == .Null {
+        at = probe
+        return .Clear
+    }
+    .Set { value: shape.internal.jp_decode_field<T>(bytes, mut at, depth, field_name)? }
+}
+
+pub fn shape.internal.jp_decode_field<T: std.Json>(
+    bytes: [u8],
+    mut at: u64,
+    depth: u64,
+    field_name: str,
+) -> T fails { std.json.Bad } {
+    std.Json.from_json_at<T>(bytes, mut at, depth + 1) catch {
+        std.json.Bad { at: bat, field, expected, found } => {
+            let f = match field {
+                .Some(existing) => Option.Some(existing),
+                .None => Option.Some(field_name.clone()),
+            }
+            fail std.json.Bad { at: bat, field: f, expected: expected, found: found }
+        }
+    }
+}
+
+pub fn shape.internal.jp_dup_error(at: u64, field_name: str) fails { std.json.Bad } {
+    fail std.json.Bad {
+        at: at,
+        field: .Some(field_name.clone()),
+        expected: "a unique field",
+        found: .Str,
+    }
+}
+
+pub fn shape.internal.jp_unknown_error(at: u64, key: str) fails { std.json.Bad } {
+    fail std.json.Bad {
+        at: at,
+        field: .Some(key.clone()),
+        expected: "a known field",
+        found: .Str,
+    }
+}
+
+pub fn shape.internal.jp_absent_error<T>() -> T fails { std.json.Bad } {
+    fail std.json.Bad {
+        at: 0,
+        field: .None,
+        expected: "object",
+        found: .Missing,
+    }
+}
+
+pub fn shape.internal.jp_unwrap_required<T>(move opt: Option<T>, at: u64, field_name: str) -> T fails { std.json.Bad } {
+    match opt {
+        .Some(v) => v,
+        .None => fail std.json.Bad {
+            at: at,
+            field: .Some(field_name.clone()),
+            expected: "a required field",
+            found: .Missing,
+        },
+    }
+}
+
+pub fn shape.internal.jp_unwrap_default<T: std.Default>(move opt: Option<T>) -> T {
+    match opt {
+        .Some(v) => v,
+        .None => std.Default.default<T>(),
+    }
+}
+
+// Replace a declared default with the value that was sent, if any.
+pub fn shape.internal.jp_set_if_sent<T>(mut field: T, move sent: Option<T>) {
+    if sent is .Some(v) { field = v }
+}
+
+pub fn shape.internal.jp_opt_some<T>(move v: T) -> Option<T> { .Some(v) }
+pub fn shape.internal.jp_opt_none<T>() -> Option<T> { .None }
+pub fn shape.internal.jp_patch_unchanged<T>() -> std.FieldPatch<T> { .Unchanged }
+
+// --- Delegated std.meta.derive_json helper (for ordinary non-PATCH models) ---
+
+priv fn filter_fields_for_json(fields: Vec<std.meta.Field>) -> Vec<std.meta.Field> {
+    [std.meta.Field {
+        name: f.name.clone(),
+        ty: f.ty,
+        born: f.born.clone(),
+        attrs: filter_json_attrs(f.attrs),
+        refined: f.refined.clone(),
+        default: f.default.clone(),
+        doc: f.doc.clone(),
+        private: f.private,
+    } for f in fields]
+}
+
+priv fn filter_def_info_for_json(info: std.meta.DefInfo) -> std.meta.DefInfo {
+    let shape: std.meta.DefShape = match info.shape {
+        .Struct { linear, fields } => {
+            .Struct { linear: linear, fields: filter_fields_for_json(fields) }
+        }
+        .Enum { linear, variants } => {
+            let nv: Vec<std.meta.Variant> = []
+            for i in 0..variants.len() {
+                let v = variants[i]
+                nv.push(std.meta.Variant {
+                    name: v.name.clone(),
+                    fields: filter_fields_for_json(v.fields),
+                    attrs: filter_json_attrs(v.attrs),
+                    doc: v.doc.clone(),
+                    positional: v.positional,
+                    private: v.private,
+                })
+            }
+            .Enum { linear: linear, variants: nv }
+        }
+        other => other.clone(),
+    }
+    std.meta.DefInfo {
+        name: info.name.clone(),
+        shape: shape,
+        doc: info.doc.clone(),
+        ..info.clone()
+    }
+}
+
+priv fn delegate_derive_json(
+    s: std.meta.Schema,
+    json_trait: std.meta.Def,
+    json_uses: Vec<std.meta.Def>,
+) -> std.meta.DerivePlan {
+    let json_types: Vec<std.meta.TyNode> = s.types.clone()
+    let self_ty_id = std.meta.Ty { id: json_types.len() }
+    json_types.push(.SelfType)
+
+    let json_defs: Vec<std.meta.DefInfo> = []
+    for idx in 0..s.defs.len() {
+        let fd = filter_def_info_for_json(s.defs[idx])
+        if idx == json_trait.id {
+            let fixed_shape: std.meta.DefShape = match fd.shape {
+                .Trait { fns } => {
+                    let nf: Vec<std.meta.FnSig> = []
+                    for i in 0..fns.len() {
+                        let f = fns[i].clone()
+                        if i == 0 {
+                            let np = f.params.clone()
+                            np[0] = std.meta.ParamSig { ty: self_ty_id, ..np[0].clone() }
+                            nf.push(std.meta.FnSig { params: np, ..f })
+                        } else {
+                            nf.push(std.meta.FnSig { return_type: self_ty_id, ..f })
+                        }
+                    }
+                    .Trait { fns: nf }
+                }
+                other => other.clone(),
+            }
+            json_defs.push(std.meta.DefInfo { shape: fixed_shape, ..fd })
+        } else {
+            json_defs.push(fd)
+        }
+    }
+
+    let json_def_attrs: Vec<Vec<std.meta.AttrArg>> = []
+    for i in 0..s.def_attrs.len() {
+        json_def_attrs.push(filter_json_attrs(s.def_attrs[i]))
+    }
+
+    let json_implemented: Vec<std.meta.Ty> = []
+    for tid in 0..s.types.len() {
+        json_implemented.push(std.meta.Ty { id: tid })
+    }
+
+    let json_schema = std.meta.Schema {
+        target: s.target,
+        trait_def: json_trait,
+        defs: json_defs,
+        types: json_types,
+        implemented: json_implemented,
+        uses: json_uses.clone(),
+        layouts: s.layouts.clone(),
+        def_attrs: json_def_attrs,
+    }
+    std.meta.derive_json(json_schema)
+}
+
+// --- Single-pass FieldPatch JSON AST codegen ---
+
+priv struct JsonPatchUses {
+    pub json_trait: std.meta.Def
+    pub json_put: std.meta.Def
+    pub skip_value_at: std.meta.Def
+    pub put_patch: std.meta.Def
+    pub put_plain: std.meta.Def
+    pub put_opt: std.meta.Def
+    pub put_opt_omit: std.meta.Def
+    pub put_str_omit: std.meta.Def
+    pub put_vec_omit: std.meta.Def
+    pub put_map_omit: std.meta.Def
+    pub expect_open: std.meta.Def
+    pub next_key: std.meta.Def
+    pub decode_patch: std.meta.Def
+    pub decode_field: std.meta.Def
+    pub dup_error: std.meta.Def
+    pub unknown_error: std.meta.Def
+    pub absent_error: std.meta.Def
+    pub unwrap_required: std.meta.Def
+    pub unwrap_default: std.meta.Def
+    pub set_if_sent: std.meta.Def
+    pub opt_some: std.meta.Def
+    pub opt_none: std.meta.Def
+    pub patch_unchanged: std.meta.Def
+    pub option_enum: std.meta.Def
+    pub field_patch_enum: std.meta.Def
+}
+
+priv fn mk_call_typed(
+    mut b: std.meta.Builder,
+    f: std.meta.Def,
+    targs: Vec<std.meta.Ty>,
+    args: Vec<std.meta.CallArg>,
+) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .Call {
+        callee: f,
+        type_args: targs.clone(),
+        has_member: false,
+        member: "",
+        args: args.clone(),
+    })
+}
+
+priv fn mk_assign(mut b: std.meta.Builder, name: str, val: std.meta.Expr) -> std.meta.Expr {
+    let place = std.meta.local(mut b, name)
+    std.meta.push_expr(mut b, .Assign { place: place, value: val })
+}
+
+// A field with a declared default. The decoder leaves it out of the struct literal, so the
+// compiler fills in the default, whatever expression it is. A value that was sent replaces it.
+priv fn has_declared_default(f: ParsedField) -> bool {
+    !(f.default_kind is .Required)
+}
+
+priv fn mk_prop(mut b: std.meta.Builder, e: std.meta.Expr) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .Propagate { value: e })
+}
+
+// The statement of `to_json` that writes one field.
+priv fn encode_field(mut b: std.meta.Builder, u: JsonPatchUses, f: ParsedField) -> std.meta.Expr {
+    let value = std.meta.field_expr(mut b, std.meta.param(mut b, 0), f.name)
+    let name = std.meta.str_lit(mut b, f.wire_name)
+    let args: Vec<std.meta.CallArg> = [
+        std.meta.read_arg(value),
+        std.meta.read_arg(name),
+        std.meta.inout_arg(std.meta.param(mut b, 1)),
+        std.meta.inout_arg(std.meta.param(mut b, 2)),
+        std.meta.inout_arg(std.meta.local(mut b, "_jp_first")),
+    ]
+    match f.carrier {
+        .FieldPatch => mk_call_typed(mut b, u.put_patch, [f.unwrapped_ty], args),
+        .Option => mk_call_typed(mut b, if f.omit_empty { u.put_opt_omit } else { u.put_opt }, [f.unwrapped_ty], args),
+        .Plain => match f.target_kind {
+            .Str if f.omit_empty => std.meta.fn_call(mut b, u.put_str_omit, args),
+            .Vec if f.omit_empty => std.meta.fn_call(mut b, u.put_vec_omit, args),
+            .Map if f.omit_empty => std.meta.fn_call(mut b, u.put_map_omit, args),
+            _ => mk_call_typed(mut b, u.put_plain, [f.ty], args),
+        },
+    }
+}
+
+// to_json(x: Self, mut out: [u8], mut at: u64)
+priv fn encoder_body(parsed: ParsedTarget, mut b: std.meta.Builder, u: JsonPatchUses) -> std.meta.Expr {
+    let out_p = std.meta.param(mut b, 1)
+    let at_p = std.meta.param(mut b, 2)
+    let stmts: Vec<std.meta.Expr> = []
+    let open_lit = std.meta.str_lit(mut b, "{")
+    stmts.push(std.meta.fn_call(mut b, u.json_put, [std.meta.inout_arg(out_p), std.meta.inout_arg(at_p), std.meta.read_arg(open_lit)]))
+    for f in parsed.fields { stmts.push(encode_field(mut b, u, f)) }
+    let close_lit = std.meta.str_lit(mut b, "}")
+    stmts.push(std.meta.fn_call(mut b, u.json_put, [std.meta.inout_arg(out_p), std.meta.inout_arg(at_p), std.meta.read_arg(close_lit)]))
+    let bool_ty = std.meta.push_ty(mut b, .Bool)
+    std.meta.let_expr(mut b, "_jp_first", bool_ty, std.meta.bool_lit(mut b, true), std.meta.block_stmts(mut b, stmts))
+}
+
+// What the decoder does with a key that is no field: fail, or skip its value.
+priv fn unknown_key(parsed: ParsedTarget, mut b: std.meta.Builder, u: JsonPatchUses) -> std.meta.Expr {
+    let bytes_p = std.meta.param(mut b, 0)
+    let dat_p = std.meta.param(mut b, 1)
+    let depth_p = std.meta.param(mut b, 2)
+    let key_loc = std.meta.local(mut b, "_jp_key")
+    if parsed.header.deny_unknown_fields {
+        mk_prop(mut b, std.meta.fn_call(mut b, u.unknown_error, [
+            std.meta.read_arg(dat_p),
+            std.meta.read_arg(key_loc),
+        ]))
+    } else {
+        let one_u64 = std.meta.push_expr(mut b, .LitU64 { value: 1 })
+        let d_plus_1 = std.meta.bin(mut b, .Add, depth_p, one_u64)
+        mk_prop(mut b, std.meta.fn_call(mut b, u.skip_value_at, [
+            std.meta.read_arg(bytes_p),
+            std.meta.inout_arg(dat_p),
+            std.meta.read_arg(d_plus_1),
+        ]))
+    }
+}
+
+// If `_jp_key` is this field, decode its value. Otherwise go on with `otherwise`.
+priv fn decode_key(mut b: std.meta.Builder, u: JsonPatchUses, f: ParsedField, index: u64, otherwise: std.meta.Expr) -> std.meta.Expr {
+    let bytes_p = std.meta.param(mut b, 0)
+    let dat_p = std.meta.param(mut b, 1)
+    let depth_p = std.meta.param(mut b, 2)
+    let key_loc = std.meta.local(mut b, "_jp_key")
+    let seen_name = std.meta.numbered("_jp_seen_", index)
+    let val_name = std.meta.numbered("_jp_val_", index)
+    let wlit = std.meta.str_lit(mut b, f.wire_name)
+
+    let key_eq = std.meta.bin(mut b, .Eq, key_loc, wlit)
+    let cond = match f.alias {
+        .Some(al) => {
+            let alit = std.meta.str_lit(mut b, al)
+            let aeq = std.meta.bin(mut b, .Eq, key_loc, alit)
+            std.meta.bin(mut b, .Or, key_eq, aeq)
+        }
+        .None => key_eq,
+    }
+
+    let dup_call = mk_prop(mut b, std.meta.fn_call(mut b, u.dup_error, [
+        std.meta.read_arg(dat_p),
+        std.meta.read_arg(wlit),
+    ]))
+    let dup_check = std.meta.if_expr(mut b, std.meta.local(mut b, seen_name), dup_call, std.meta.unit(mut b))
+    let set_seen = mk_assign(mut b, seen_name, std.meta.bool_lit(mut b, true))
+
+    let hold_missing = f.carrier == .Plain || has_declared_default(f)
+    let decode_assign = match f.carrier {
+        .FieldPatch => {
+            let dec = mk_prop(mut b, mk_call_typed(mut b, u.decode_patch, [f.unwrapped_ty], [
+                std.meta.read_arg(bytes_p),
+                std.meta.inout_arg(dat_p),
+                std.meta.read_arg(depth_p),
+                std.meta.read_arg(wlit),
+            ]))
+            mk_assign(mut b, val_name, dec)
+        }
+        .Option | .Plain => {
+            let dec = mk_prop(mut b, mk_call_typed(mut b, u.decode_field, [f.ty], [
+                std.meta.read_arg(bytes_p),
+                std.meta.inout_arg(dat_p),
+                std.meta.read_arg(depth_p),
+                std.meta.read_arg(wlit),
+            ]))
+            let held = if hold_missing {
+                mk_call_typed(mut b, u.opt_some, [f.ty], [std.meta.CallArg { convention: .Move, value: dec }])
+            } else {
+                dec
+            }
+            mk_assign(mut b, val_name, held)
+        }
+    }
+    let match_body = std.meta.block_stmts(mut b, [dup_check, set_seen, decode_assign])
+    std.meta.if_expr(mut b, cond, match_body, otherwise)
+}
+
+// Read all keys: `loop { match next_key() { .Some(_jp_key) => { dispatch; continue }, .None => break } }`.
+priv fn decode_loop(mut b: std.meta.Builder, u: JsonPatchUses, dispatch: std.meta.Expr) -> std.meta.Expr {
+    let bytes_p = std.meta.param(mut b, 0)
+    let dat_p = std.meta.param(mut b, 1)
+    let dfirst_loc = std.meta.local(mut b, "_jp_dfirst")
+    let next_k = mk_prop(mut b, std.meta.fn_call(mut b, u.next_key, [
+        std.meta.read_arg(bytes_p),
+        std.meta.inout_arg(dat_p),
+        std.meta.inout_arg(dfirst_loc),
+    ]))
+    let some_pat = std.meta.push_pat(mut b, .Variant {
+        ty: u.option_enum,
+        variant: "Some",
+        fields: [std.meta.PatField { name: "value", pat: std.meta.bind_pat(mut b, "_jp_key") }],
+    })
+    let none_pat = std.meta.push_pat(mut b, .Variant {
+        ty: u.option_enum,
+        variant: "None",
+        fields: [],
+    })
+    let recur_e = std.meta.push_expr(mut b, .Recur { args: [] })
+    let some_arm = std.meta.arm(mut b, some_pat, std.meta.block_stmts(mut b, [dispatch, recur_e]))
+    let none_arm = std.meta.arm(mut b, none_pat, std.meta.push_expr(mut b, .Break { value: std.meta.unit(mut b) }))
+    let loop_body = std.meta.match_expr(mut b, next_k, [some_arm, none_arm])
+    std.meta.push_expr(mut b, .TailLoop { inits: [], body: loop_body })
+}
+
+// Assemble the struct from the decoded locals, then replace the declared defaults.
+priv fn decoded_struct(s: std.meta.Schema, parsed: ParsedTarget, mut b: std.meta.Builder, u: JsonPatchUses, self_ty: std.meta.Ty) -> std.meta.Expr {
+    let dat_p = std.meta.param(mut b, 1)
+    let model_loc = std.meta.local(mut b, "_jp_model")
+    let struct_inits: Vec<std.meta.FieldInit> = []
+    let set_sent: Vec<std.meta.Expr> = []
+    for i in 0..parsed.fields.len() {
+        let f = parsed.fields[i]
+        let val_loc = std.meta.local(mut b, std.meta.numbered("_jp_val_", i))
+        let mv_val = std.meta.CallArg { convention: .Move, value: val_loc }
+        if has_declared_default(f) {
+            let place = std.meta.field_expr(mut b, model_loc, f.name)
+            set_sent.push(mk_call_typed(mut b, u.set_if_sent, [f.ty], [std.meta.inout_arg(place), mv_val]))
+            continue
+        }
+        let fin_val = if f.carrier != .Plain {
+            val_loc
+        } else if f.has_default_attr || f.omit_empty {
+            mk_call_typed(mut b, u.unwrap_default, [f.ty], [mv_val])
+        } else {
+            let wlit = std.meta.str_lit(mut b, f.wire_name)
+            mk_prop(mut b, mk_call_typed(mut b, u.unwrap_required, [f.ty], [
+                mv_val,
+                std.meta.read_arg(dat_p),
+                std.meta.read_arg(wlit),
+            ]))
+        }
+        struct_inits.push(std.meta.FieldInit { name: f.name.clone(), value: fin_val })
+    }
+    let struct_e = std.meta.push_expr(mut b, .StructInit {
+        ty: s.target,
+        type_args: [],
+        fields: struct_inits,
+    })
+    if set_sent.len() == 0 {
+        struct_e
+    } else {
+        std.meta.let_expr(mut b, "_jp_model", self_ty, struct_e, std.meta.block_tail(mut b, set_sent, model_loc))
+    }
+}
+
+// `let _jp_seen_i = false` and `let _jp_val_i = ..` for every field, around `body`.
+priv fn with_field_locals(parsed: ParsedTarget, mut b: std.meta.Builder, u: JsonPatchUses, body: std.meta.Expr) -> std.meta.Expr {
+    let bool_ty = std.meta.push_ty(mut b, .Bool)
+    let wrapped = body
+    let wi = parsed.fields.len()
+    while wi > 0 {
+        wi -= 1
+        let f = parsed.fields[wi]
+        let seen_name = std.meta.numbered("_jp_seen_", wi)
+        let val_name = std.meta.numbered("_jp_val_", wi)
+        let (val_ty, init_val) = if f.carrier == .FieldPatch {
+            (f.ty, mk_call_typed(mut b, u.patch_unchanged, [f.unwrapped_ty], []))
+        } else if f.carrier == .Plain || has_declared_default(f) {
+            (
+                std.meta.push_ty(mut b, .Named { def: u.option_enum, args: [f.ty] }),
+                mk_call_typed(mut b, u.opt_none, [f.ty], []),
+            )
+        } else {
+            (f.ty, mk_call_typed(mut b, u.opt_none, [f.unwrapped_ty], []))
+        }
+        wrapped = std.meta.let_expr(mut b, val_name, val_ty, init_val, wrapped)
+        wrapped = std.meta.let_expr(mut b, seen_name, bool_ty, std.meta.bool_lit(mut b, false), wrapped)
+    }
+    wrapped
+}
+
+// from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad }
+priv fn decoder_body(s: std.meta.Schema, parsed: ParsedTarget, mut b: std.meta.Builder, u: JsonPatchUses, self_ty: std.meta.Ty) -> std.meta.Expr {
+    let bytes_p = std.meta.param(mut b, 0)
+    let dat_p = std.meta.param(mut b, 1)
+    let depth_p = std.meta.param(mut b, 2)
+    let dispatch = unknown_key(parsed, mut b, u)
+    let i = parsed.fields.len()
+    while i > 0 {
+        i -= 1
+        dispatch = decode_key(mut b, u, parsed.fields[i], i, dispatch)
+    }
+    let loop_e = decode_loop(mut b, u, dispatch)
+    let built = decoded_struct(s, parsed, mut b, u, self_ty)
+    let expect_open_e = mk_prop(mut b, std.meta.fn_call(mut b, u.expect_open, [
+        std.meta.read_arg(bytes_p),
+        std.meta.inout_arg(dat_p),
+        std.meta.read_arg(depth_p),
+    ]))
+    let body = std.meta.block_tail(mut b, [expect_open_e, loop_e], built)
+    let bool_ty = std.meta.push_ty(mut b, .Bool)
+    std.meta.let_expr(mut b, "_jp_dfirst", bool_ty, std.meta.bool_lit(mut b, true), with_field_locals(parsed, mut b, u, body))
+}
+
+/// Build the 4 `impl std.Json` methods (`to_json`, `from_json`, `from_json_at`, `absent`)
+/// for a record containing one or more direct `std.FieldPatch<T>` fields.
+priv fn build_json_patch_fns(
+    s: std.meta.Schema,
+    parsed: ParsedTarget,
+    mut b: std.meta.Builder,
+    u: JsonPatchUses,
+) -> Vec<std.meta.ImplFn> {
+    let self_ty = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+
+    // from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad }
+    let fj_bytes = std.meta.param(mut b, 0)
+    let fj_at = std.meta.param(mut b, 1)
+    let zero_u64 = std.meta.push_expr(mut b, .LitU64 { value: 0 })
+    let fj_call = std.meta.trait_call_typed(mut b, u.json_trait, "from_json_at", [self_ty], [
+        std.meta.read_arg(fj_bytes),
+        std.meta.inout_arg(fj_at),
+        std.meta.read_arg(zero_u64),
+    ])
+    let from_json_body = mk_prop(mut b, fj_call)
+
+    // absent() -> Self fails { std.json.Bad }
+    let absent_body = mk_prop(mut b, mk_call_typed(mut b, u.absent_error, [self_ty], []))
+
+    [
+        std.meta.ImplFn { name: "to_json", overflow: .Default, body: encoder_body(parsed, mut b, u) },
+        std.meta.ImplFn { name: "from_json", overflow: .Default, body: from_json_body },
+        std.meta.ImplFn { name: "from_json_at", overflow: .Default, body: decoder_body(s, parsed, mut b, u, self_ty) },
+        std.meta.ImplFn { name: "absent", overflow: .Default, body: absent_body },
+    ]
+}

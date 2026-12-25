@@ -1,0 +1,641 @@
+namespace shape
+
+// --- Errors, limits and context ---
+
+/// Canonical validation, decode, limit, and profile issue codes.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum IssueCode {
+    Decode,
+    Missing,
+    Min,
+    Gt,
+    Max,
+    Lt,
+    MultipleOf,
+    Finite,
+    MinLen,
+    MaxLen,
+    StartsWith,
+    EndsWith,
+    MinItems,
+    MaxItems,
+    UniqueItems,
+    Format,
+    Custom,
+    InvalidLimits,
+    LimitExceeded,
+    UnsupportedProfile,
+}
+
+/// A single structured failure reported by `shape`.
+@derive(Eq, Show, std.Json)
+pub struct Issue {
+    pub path: str
+    pub code: IssueCode
+    pub message: str
+    @std.Json(omit_empty)
+    pub at: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub field: Option<str> = .None
+}
+
+/// Structured error returned by all fallible `shape` operations.
+@derive(Eq, Show, std.Json)
+pub struct Error {
+    pub issues: Vec<Issue>
+    pub truncated: bool = false
+}
+
+/// Resource budgets for `shape.parse_with` and `shape.validate_with`.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub max_input_bytes: u64 = 8_388_608
+    pub max_depth: u64 = 128
+    pub max_issues: u64 = 64
+    pub max_path_bytes: u64 = 4096
+    pub max_unique_comparisons: u64 = 1_000_000
+}
+
+pub fn Limits.default() -> Limits {
+    Limits {}
+}
+
+pub fn Limits.validate(l: Limits) fails { Error } {
+    if l.max_input_bytes == 0 {
+        fail Error.single("", .InvalidLimits, "max_input_bytes must be greater than zero")
+    }
+    if l.max_depth == 0 {
+        fail Error.single("", .InvalidLimits, "max_depth must be greater than zero")
+    }
+    if l.max_depth > std.json.MAX_DEPTH {
+        fail Error.single("", .InvalidLimits, "max_depth exceeds std.json.MAX_DEPTH")
+    }
+    if l.max_issues == 0 {
+        fail Error.single("", .InvalidLimits, "max_issues must be greater than zero")
+    }
+    if l.max_path_bytes == 0 {
+        fail Error.single("", .InvalidLimits, "max_path_bytes must be greater than zero")
+    }
+    if l.max_unique_comparisons == 0 {
+        fail Error.single("", .InvalidLimits, "max_unique_comparisons must be greater than zero")
+    }
+}
+
+pub fn Error.single(path: str, code: IssueCode, message: str) -> Error {
+    let issues: Vec<Issue> = [
+        Issue {
+            path: path.clone(),
+            code: code,
+            message: message.clone(),
+        },
+    ]
+    Error {
+        issues: issues,
+        truncated: false,
+    }
+}
+
+pub fn Error.from_json_bad(bad: std.json.Bad, max_path_bytes: u64) -> Error {
+    let is_missing = bad.found is .Missing
+    let code = if is_missing { IssueCode.Missing } else { IssueCode.Decode }
+    let message = json_bad_message(bad)
+    let field_opt: Option<str> = match bad.field {
+        .Some(f) => {
+            let needed = shape.internal.escaped_segment_len(f)
+            if needed < max_path_bytes {
+                .Some(f.clone())
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+    let issues: Vec<Issue> = [
+        Issue {
+            path: "",
+            code: code,
+            message: message,
+            at: .Some(bad.at),
+            field: field_opt,
+        },
+    ]
+    Error {
+        issues: issues,
+        truncated: false,
+    }
+}
+
+/// Compute the byte length of `seg` after RFC 6901 escaping (`~` -> `~0`, `/` -> `~1`).
+pub fn shape.internal.escaped_segment_len(seg: str) -> u64 {
+    let n = seg.len()
+    let extra: u64 = 0
+    for i in 0..n {
+        let b = seg.byte(i)
+        if b == 0x7e || b == 0x2f {
+            extra += 1
+        }
+    }
+    n + extra
+}
+
+/// Append `seg` with RFC 6901 escaping (`~` -> `~0`, `/` -> `~1`) into `out`.
+pub fn shape.internal.escape_pointer_segment(seg: str, mut out: std.bytes.Bytes) {
+    let n = seg.len()
+    for i in 0..n {
+        let b = seg.byte(i)
+        if b == 0x7e {
+            out.push_byte(0x7e)
+            out.push_byte(0x30)
+        } else if b == 0x2f {
+            out.push_byte(0x7e)
+            out.push_byte(0x31)
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn decimal_u64_len(n: u64) -> u64 {
+    if n < 10 {
+        return 1
+    }
+    let v = n
+    let digits: u64 = 0
+    while v > 0 {
+        v = v / 10
+        digits += 1
+    }
+    digits
+}
+
+priv enum PathSeg {
+    Empty,
+    Key { value: str, added_bytes: u64 },
+    Index { value: u64, added_bytes: u64 },
+}
+
+priv fn PathSeg.added(s: PathSeg) -> u64 {
+    match s {
+        .Empty => 0,
+        .Key { added_bytes, .. } => added_bytes,
+        .Index { added_bytes, .. } => added_bytes,
+    }
+}
+
+priv fn PathSeg.format_into(s: PathSeg, mut out: std.bytes.Bytes) {
+    match s {
+        .Empty => {}
+        .Key { value, .. } => {
+            out.push_byte(0x2f)
+            shape.internal.escape_pointer_segment(value, mut out)
+        }
+        .Index { value, .. } => {
+            out.push_byte(0x2f)
+            out.push_u64(value)
+        }
+    }
+}
+
+/// Limit- and RFC 6901 pointer-aware validation context.
+/// Uses inline storage for shallow paths (`<= 16` segments) so valid shallow visits
+/// allocate zero heap memory.
+pub struct Context {
+    priv lim: Limits
+    priv depth: u64 = 0
+    priv path_bytes: u64 = 0
+    priv comparisons: u64 = 0
+    priv seg_len: u64 = 0
+    priv s0: PathSeg = .Empty
+    priv s1: PathSeg = .Empty
+    priv s2: PathSeg = .Empty
+    priv s3: PathSeg = .Empty
+    priv s4: PathSeg = .Empty
+    priv s5: PathSeg = .Empty
+    priv s6: PathSeg = .Empty
+    priv s7: PathSeg = .Empty
+    priv s8: PathSeg = .Empty
+    priv s9: PathSeg = .Empty
+    priv s10: PathSeg = .Empty
+    priv s11: PathSeg = .Empty
+    priv s12: PathSeg = .Empty
+    priv s13: PathSeg = .Empty
+    priv s14: PathSeg = .Empty
+    priv s15: PathSeg = .Empty
+    priv overflow: Vec<PathSeg> = []
+    priv issues: Vec<Issue> = []
+    priv truncated: bool = false
+    priv is_stopped: bool = false
+    // Record only what stops a typed model from reading the value, not broken rules.
+    priv reading_only: bool = false
+}
+
+pub fn Context.new(limits: Limits) -> Context fails { Error } {
+    Limits.validate(limits)?
+    Context { lim: limits }
+}
+
+pub fn Context.issue_count(ctx: Context) -> u64 {
+    ctx.issues.len()
+}
+
+pub fn Context.stopped(ctx: Context) -> bool {
+    ctx.is_stopped
+}
+
+priv fn Context.set_inline(mut ctx: Context, idx: u64, move seg: PathSeg) {
+    match idx {
+        0 => { ctx.s0 = seg }
+        1 => { ctx.s1 = seg }
+        2 => { ctx.s2 = seg }
+        3 => { ctx.s3 = seg }
+        4 => { ctx.s4 = seg }
+        5 => { ctx.s5 = seg }
+        6 => { ctx.s6 = seg }
+        7 => { ctx.s7 = seg }
+        8 => { ctx.s8 = seg }
+        9 => { ctx.s9 = seg }
+        10 => { ctx.s10 = seg }
+        11 => { ctx.s11 = seg }
+        12 => { ctx.s12 = seg }
+        13 => { ctx.s13 = seg }
+        14 => { ctx.s14 = seg }
+        15 => { ctx.s15 = seg }
+        _ => {}
+    }
+}
+
+priv fn Context.take_inline(mut ctx: Context, idx: u64) -> PathSeg {
+    match idx {
+        0 => std.mem.replace(mut ctx.s0, move PathSeg.Empty),
+        1 => std.mem.replace(mut ctx.s1, move PathSeg.Empty),
+        2 => std.mem.replace(mut ctx.s2, move PathSeg.Empty),
+        3 => std.mem.replace(mut ctx.s3, move PathSeg.Empty),
+        4 => std.mem.replace(mut ctx.s4, move PathSeg.Empty),
+        5 => std.mem.replace(mut ctx.s5, move PathSeg.Empty),
+        6 => std.mem.replace(mut ctx.s6, move PathSeg.Empty),
+        7 => std.mem.replace(mut ctx.s7, move PathSeg.Empty),
+        8 => std.mem.replace(mut ctx.s8, move PathSeg.Empty),
+        9 => std.mem.replace(mut ctx.s9, move PathSeg.Empty),
+        10 => std.mem.replace(mut ctx.s10, move PathSeg.Empty),
+        11 => std.mem.replace(mut ctx.s11, move PathSeg.Empty),
+        12 => std.mem.replace(mut ctx.s12, move PathSeg.Empty),
+        13 => std.mem.replace(mut ctx.s13, move PathSeg.Empty),
+        14 => std.mem.replace(mut ctx.s14, move PathSeg.Empty),
+        15 => std.mem.replace(mut ctx.s15, move PathSeg.Empty),
+        _ => PathSeg.Empty,
+    }
+}
+
+priv fn Context.format_inline(ctx: Context, idx: u64, mut out: std.bytes.Bytes) {
+    match idx {
+        0 => PathSeg.format_into(ctx.s0, mut out),
+        1 => PathSeg.format_into(ctx.s1, mut out),
+        2 => PathSeg.format_into(ctx.s2, mut out),
+        3 => PathSeg.format_into(ctx.s3, mut out),
+        4 => PathSeg.format_into(ctx.s4, mut out),
+        5 => PathSeg.format_into(ctx.s5, mut out),
+        6 => PathSeg.format_into(ctx.s6, mut out),
+        7 => PathSeg.format_into(ctx.s7, mut out),
+        8 => PathSeg.format_into(ctx.s8, mut out),
+        9 => PathSeg.format_into(ctx.s9, mut out),
+        10 => PathSeg.format_into(ctx.s10, mut out),
+        11 => PathSeg.format_into(ctx.s11, mut out),
+        12 => PathSeg.format_into(ctx.s12, mut out),
+        13 => PathSeg.format_into(ctx.s13, mut out),
+        14 => PathSeg.format_into(ctx.s14, mut out),
+        15 => PathSeg.format_into(ctx.s15, mut out),
+        _ => {}
+    }
+}
+
+priv fn Context.format_pointer(ctx: Context) -> str {
+    if ctx.seg_len == 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(ctx.path_bytes)
+    let inline_n = if ctx.seg_len < 16 { ctx.seg_len } else { 16 }
+    for i in 0..inline_n {
+        Context.format_inline(ctx, i, mut out)
+    }
+    let ov_len = ctx.overflow.len()
+    for i in 0..ov_len {
+        if ctx.overflow.get_view(i) is .Some(seg) {
+            PathSeg.format_into(seg, mut out)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => "/invalid-utf8"
+    }
+}
+
+priv fn Context.stop_limit(mut ctx: Context, message: str) {
+    if ctx.issues.len() < ctx.lim.max_issues {
+        let ptr = Context.format_pointer(ctx)
+        ctx.issues.push(move Issue {
+            path: ptr,
+            code: .LimitExceeded,
+            message: message.clone(),
+        })
+    }
+    ctx.truncated = true
+    ctx.is_stopped = true
+}
+
+pub fn Context.enter_container(mut ctx: Context) -> bool {
+    if ctx.is_stopped {
+        return false
+    }
+    if ctx.depth >= ctx.lim.max_depth {
+        let limit = quantity(ctx.lim.max_depth, "level")
+        Context.stop_limit(mut ctx, "Must be nested no more than $limit deep")
+        return false
+    }
+    ctx.depth += 1
+    true
+}
+
+pub fn Context.leave_container(mut ctx: Context) {
+    if ctx.depth > 0 {
+        ctx.depth -= 1
+    }
+}
+
+pub fn Context.push_key(mut ctx: Context, key: str) -> bool {
+    Context.push_sized_key(mut ctx, key, shape.internal.escaped_segment_len(key))
+}
+
+/// The same with the length already known: `esc_len` is `shape.internal.escaped_segment_len(key)`.
+pub fn shape.internal.push_name(mut ctx: Context, key: str, esc_len: u64) -> bool {
+    Context.push_sized_key(mut ctx, key, esc_len)
+}
+
+priv fn Context.push_sized_key(mut ctx: Context, key: str, esc_len: u64) -> bool {
+    if !Context.has_path_room(mut ctx, esc_len) { return false }
+    Context.push_segment(mut ctx, .Key { value: key.clone(), added_bytes: esc_len + 1 }, esc_len + 1)
+    true
+}
+
+pub fn Context.push_index(mut ctx: Context, index: u64) -> bool {
+    let digits = decimal_u64_len(index)
+    if !Context.has_path_room(mut ctx, digits) { return false }
+    Context.push_segment(mut ctx, .Index { value: index, added_bytes: digits + 1 }, digits + 1)
+    true
+}
+
+// Whether a segment of `len` bytes and its slash still fit in the path. If not, validation stops.
+priv fn Context.has_path_room(mut ctx: Context, len: u64) -> bool {
+    if ctx.is_stopped { return false }
+    let remaining = ctx.lim.max_path_bytes - ctx.path_bytes
+    if remaining == 0 || len > remaining - 1 {
+        let limit = quantity(ctx.lim.max_path_bytes, "byte")
+        Context.stop_limit(mut ctx, "The field path exceeds the limit of $limit")
+        return false
+    }
+    true
+}
+
+priv fn Context.push_segment(mut ctx: Context, move seg: PathSeg, added: u64) {
+    if ctx.seg_len < 16 {
+        let idx = ctx.seg_len
+        Context.set_inline(mut ctx, idx, move seg)
+    } else {
+        ctx.overflow.push(move seg)
+    }
+    ctx.seg_len += 1
+    ctx.path_bytes += added
+}
+
+pub fn Context.pop_segment(mut ctx: Context) {
+    if ctx.seg_len == 0 {
+        return
+    }
+    ctx.seg_len -= 1
+    let popped = if ctx.seg_len < 16 {
+        let idx = ctx.seg_len
+        Context.take_inline(mut ctx, idx)
+    } else {
+        ctx.overflow.pop() catch {
+            NotFound { .. } => PathSeg.Empty
+        }
+    }
+    let added = PathSeg.added(popped)
+    if ctx.path_bytes >= added {
+        ctx.path_bytes -= added
+    } else {
+        ctx.path_bytes = 0
+    }
+}
+
+pub fn Context.record(mut ctx: Context, code: IssueCode, message: str) {
+    if ctx.is_stopped || (ctx.reading_only && code != .Decode && code != .Missing) {
+        return
+    }
+    if ctx.issues.len() >= ctx.lim.max_issues {
+        ctx.truncated = true
+        ctx.is_stopped = true
+        return
+    }
+    let ptr = Context.format_pointer(ctx)
+    ctx.issues.push(move Issue {
+        path: ptr,
+        code: code,
+        message: message.clone(),
+    })
+}
+
+pub fn Context.charge_comparison(mut ctx: Context) -> bool {
+    if ctx.is_stopped {
+        return false
+    }
+    if ctx.comparisons >= ctx.lim.max_unique_comparisons {
+        let limit = quantity(ctx.lim.max_unique_comparisons, "comparison")
+        Context.stop_limit(mut ctx, "Checking for duplicate items exceeded the limit of $limit")
+        return false
+    }
+    ctx.comparisons += 1
+    true
+}
+
+pub fn Context.finish(move ctx: Context) fails { Error } {
+    if ctx.issues.len() > 0 {
+        fail Error {
+            issues: ctx.issues,
+            truncated: ctx.truncated,
+        }
+    }
+    if ctx.truncated {
+        fail Error.single("", .LimitExceeded, "Validation stopped because a limit was reached")
+    }
+}
+
+// --- Messages ---
+
+// Build messages only on failed checks. Show the rule, never the submitted value.
+priv fn quantity(count: u64, unit: str) -> str {
+    let plural = if count == 1 { "" } else { "s" }
+    "$count $unit$plural"
+}
+
+priv fn count_message(direction: str, count: u64, unit: str) -> str {
+    "Must contain $direction ${quantity(count, unit)}"
+}
+
+priv fn input_size_message(limit: u64) -> str {
+    let size = quantity(limit, "byte")
+    "Input must contain at most $size"
+}
+
+priv fn affix_message(start: bool, text: str) -> str {
+    // Quote short schema literals, including control characters. Keep very long
+    // prefixes and suffixes out of repeated errors on collection elements.
+    if text.len() > 80 {
+        return if start { "Must start with the required prefix" } else { "Must end with the required suffix" }
+    }
+    let quoted = std.json.encode(text)
+    if start { "Must start with $quoted" } else { "Must end with $quoted" }
+}
+
+priv fn format_message(fmt: str) -> str {
+    let .Some(id) = builtin_format_named(fmt) else { return "Must match the required format" }
+    BUILTIN_FORMATS[id.to_u64()].message.clone()
+}
+
+// Small enums can show the allowed wire values. Keep a fixed upper bound on
+// work and message length for imported schemas or large sets of variants.
+priv fn choice_message(variants: [VariantSchema], tagged: bool) -> str {
+    let fallback = "Must be one of the allowed values"
+    if variants.is_empty() || variants.len() > 5 { return fallback }
+    let names: Vec<str> = []
+    let size: u64 = 0
+    for v in variants {
+        if !tagged && !v.fields.is_empty() { return fallback }
+        if v.wire_name.len() > 64 { return fallback }
+        let name = std.json.encode(v.wire_name)
+        size += name.len()
+        if size > 160 { return fallback }
+        names.push(move name)
+    }
+    if names.len() == 1 { return "Must be ${names[0]}" }
+    let list = std.text.join(names, ", ")
+    "Must be one of $list"
+}
+
+priv fn integer_range_message(signed: bool, bits: u8) -> str {
+    let lo = int_implicit_min(signed, bits)
+    let hi = int_implicit_max(signed, bits)
+    "Must be an integer between $lo and $hi"
+}
+
+priv fn received_type(expected: str, actual: str) -> str {
+    "Expected $expected, received $actual"
+}
+
+priv fn value_type_message(expected: str, value: std.json.Value) -> str {
+    let actual = match value {
+        .Null => "null",
+        .Bool { .. } => "a boolean",
+        .Str { .. } => "a string",
+        .Number { .. } => "a number",
+        .List { .. } => "an array",
+        .Object { .. } => "an object",
+    }
+    received_type(expected, actual)
+}
+
+// Bad.expected can come from a user-defined codec. Only translate known
+// expectations and token kinds. Never include a codec's free-form text.
+priv fn json_bad_message(bad: std.json.Bad) -> str {
+    let actual = match bad.found {
+        .Missing => return "This field is required",
+        .End => return "Unexpected end of JSON input",
+        .Null => "null",
+        .True | .False => "a boolean",
+        .Str => "a string",
+        .Number => "a number",
+        .Open => "an object",
+        .OpenList => "an array",
+        _ => return "Invalid JSON syntax",
+    }
+    let expected = match bad.expected {
+        "str" | "a string" => "a string",
+        "bool" | "a boolean" => "a boolean",
+        "a list" | "an array" => "an array",
+        "an object" | "object" | "{" => "an object",
+        "field name" => return "Expected a quoted field name",
+        ":" => return "Expected a colon after the field name",
+        "," => return "Expected a comma between values",
+        "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" => {
+            if bad.found is .Number {
+                let bits: u8 = match bad.expected {
+                    "i8" | "u8" => 8,
+                    "i16" | "u16" => 16,
+                    "i32" | "u32" => 32,
+                    _ => 64,
+                }
+                return integer_range_message(bad.expected.starts_with("i"), bits)
+            }
+            "an integer"
+        }
+        "f32" | "f64" | "a number" => {
+            if bad.found is .Number { return "Must be a finite number within the supported range" }
+            "a number"
+        }
+        "a unique field" => return "Provide each field only once",
+        "a known field" => return "This field is not allowed",
+        "a JSON value" => return "Expected a valid JSON value",
+        _ => return "The JSON value does not match the expected format",
+    }
+    if expected == actual { return "The JSON value does not match the expected format" }
+    received_type(expected, actual)
+}
+
+// A derived float stores an exact decimal coefficient and exponent. Keep all
+// its digits and bound the output even for very large or very small exponents.
+priv fn decimal_text(d: DecVal) -> str {
+    let n = U128 { hi: d.hi, lo: d.lo }
+    if u128_is_zero(n) { return "0" }
+    let sign = if d.neg { "-" } else { "" }
+    let buf: [u8; 39] = [0; 39]
+    let pos: u64 = 39
+    while !u128_is_zero(n) {
+        pos -= 1
+        buf[pos] = 0x30 + u128_mod10(n).to_u8()
+        n = u128_div10(n)
+    }
+    let digits = std.bytes.to_str(buf[pos..39]) catch {
+        std.Malformed { .. } => return "the configured bound",
+    }
+    let len = digits.len().to_i64()
+    if d.exp < -len - 6 || d.exp > 38 - len {
+        return "$sign${digits}e${d.exp}"
+    }
+    let point = len + d.exp
+    let out = sign
+    if point <= 0 {
+        out.push("0.")
+        for _i in 0..(-point).to_u64() { out.push("0") }
+        out.push(digits)
+    } else if point < len {
+        let split = point.to_u64()
+        out.push(digits[0..split])
+        out.push(".")
+        out.push(digits[split..digits.len()])
+    } else {
+        out.push(digits)
+        for _i in 0..d.exp.to_u64() { out.push("0") }
+    }
+    out
+}
+
+priv fn record_bound(mut ctx: Context, code: IssueCode, bound: str) {
+    let message = match code {
+        .Min => "Must be greater than or equal to $bound",
+        .Gt => "Must be greater than $bound",
+        .Max => "Must be less than or equal to $bound",
+        .Lt => "Must be less than $bound",
+        .MultipleOf => "Must be a multiple of $bound",
+        _ => "Must satisfy the numeric constraint",
+    }
+    ctx.record(code, message)
+}
