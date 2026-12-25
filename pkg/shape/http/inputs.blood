@@ -1,0 +1,379 @@
+namespace shape.http.internal
+
+// --- What OpenAPI knows about each input ---
+
+// What the generated `{T}.Http.openapi` knows about each validated input. The routes, methods and
+// names on the wire come from Blood's own contract.
+
+/// One validated argument with its Draft 2020-12 schema.
+pub struct Input {
+    pub name: str
+    /// The fields are separate query parameters or form fields.
+    pub grouped: bool = false
+    pub validated: bool = true
+    pub schema: std.json.Value
+}
+
+/// The validated inputs of one endpoint, in the order of `http.ApiContract.endpoints`.
+pub struct RouteInputs {
+    pub operation: str
+    /// Unique in the document: a mounted operation starts with the names of its mounts.
+    pub id: str
+    /// Path parameters of the enclosing mounts. Blood's contract leaves them out.
+    pub inherited: Vec<Input> = []
+    pub inputs: Vec<Input> = []
+}
+
+/// Collects the inputs of a service and of the services mounted in it.
+pub struct Inputs {
+    pub routes: Vec<RouteInputs> = []
+    priv prefix: str = ""
+    priv inherited: Vec<Input> = []
+}
+
+pub fn Inputs.new() -> Inputs { Inputs {} }
+
+/// `@derive(shape.http.Api)` implements this for `{T}.Http.Routes`. A mounted service without it
+/// does not validate its inputs, so mounting one takes `@shape.http.skip`.
+pub trait InputTable {
+    fn push_inputs(mut out: Inputs) fails { shape.Error }
+    /// Uses the constants that must hold for the routes. The routes call it, because generated
+    /// code can name a constant that comes after it only through an impl.
+    fn use_route_checks()
+}
+
+pub fn begin_route(mut out: Inputs, operation: str) {
+    out.routes.push(RouteInputs {
+        operation: operation.clone(),
+        id: "${out.prefix}$operation",
+        inherited: out.inherited.clone(),
+    })
+}
+
+/// A JSON body, or one value in the URL, a header or a cookie.
+pub fn route_input<T: shape.Describe>(mut out: Inputs, name: str) fails { shape.Error } {
+    let input = Input { name: name.clone(), schema: shape.json_schema<T>()? }
+    out.routes[out.routes.len() - 1].inputs.push(move input)
+}
+
+/// A query struct or a form.
+pub fn route_group<T: shape.Describe>(
+    mut out: Inputs, name: str, required: Vec<bool>, wire_names: Vec<str>,
+) fails { shape.Error } {
+    let input = Input { name: name.clone(), grouped: true, schema: group_schema<T>(name, required, wire_names)? }
+    out.routes[out.routes.len() - 1].inputs.push(move input)
+}
+
+pub fn mount_input<T: shape.Describe>(mut out: Inputs, name: str) fails { shape.Error } {
+    out.inherited.push(Input { name: name.clone(), schema: shape.json_schema<T>()? })
+}
+
+/// A path parameter of a mount that opted out: any text.
+pub fn skipped_mount_input(mut out: Inputs, name: str) {
+    out.inherited.push(Input { name: name.clone(), validated: false, schema: api_object("type", api_text("string")) })
+}
+
+/// Adds the routes of a mounted service. `added` is the number of `mount_input` calls before it.
+pub fn mount<R: InputTable>(mut out: Inputs, operation: str, added: u64) fails { shape.Error } {
+    let prefix = out.prefix.clone()
+    out.prefix = "$prefix${operation}_"
+    R.push_inputs(mut out)?
+    leave_mount(mut out, move prefix, added)
+}
+
+/// A mounted service that opted out of validation.
+pub fn skipped_mount<R: http.ApiTable>(mut out: Inputs, operation: str, added: u64) {
+    let prefix = out.prefix.clone()
+    out.prefix = "$prefix${operation}_"
+    let endpoints: Vec<http.EndpointContract> = []
+    R.push_endpoints("", mut endpoints)
+    for ep in endpoints { begin_route(mut out, ep.operation) }
+    leave_mount(mut out, move prefix, added)
+}
+
+priv fn leave_mount(mut out: Inputs, move prefix: str, added: u64) {
+    out.prefix = prefix
+    out.inherited.truncate(out.inherited.len() - added)
+}
+
+/// The schema of a query struct or a form uses HTTP's field names and defaults. The JSON form of
+/// the same struct can have other names, and defaults that apply only to JSON.
+pub fn group_schema<T: shape.Describe>(
+    name: str, required: Vec<bool>, wire_names: Vec<str>,
+) -> std.json.Value fails { shape.Error } {
+    let desc = shape.describe<T>()?
+    let .Named { id } = desc.root() else { fail input_error(name, "expected a struct") }
+    let .Some(record) = desc.find_def(id) else { fail input_error(name, "missing definition") }
+    let .Record { fields, .. } = record.kind else { fail input_error(name, "expected a struct") }
+    if fields.len() != required.len() || fields.len() != wire_names.len() {
+        fail input_error(name, "HTTP and Shape field counts differ")
+    }
+    let adjusted = fields.clone()
+    for i in 0..adjusted.len() {
+        adjusted[i].wire_name = wire_names[i].clone()
+        if required[i] {
+            adjusted[i].presence = .Required
+            adjusted[i].default_value = .None
+        } else {
+            adjusted[i].presence = .Optional
+        }
+    }
+    let root = desc.root().to_owned()
+    let g = shape.GraphBuilder.new()
+    for def in desc.defs() {
+        let ts = def.clone()
+        if ts.id == id { ts.kind = .Record { fields: adjusted.clone(), deny_unknown_fields: false } }
+        g.add_type(move ts)
+    }
+    g.finish(move root)?.render(.Draft2020_12)?
+}
+
+priv fn input_error(name: str, detail: str) -> shape.Error {
+    shape.Error.single("", .UnsupportedProfile, "$name: $detail")
+}
+
+// --- Checks that run when the program is built ---
+
+/// The first enum name that OpenAPI documents for `T` and the server refuses. JSON and HTTP have
+/// separate renames, so the two can differ. Generated code tests this at compile time.
+pub fn refused_name<T: shape.Describe + http.ParamValue>() -> Option<str> fails { shape.Error } {
+    let desc = shape.describe<T>()?
+    for name in enum_names(desc, desc.root()) {
+        if (try http.ParamValue.from_param<T>(name)).is_err() { return .Some(name.clone()) }
+    }
+    .None
+}
+
+priv fn enum_names(desc: shape.Description, ty: shape.TypeRef) -> Vec<str> {
+    match ty {
+        .Vec { item } | .Nullable { inner: item } => enum_names(desc, item.view()),
+        .Named { id } => {
+            let .Some(ts) = desc.find_def(id) else { return [] }
+            match ts.kind {
+                .Enum { variants, .. } => [v.wire_name.clone() for v in variants],
+                .Value { inner, .. } => enum_names(desc, inner),
+                .Record { .. } => [],
+            }
+        }
+        _ => [],
+    }
+}
+
+pub fn require_same_names<T: shape.Describe + http.ParamValue>() {
+    // `openapi` describes the type again and returns this error with its message.
+    let refused = refused_name<T>() catch { shape.Error { .. } => return }
+    assert(refused.is_none())
+}
+
+/// Whether `T` declares an option that `http.Query` cannot honor: it knows one name for each
+/// field, and accepts other keys because another argument may read them.
+pub fn has_json_only_option<T: shape.Describe>() -> bool fails { shape.Error } {
+    let desc = shape.describe<T>()?
+    let .Named { id } = desc.root() else { return false }
+    let .Some(ts) = desc.find_def(id) else { return false }
+    let .Record { fields, deny_unknown_fields } = ts.kind else { return false }
+    deny_unknown_fields || fields.any(|f| f.alias.is_some())
+}
+
+// `shape.describe` runs defaults that are no literals, so one that crashes stops the build here too.
+pub fn require_no_json_only_options<T: shape.Describe>() {
+    // `require_description` reports this error under its own name.
+    let found = has_json_only_option<T>() catch { shape.Error { .. } => return }
+    assert(!found)
+}
+
+/// The model of a query struct or a form can be described, so the check above has looked at it.
+pub fn require_description<T: shape.Describe>() { assert((try shape.describe<T>()).is_ok()) }
+
+/// Uses the constant of a check, so that it is evaluated.
+pub fn build_checked(_ok: bool) {}
+
+// --- Reading inputs ---
+
+// Read one input. Only routes generated by `@derive(shape.http.Api)` call these: each replaces
+// the function of the same purpose in `http.internal` and also takes the argument's name.
+//
+// Blood's errors can contain the submitted value, and so can the text of a custom
+// `http.ParamValue`. Every message here is fixed text instead.
+
+@derive(Copy)
+priv enum Kind { Query, Form, Header, Cookie }
+
+priv fn Kind.noun(kind: Kind) -> str {
+    match kind { .Query => "query parameter", .Form => "form field", .Header => "header", .Cookie => "cookie" }
+}
+
+/// The JSON body, decoded once. Issues keep the field and the byte offset of `shape.parse`.
+pub fn body<T: std.Json>(req: http.Request, parameter: str) -> T fails { http.Answered } {
+    require_body(req)?
+    std.json.decode_bytes<T>(req.body_bytes()) catch {
+        bad => fail invalid(parameter, shape.Error.from_json_bad(bad, shape.Limits.default().max_path_bytes)),
+    }
+}
+
+// An invalid span is a transport error. body_bytes would return an empty slice for it.
+priv fn require_body(req: http.Request) fails { http.Answered } {
+    if req.body_span.off.to_u64() + req.body_span.len.to_u64() > req.rx.len() {
+        fail http.Answered { answer: http.Response.status(400) }
+    }
+}
+
+/// A form body, read with the same decoder as a query struct.
+pub fn form<Q: http.Query>(req: http.Request, parameter: str) -> Q fails { http.Answered } {
+    require_body(req)?
+    let malformed = "Use valid percent encoding and UTF-8 in the form body"
+    let raw = std.bytes.to_str(req.body_bytes()) catch {
+        std.Malformed { .. } => fail unreadable(parameter, malformed),
+    }
+    let pairs = http.parse_query_pairs(raw) catch {
+        _ => fail unreadable(parameter, malformed),
+    }
+    group<Q>(pairs, parameter, .Form)?
+}
+
+/// The query string. A malformed one may have no trustworthy key, so no argument is named.
+pub fn query_pairs(req: http.Request) -> Vec<(str, str)> fails { http.Answered } {
+    http.internal.query_pairs(req) catch {
+        http.Answered { .. } => fail unreadable("query", "Use valid percent encoding and UTF-8 in the query string"),
+    }
+}
+
+pub fn query<T: http.ParamValue>(
+    pairs: [(str, str)], key: str, last_wins: bool, parameter: str,
+) -> T fails { http.Answered } {
+    http.internal.query_decode_req<T>(pairs, key, last_wins) catch {
+        err => fail pair_failure(parameter, err, .Query, false),
+    }
+}
+
+pub fn query_optional<T: http.ParamValue>(
+    pairs: [(str, str)], key: str, last_wins: bool, parameter: str,
+) -> Option<T> fails { http.Answered } {
+    http.internal.query_decode_opt<T>(pairs, key, last_wins) catch {
+        err => fail pair_failure(parameter, err, .Query, false),
+    }
+}
+
+pub fn query_list<T: http.ParamValue>(
+    pairs: [(str, str)], key: str, parameter: str,
+) -> Vec<T> fails { http.Answered } {
+    http.internal.query_decode_vec<T>(pairs, key) catch {
+        err => fail pair_failure(parameter, err, .Query, false),
+    }
+}
+
+pub fn query_struct<Q: http.Query>(pairs: [(str, str)], parameter: str) -> Q fails { http.Answered } {
+    group<Q>(pairs, parameter, .Query)?
+}
+
+priv fn group<Q: http.Query>(pairs: [(str, str)], parameter: str, kind: Kind) -> Q fails { http.Answered } {
+    http.Query.from_query_pairs<Q>(pairs) catch {
+        err => fail pair_failure(parameter, err, kind, true),
+    }
+}
+
+/// A path parameter or wildcard. A value that cannot be read means that no such resource exists,
+/// so it is a `404`. Blood answers a bad escape with a `400`.
+pub fn path<T: http.ParamValue>(
+    req: http.Request, offset: u8, slot: u64, mode: http.internal.PathMode,
+) -> T fails { http.Answered } {
+    let text = http.internal.path_param<str>(req, offset, slot, mode)?
+    http.ParamValue.from_param<T>(text) catch {
+        _ => fail http.Answered { answer: http.problem(404, "invalid path parameter") },
+    }
+}
+
+pub fn header<T: http.ParamValue>(req: http.Request, name: str, parameter: str) -> T fails { http.Answered } {
+    header_optional<T>(req, name, parameter)? ?? fail absent(parameter, name, .Header)
+}
+
+pub fn header_optional<T: http.ParamValue>(
+    req: http.Request, name: str, parameter: str,
+) -> Option<T> fails { http.Answered } {
+    let .Some(raw) = req.header(name) else { return .None }
+    .Some(text<T>(raw, name, parameter, .Header)?)
+}
+
+pub fn cookie<T: http.ParamValue>(req: http.Request, name: str, parameter: str) -> T fails { http.Answered } {
+    cookie_optional<T>(req, name, parameter)? ?? fail absent(parameter, name, .Cookie)
+}
+
+pub fn cookie_optional<T: http.ParamValue>(
+    req: http.Request, name: str, parameter: str,
+) -> Option<T> fails { http.Answered } {
+    let .Some(raw) = http.cookie_str_opt(req.wire(), req.rx.view_of(), name) else { return .None }
+    .Some(text<T>(raw, name, parameter, .Cookie)?)
+}
+
+priv fn text<T: http.ParamValue>(raw: str, name: str, parameter: str, kind: Kind) -> T fails { http.Answered } {
+    http.ParamValue.from_param<T>(raw) catch {
+        err => {
+            let detail = match err {
+                .Overflow { expected, .. } => "overflows $expected",
+                .InvalidValue { expected, .. } => "expected $expected",
+                .MalformedEscape { .. } => "",
+            }
+            fail failure(parameter, name, .Decode, value_message(detail, kind), false)
+        }
+    }
+}
+
+priv fn absent(parameter: str, name: str, kind: Kind) -> http.Answered {
+    failure(parameter, name, .Missing, "This ${kind.noun()} is required", false)
+}
+
+priv fn unreadable(parameter: str, message: str) -> http.Answered {
+    invalid(parameter, shape.Error.single("", .Decode, message))
+}
+
+priv fn pair_failure(parameter: str, err: http.QueryError, kind: Kind, grouped: bool) -> http.Answered {
+    match err {
+        .MissingField { name } => failure(parameter, name, .Missing, "This ${kind.noun()} is required", grouped),
+        .DuplicateField { name } => failure(parameter, name, .Decode, "Provide this ${kind.noun()} only once", grouped),
+        .InvalidField { name, detail } => failure(parameter, name, .Decode, value_message(detail, kind), grouped),
+        .MalformedQuery { .. } => unreadable(parameter, "Use valid percent encoding and UTF-8"),
+    }
+}
+
+// `name` is the name on the wire. The path of a value inside a struct uses it too.
+priv fn failure(parameter: str, name: str, code: shape.IssueCode, message: str, grouped: bool) -> http.Answered {
+    let issue = shape.Issue { path: "", code, message: message.clone() }
+    let len = shape.internal.escaped_segment_len(name)
+    if len < shape.Limits.default().max_path_bytes {
+        if grouped {
+            let path = std.bytes.Bytes.with_capacity(len + 1)
+            path.push_byte(0x2f)
+            shape.internal.escape_pointer_segment(name, mut path)
+            issue.path = path.to_str() catch {
+                std.Malformed { .. } => return invalid(parameter, shape.Error { issues: [issue] }),
+            }
+        }
+        issue.field = .Some(name.clone())
+    }
+    invalid(parameter, shape.Error { issues: [issue] })
+}
+
+// Recognize only the fixed endings of Blood's own diagnostics. The rest of the text may hold the
+// submitted value.
+priv fn value_message(detail: str, kind: Kind) -> str {
+    if detail.ends_with("expected u8") || detail.ends_with("expected u16")
+        || detail.ends_with("expected u32") || detail.ends_with("expected u64") {
+        return "Expected a non-negative integer"
+    }
+    if detail.ends_with("expected i8") || detail.ends_with("expected i16")
+        || detail.ends_with("expected i32") || detail.ends_with("expected i64") {
+        return "Expected an integer"
+    }
+    if detail.ends_with("expected bool (`true`, `false`, `1`, or `0`)") {
+        return "Use true, false, 1 or 0"
+    }
+    if detail.ends_with("overflows u8") { return "Must be an integer between 0 and 255" }
+    if detail.ends_with("overflows u16") { return "Must be an integer between 0 and 65535" }
+    if detail.ends_with("overflows u32") { return "Must be an integer between 0 and 4294967295" }
+    if detail.ends_with("overflows u64") { return "Must be an integer between 0 and 18446744073709551615" }
+    if detail.ends_with("overflows i8") { return "Must be an integer between -128 and 127" }
+    if detail.ends_with("overflows i16") { return "Must be an integer between -32768 and 32767" }
+    if detail.ends_with("overflows i32") { return "Must be an integer between -2147483648 and 2147483647" }
+    if detail.ends_with("overflows i64") { return "Must be an integer between -9223372036854775808 and 9223372036854775807" }
+    "Provide a valid value for this ${kind.noun()}"
+}

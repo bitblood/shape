@@ -1,0 +1,189 @@
+namespace shape.http
+
+// Services that must not compile. A test cannot contain one, so these run the deriver on a
+// hand-made schema, and change the code from http.derive_api to a layout it does not know.
+
+priv const USES: [str; 147] = [
+    "shape.http.skip", "shape.http.check", "std.json.Value", "shape.http.internal.body", "shape.http.internal.form", "shape.http.internal.path",
+    "shape.http.internal.header", "shape.http.internal.header_optional", "shape.http.internal.cookie", "shape.http.internal.cookie_optional",
+    "shape.http.internal.query_pairs", "shape.http.internal.query", "shape.http.internal.query_optional", "shape.http.internal.query_list",
+    "shape.http.internal.query_struct", "shape.http.internal.InputTable", "shape.http.internal.openapi", "shape.http.internal.begin_route",
+    "shape.http.internal.route_input", "shape.http.internal.route_group", "shape.http.internal.mount_input",
+    "shape.http.internal.skipped_mount_input", "shape.http.internal.mount", "shape.http.internal.skipped_mount",
+    "shape.http.internal.require_same_names", "shape.http.internal.require_description", "shape.http.internal.require_no_json_only_options", "shape.http.internal.build_checked", "http.api", "http.get", "http.post", "http.put", "http.patch",
+    "http.delete", "http.head", "http.options", "http.query", "http.connect", "http.trace", "http.mount", "http.query_params", "http.query_struct",
+    "http.last_wins", "http.headers", "http.cookies", "http.body", "http.form", "http.raw_body", "http.request", "http.ApiTable", "http.ApiContract",
+    "http.EndpointContract", "http.ParamContract", "http.ParamIn", "http.internal.ParamMode", "http.internal.PathMode", "http.App", "http.At",
+    "http.Response", "http.Answered", "http.RouterBuilder", "http.RouteKind", "http.ParamEncoding", "http.BodyPlan", "http.Method", "std.Vec",
+    "http.internal.query_write_req", "http.internal.query_write_opt", "http.internal.query_write_vec", "http.internal.u32_sat_add",
+    "http.internal.u8_sat_add", "http.internal.current_param_count", "http.internal.require_zero_params", "http.internal.register_leaf",
+    "http.internal.register_mount", "http.internal.layout_mount", "http.internal.new_params", "http.internal.new_errors",
+    "http.internal.push_endpoint", "http.internal.push_param", "http.internal.push_error", "http.internal.mount_endpoints",
+    "http.internal.make_contract", "http.internal.make_endpoint", "http.internal.make_param", "http.internal.opt_u64", "http.internal.url_new",
+    "http.internal.url_lit", "http.internal.url_param", "http.internal.url_wildcard", "http.internal.url_query_struct",
+    "http.internal.url_append_query", "http.internal.url_join", "http.internal.url_join_mount", "http.internal.unmatched",
+    "http.internal.match_offset", "http.internal.in_range", "http.internal.take_at", "http.internal.unpack_at", "http.internal.into_request",
+    "http.internal.swap_table", "http.internal.req_head", "http.internal.req_body_bytes", "http.internal.path_param", "http.internal.query_pairs",
+    "http.internal.query_req", "http.internal.query_opt", "http.internal.query_vec", "http.internal.query_struct", "http.internal.header_req",
+    "http.internal.header_opt", "http.internal.cookie_req", "http.internal.cookie_opt", "http.internal.body_json", "http.internal.body_form",
+    "http.internal.body_raw_vec", "http.internal.response_empty", "http.internal.response_text", "http.internal.response_bytes",
+    "http.internal.response_json", "http.internal.with_empty", "http.internal.with_text", "http.internal.with_bytes", "http.internal.with_json",
+    "http.internal.error_response", "http.Call", "http.ClientRequest", "http.ClientResponse", "http.internal.client_mount_base",
+    "http.internal.client_request", "http.internal.client_header_req", "http.internal.client_header_opt", "http.internal.client_cookie_req",
+    "http.internal.client_cookie_opt", "http.internal.client_body_json", "http.internal.client_body_form", "http.internal.client_body_slice",
+    "http.internal.client_body_vec", "http.internal.client_send", "http.internal.client_recv_empty", "http.internal.client_recv_text",
+    "http.internal.client_recv_bytes", "http.internal.client_recv_json", "http.internal.client_recv_with_empty",
+    "http.internal.client_recv_with_text", "http.internal.client_recv_with_bytes", "http.internal.client_recv_with_json",
+]
+
+priv fn attr(s: std.meta.Schema, path: str, args: Vec<std.meta.AttrArg>) -> std.meta.Attr fails { std.meta.Refused } {
+    std.meta.Attr { by: std.meta.declared_use(s, path)?, args: args.clone() }
+}
+
+priv fn names(list: str) -> Vec<std.meta.AttrArg> {
+    if list.is_empty() { return [] }
+    [std.meta.AttrArg { key: name.clone(), value: .Bool { value: true } } for name in std.text.split(list, ",")]
+}
+
+// One service with the operation `op(id: str, body: str, raw: http.Request) -> str`.
+priv fn service(op: str = "submit", fallible: bool = false) -> std.meta.Schema fails { std.meta.Refused } {
+    let defs: Vec<std.meta.DefInfo> = []
+    let uses: Vec<std.meta.Def> = []
+    defs.push(std.meta.DefInfo { name: "Api", path: "example.Api", has_origin: true, generic_path: "", type_args: [], shape: .Other })
+    // The paths are literals, which cost nothing to copy. The deriver copies this list for every lookup.
+    for path in USES {
+        uses.push(std.meta.Def { id: defs.len() })
+        defs.push(std.meta.DefInfo { name: "Api", path: path.clone(), has_origin: true, generic_path: "", type_args: [], shape: .Other })
+    }
+    let s = std.meta.Schema { target: std.meta.Def { id: 0 }, trait_def: std.meta.Def { id: 0 }, defs, uses, types: [.Str], implemented: [] }
+    let text = std.meta.Ty { id: 0 }
+    let request = std.meta.Ty { id: 1 }
+    // The request type is not in the list of helpers.
+    s.types.push(.Named { def: std.meta.Def { id: s.defs.len() }, args: [] })
+    s.defs.push(std.meta.DefInfo { name: "Request", path: "http.Request", has_origin: true, generic_path: "", type_args: [], shape: .Other })
+    let answered = std.meta.declared_use(s, "http.Answered")?
+    let sig = std.meta.FnSig {
+        name: op.clone(),
+        params: [
+            std.meta.ParamSig { name: "id", ty: text, convention: .Read, attrs: [], refined: .None },
+            std.meta.ParamSig { name: "body", ty: text, convention: .Read, attrs: [], refined: .None },
+            std.meta.ParamSig { name: "raw", ty: request, convention: .Read, attrs: [], refined: .None },
+        ],
+        return_type: text,
+        fails: if fallible { [answered] } else { [] },
+        needs: [],
+    }
+    let route = attr(s, "http.post", [std.meta.AttrArg { key: "path", value: .Str { value: "/{id}" } }])?
+    let attrs: Vec<std.meta.Attr> = [route, attr(s, "http.request", names("raw"))?]
+    s.defs[0].shape = .Service { ops: [std.meta.OpSig { sig, attrs, suspends: false, doc: "" }], mounts: [], attrs: [], doc: "" }
+    s
+}
+
+// Adds attributes to the operation, or to the service.
+priv fn with_attrs(move s: std.meta.Schema, more: Vec<std.meta.Attr>, on_service: bool = false) -> std.meta.Schema {
+    let shape = s.defs[0].shape.clone()
+    if shape is .Service { ops, attrs, .. } {
+        let ops = ops.clone()
+        let attrs = attrs.clone()
+        for a in more { if on_service { attrs.push(a.clone()) } else { ops[0].attrs.push(a.clone()) } }
+        s.defs[0].shape = .Service { ops, mounts: [], attrs, doc: "" }
+    }
+    s
+}
+
+priv fn verdict(plan: std.meta.DerivePlan) -> str {
+    match plan {
+        .Refuse { field, reason } => "$field: $reason",
+        .Items { .. } => "ok",
+        _ => "unexpected plan",
+    }
+}
+
+priv fn skipping(s: std.meta.Schema, list: str) -> Vec<std.meta.Attr> fails { std.meta.Refused } { [attr(s, "shape.http.skip", names(list))?] }
+
+test "skip accepts names of validated arguments and refuses everything else" {
+    let s = service()?
+    assert verdict(derive_http(s)) == "ok"
+    for list in ["id", "body", "body,id"] { assert verdict(derive_http(with_attrs(s.clone(), skipping(s, list)?))) == "ok" }
+    for (list, reason) in [
+        ("", "submit: @shape.http.skip(...) needs an argument name"),
+        ("typo", "typo: @shape.http.skip names an unknown argument of submit"),
+        ("body,body", "body: @shape.http.skip names this argument twice"),
+        ("raw", "raw: a raw body or request is never validated, so there is nothing to skip"),
+    ] {
+        assert verdict(derive_http(with_attrs(s.clone(), skipping(s, list)?))) == reason
+    }
+    let two: Vec<std.meta.Attr> = [attr(s, "shape.http.skip", names("id"))?, attr(s, "shape.http.skip", names("body"))?]
+    assert verdict(derive_http(with_attrs(s.clone(), two))) == "submit: use one @shape.http.skip(...) for all names"
+    for value in [std.meta.AttrValue.Bool { value: false }, .Str { value: "body" }, .Int { value: 1 }] {
+        let args: Vec<std.meta.AttrArg> = [std.meta.AttrArg { key: "body", value: value.clone() }]
+        assert verdict(derive_http(with_attrs(s.clone(), [attr(s, "shape.http.skip", args)?]))) == "body: @shape.http.skip takes only argument names, without values"
+    }
+    assert verdict(derive_http(with_attrs(s.clone(), skipping(s, "body")?, true))) == ": put @shape.http.skip(...) on an operation"
+}
+
+test "Blood's own refusals are kept" {
+    assert verdict(derive_http(service("of")?)) == "of: operation name `of` collides with generated `Api.Http.Url.of`"
+}
+
+// Replaces every node that `change` returns a new one for, and derives from the result.
+priv fn altered(s: std.meta.Schema, change: |std.meta.ExprNode| -> Option<std.meta.ExprNode>) -> (str, u64) {
+    let .Items { types, pats, exprs, items } = http.derive_api(s) else { return ("no plan", 0) }
+    let b = std.meta.Builder { types: types.clone(), pats: pats.clone(), exprs: exprs.clone() }
+    let count: u64 = 0
+    for i in 0..b.exprs.len() {
+        if change(b.exprs[i]) is .Some(node) { b.exprs[i] = node; count += 1 }
+    }
+    match (try add_validation(s, mut b, items.clone())) {
+        .Ok(_) => ("ok", count),
+        .Err(refused) => ("${refused.field}: ${refused.reason}", count),
+    }
+}
+
+test "code that is not in a known layout is refused, never left unvalidated" {
+    let unknown = "this version of Blood's http package generates routes that shape.http does not know"
+    for fallible in [false, true] {
+        let s = service("submit", fallible)?
+        let body_json = std.meta.declared_use(s, "http.internal.body_json")?
+        let other = std.meta.declared_use(s, "http.internal.client_body_json")?
+        assert altered(s, |_node| .None) == ("ok", 0)
+        // Another function reads the body.
+        assert altered(s, |node| match node {
+            .Call { callee, type_args, args, .. } => if callee.id == body_json.id { .Some(.Call { callee: other, type_args: type_args.clone(), args: args.clone(), has_member: false, member: "" }) } else { .None },
+            _ => .None,
+        }) == ("body: $unknown", 1)
+        // The body is bound to another name, so the argument has no source.
+        assert altered(s, |node| match node {
+            .Let { name, ty, value, body } => if name == "api_p_1" { .Some(.Let { name: "renamed", ty, value, body }) } else { .None },
+            _ => .None,
+        }) == ("api_p_1: $unknown", 1)
+        // The route does not call the service.
+        assert altered(s, |node| match node {
+            .Call { callee, has_member: true, .. } => if callee.id == s.target.id { .Some(.Unit) } else { .None },
+            _ => .None,
+        }) == (": $unknown", 1)
+        // The call loses an argument.
+        assert altered(s, |node| match node {
+            .Call { callee, has_member: true, member, args, .. } => if callee.id == s.target.id { .Some(.Call { callee, type_args: [], args: [args[0]], has_member: true, member: member.clone() }) } else { .None },
+            _ => .None,
+        }) == ("submit: $unknown", 1)
+        // The handler is called from one more place.
+        assert altered(s, |node| match node {
+            .Call { callee, .. } => if s.defs[callee.id % s.defs.len()].path == "http.internal.unmatched" { .Some(.Call { callee: s.target, type_args: [], args: [], has_member: true, member: "submit" }) } else { .None },
+            _ => .None,
+        }) == (": $unknown", 1)
+        // The routes are not in a `match`.
+        assert altered(s, |node| if node is .Match { .. } { .Some(.Unit) } else { .None }).0 == ": $unknown"
+    }
+    // Another name for the function that holds the routes.
+    let s = service()?
+    let .Items { types, pats, exprs, items } = http.derive_api(s) else { assert(false); return }
+    let b = std.meta.Builder { types: types.clone(), pats: pats.clone(), exprs: exprs.clone() }
+    let kept: Vec<std.meta.Item> = []
+    for item in items {
+        let is_handle = if item is .Fn { name, .. } { name == "Api.Http.handle" } else { false }
+        if !is_handle { kept.push(item.clone()) }
+    }
+    let .Err(refused) = try add_validation(s, mut b, kept) else { assert(false); return }
+    assert refused.reason == unknown
+}

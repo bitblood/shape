@@ -1,0 +1,150 @@
+namespace shape_http_mounts
+
+@derive(Copy, http.ParamValue, shape.Schema)
+@shape.Schema(transparent)
+pub struct Id {
+    @shape.Number(min: 2, max: 9)
+    pub value: u8
+}
+
+@derive(shape.http.Api)
+pub service Items {
+    @http.get(path: "/{item}")
+    fn show(item: Id) -> str
+    @http.get(path: "/")
+    fn list() -> str
+}
+
+@derive(shape.http.Api)
+pub service Teams {
+    @http.get(path: "/")
+    fn list(limit: Option<Id>) -> str
+    @http.mount(path: "/{team}/items")
+    fn items(team: Id, mut at: http.At<Items.Http.Routes>) -> http.Response
+}
+
+// Not a Shape service, and its type has no Shape rules.
+@derive(Copy, http.ParamValue)
+pub enum Kind { Old }
+
+@derive(http.Api)
+pub service Legacy {
+    @http.get(path: "/{kind}")
+    fn read(kind: Kind) -> str
+}
+
+@derive(Copy)
+pub struct Closed {}
+impl http.Status for Closed { fn status(_e: Self) -> u16 { 503 } }
+
+@derive(shape.http.Api)
+@http.Api(prefix: "/api")
+pub service Root {
+    @http.get(path: "/health")
+    fn health() -> str
+    @http.mount(path: "/teams")
+    fn teams(mut at: http.At<Teams.Http.Routes>) -> http.Response
+    @http.mount(path: "/orgs/{org}/teams")
+    fn org_teams(org: Id, mut at: http.At<Teams.Http.Routes>) -> http.Response fails { Closed }
+    @http.mount(path: "/legacy/{area}")
+    @shape.http.skip(area, at)
+    fn legacy(area: Kind, mut at: http.At<Legacy.Http.Routes>) -> http.Response
+}
+
+priv service Probe { fn count(); fn calls() -> u64 }
+priv layer Counter: Probe {
+    let n: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn count() { let _ = n.fetch_add(1, .AcqRel) }
+    fn calls() -> u64 { n.load(.Acquire) }
+}
+
+priv layer ItemsLive: Items { fn show(item: Id) -> str { "item ${item.value}" } fn list() -> str { "items" } }
+priv layer LegacyLive: Legacy { fn read(kind: Kind) -> str { "old" } }
+priv layer TeamsLive: Teams needs { Probe } {
+    fn list(limit: Option<Id>) -> str { "teams" }
+    fn items(team: Id, mut at: http.At<Items.Http.Routes>) -> http.Response {
+        Probe.count()
+        provide { ItemsLive } { Items.Http.handle(mut at) }
+    }
+}
+priv layer RootLive: Root needs { Probe } {
+    fn health() -> str { "ok" }
+    fn teams(mut at: http.At<Teams.Http.Routes>) -> http.Response { provide { TeamsLive } { Teams.Http.handle(mut at) } }
+    fn org_teams(org: Id, mut at: http.At<Teams.Http.Routes>) -> http.Response fails { Closed } {
+        Probe.count()
+        if org.value == 9 { fail Closed {} }
+        provide { TeamsLive } { Teams.Http.handle(mut at) }
+    }
+    fn legacy(area: Kind, mut at: http.At<Legacy.Http.Routes>) -> http.Response { provide { LegacyLive } { Legacy.Http.handle(mut at) } }
+}
+
+test "mounted services validate their own inputs, and a mount validates its path" {
+    provide { Counter, RootLive, Root.Http.App } {
+        // Twice, because a refused mount must leave the route table as it was.
+        for _i in 0..2 {
+            for (path, status, want) in [
+                ("/api/health", 200u16, "ok"),
+                ("/api/teams", 200, "teams"),
+                ("/api/teams?limit=1", 422, "limit"),
+                ("/api/teams/3/items", 200, "items"),
+                ("/api/teams/3/items/4", 200, "item 4"),
+                ("/api/teams/3/items/1", 422, "item"),
+                ("/api/teams/1/items/4", 422, "team"),
+                ("/api/orgs/2/teams/3/items/4", 200, "item 4"),
+                ("/api/orgs/1/teams/3/items/4", 422, "org"),
+                ("/api/orgs/2/teams?limit=zq", 422, "limit"),
+                ("/api/orgs/9/teams", 503, ""),
+                ("/api/orgs/zq/teams", 404, ""),
+                ("/api/legacy/old/old", 200, "old"),
+                ("/api/legacy/zq/old", 404, ""),
+                ("/api/legacy/old/zq", 404, ""),
+            ] {
+                let res = http.call_req(http.TestReq.get(path))
+                assert "$path ${res.status}" == "$path $status"
+                if status == 422 { assert res.json<shape.http.ValidationError>()?.parameter == want }
+                if status == 200 { assert res.body_text()? == want }
+            }
+        }
+        // Seven mount handlers run in each round.
+        assert Probe.calls() == 14
+    }
+}
+
+test "OpenAPI gives mounted operations unique IDs and the path parameters of their mounts" {
+    let doc = Root.Http.openapi()?
+    let paths = doc.get("paths")?
+    for (path, id, params) in [
+        ("/api/health", "health", ""),
+        ("/api/teams", "teams_list", "limit"),
+        ("/api/teams/{team}/items/{item}", "teams_items_show", "team,item"),
+        ("/api/teams/{team}/items", "teams_items_list", "team"),
+        ("/api/orgs/{org}/teams", "org_teams_list", "org,limit"),
+        ("/api/orgs/{org}/teams/{team}/items/{item}", "org_teams_items_show", "org,team,item"),
+        ("/api/legacy/{area}/{kind}", "legacy_read", "area,kind"),
+    ] {
+        let op = paths.get(path)?.get("get")?
+        assert op.get("operationId")?.as_str() == .Some(id.clone())
+        let names: Vec<str> = []
+        if op.get_view("parameters") is .Some(list) {
+            for i in 0..list.len() { names.push(list.at(i)?.get("name")?.as_str() ?? "?") }
+        }
+        assert std.text.join(names, ",") == params
+    }
+    assert std.json.encode(paths.get("/api/orgs/{org}/teams")?.get("get")?.get("parameters")?.at(0)?) == r#"{"name":"org","in":"path","required":true,"schema":{"type":"integer","minimum":2,"maximum":9}}"#
+    let legacy = paths.get("/api/legacy/{area}/{kind}")?.get("get")?
+    assert std.json.encode(legacy.get("parameters")?.at(0)?.get("schema")?) == r#"{"type":"string"}"#
+    assert legacy.get("responses")?.get_view("422").is_none()
+}
+
+// --- The same path parameter twice ---
+
+@derive(shape.http.Api)
+pub service Twice {
+    @http.mount(path: "/{item}")
+    fn items(item: Id, mut at: http.At<Items.Http.Routes>) -> http.Response
+}
+
+test "OpenAPI refuses a path that has the same parameter twice" {
+    let .Err(err) = try Twice.Http.openapi() else { assert(false); return }
+    assert err.issues[0].message == "item: duplicate path parameter"
+}

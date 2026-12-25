@@ -1,0 +1,506 @@
+namespace shape_http_inputs
+
+// Every kind of input, on handlers that cannot fail, that fail with their own error, and that
+// declare `http.Answered`. Blood generates different code for each of the three.
+
+// One value in the URL, a header or a cookie.
+@derive(Copy, http.ParamValue, shape.Schema)
+@shape.Schema(transparent)
+pub struct Level {
+    @shape.Number(min: 2, max: 9)
+    pub value: u8
+}
+
+@derive(Copy, http.Query, shape.Schema)
+pub struct Page {
+    @http.Query(name: "size")
+    @shape.Schema(rename: "size")
+    @shape.Number(min: 2, max: 9)
+    pub limit: u8
+}
+
+@derive(shape.Schema)
+pub struct Note {
+    @shape.Str(min_len: 2)
+    pub text: str
+}
+
+@derive(http.Query, shape.Schema)
+pub struct Login {
+    @shape.Str(min_len: 2)
+    pub user: str
+    @http.Query(name: "n")
+    @shape.Schema(rename: "n")
+    @shape.Number(max: 9)
+    pub tries: Option<u8>
+    @shape.List(max_items: 2)
+    pub tag: Vec<str>
+}
+
+@derive(Copy)
+pub struct Busy {}
+impl http.Status for Busy { fn status(_e: Self) -> u16 { 503 } }
+
+@derive(shape.http.Api)
+pub service Plain {
+    @http.post(path: "/all/{id}")
+    @http.query_params(q, opt: "o", many: "m")
+    @http.query_struct(page)
+    @http.headers(tenant: "X-Tenant", trace: "X-Trace")
+    @http.cookies(sid: "sid", theme: "theme")
+    fn all(id: Level, page: Page, q: Level, opt: Option<Level>, many: Vec<Level>, tenant: Level, trace: Option<Level>, sid: Level, theme: Option<Level>, note: Note) -> str
+
+    @http.post(path: "/form")
+    @http.form(login)
+    fn form(login: Login) -> str
+
+    @http.get(path: "/files/*rest")
+    fn files(rest: Folder) -> str
+}
+
+@derive(shape.http.Api)
+pub service Failing {
+    @http.post(path: "/all/{id}")
+    @http.query_params(q, opt: "o", many: "m")
+    @http.query_struct(page)
+    @http.headers(tenant: "X-Tenant", trace: "X-Trace")
+    @http.cookies(sid: "sid", theme: "theme")
+    fn all(id: Level, page: Page, q: Level, opt: Option<Level>, many: Vec<Level>, tenant: Level, trace: Option<Level>, sid: Level, theme: Option<Level>, note: Note) -> str fails { Busy }
+
+    @http.post(path: "/form")
+    @http.form(login)
+    fn form(login: Login) -> str fails { Busy }
+
+    @http.get(path: "/files/*rest")
+    fn files(rest: Folder) -> str fails { Busy }
+}
+
+@derive(shape.http.Api)
+pub service Answering {
+    @http.post(path: "/all/{id}")
+    @http.query_params(q, opt: "o", many: "m")
+    @http.query_struct(page)
+    @http.headers(tenant: "X-Tenant", trace: "X-Trace")
+    @http.cookies(sid: "sid", theme: "theme")
+    fn all(id: Level, page: Page, q: Level, opt: Option<Level>, many: Vec<Level>, tenant: Level, trace: Option<Level>, sid: Level, theme: Option<Level>, note: Note) -> str fails { Busy, http.Answered }
+
+    @http.post(path: "/form")
+    @http.form(login)
+    fn form(login: Login) -> str fails { http.Answered }
+
+    @http.get(path: "/files/*rest")
+    fn files(rest: Folder) -> str fails { http.Answered }
+}
+
+@derive(http.ParamValue, shape.Schema)
+@shape.Schema(transparent)
+pub struct Folder {
+    @shape.Str(starts_with: "docs/")
+    pub value: str
+}
+
+priv service Probe {
+    fn count()
+    fn calls() -> u64
+}
+
+priv layer Counter: Probe {
+    let n: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn count() { let _ = n.fetch_add(1, .AcqRel) }
+    fn calls() -> u64 { n.load(.Acquire) }
+}
+
+priv fn seen(opt: Option<Level>) -> u8 { match opt { .Some(level) => level.value, .None => 0 } }
+
+priv fn all_text(id: Level, page: Page, q: Level, opt: Option<Level>, many: Vec<Level>, tenant: Level, trace: Option<Level>, sid: Level, theme: Option<Level>, note: Note) -> str needs { Probe } {
+    Probe.count()
+    "${id.value}:${page.limit}:${q.value}:${seen(opt)}:${many.len()}:${tenant.value}:${seen(trace)}:${sid.value}:${seen(theme)}:${note.text}"
+}
+
+priv fn form_text(login: Login) -> str needs { Probe } {
+    Probe.count()
+    "${login.user}:${login.tries ?? 0}:${login.tag.len()}"
+}
+
+priv fn files_text(rest: Folder) -> str needs { Probe } {
+    Probe.count()
+    rest.value.clone()
+}
+
+priv layer PlainLive: Plain needs { Probe } {
+    fn all(id: Level, page: Page, q: Level, opt: Option<Level>, many: Vec<Level>, tenant: Level, trace: Option<Level>, sid: Level, theme: Option<Level>, note: Note) -> str {
+        all_text(id, page, q, opt, many, tenant, trace, sid, theme, note)
+    }
+    fn form(login: Login) -> str { form_text(login) }
+    fn files(rest: Folder) -> str { files_text(rest) }
+}
+
+priv layer FailingLive: Failing needs { Probe } {
+    fn all(id: Level, page: Page, q: Level, opt: Option<Level>, many: Vec<Level>, tenant: Level, trace: Option<Level>, sid: Level, theme: Option<Level>, note: Note) -> str fails { Busy } {
+        let text = all_text(id, page, q, opt, many, tenant, trace, sid, theme, note)
+        if note.text == "busy" { fail Busy {} }
+        text
+    }
+    fn form(login: Login) -> str { form_text(login) }
+    fn files(rest: Folder) -> str { files_text(rest) }
+}
+
+priv layer AnsweringLive: Answering needs { Probe } {
+    fn all(id: Level, page: Page, q: Level, opt: Option<Level>, many: Vec<Level>, tenant: Level, trace: Option<Level>, sid: Level, theme: Option<Level>, note: Note) -> str fails { Busy, http.Answered } {
+        let text = all_text(id, page, q, opt, many, tenant, trace, sid, theme, note)
+        if note.text == "busy" { fail http.Answered { answer: http.Response.text(202, "later") } }
+        text
+    }
+    fn form(login: Login) -> str { form_text(login) }
+    fn files(rest: Folder) -> str { files_text(rest) }
+}
+
+// The parts of a request to `/all/{id}`. An empty part is not sent.
+priv struct Parts {
+    id: str = "5"
+    query: str = "size=5&q=5"
+    tenant: str = "5"
+    trace: str = ""
+    cookie: str = "sid=5"
+    body: str = r#"{"text":"ok"}"#
+}
+
+priv fn send(p: Parts) -> http.TestRes needs { http.App } {
+    let req = http.TestReq.post("/all/${p.id}?${p.query}").body_json(p.body)
+    if !p.tenant.is_empty() { req = req.header("X-Tenant", p.tenant) }
+    if !p.trace.is_empty() { req = req.header("X-Trace", p.trace) }
+    if !p.cookie.is_empty() { req = req.header("Cookie", p.cookie) }
+    http.call_req(req)
+}
+
+// The complete response, so it cannot contain a submitted value either.
+priv fn expect_422(res: http.TestRes, parameter: str, issue: str) needs { std.r#test.Asserts } fails { std.Malformed } {
+    assert res.body_text()? == r#"{"parameter":"@P","issues":[@I],"truncated":false}"#.replace("@P", parameter).replace("@I", issue)
+    assert res.status == 422
+    assert res.content_type() == .Some("application/json")
+}
+
+priv const LOW: str = r#"{"path":"@A","code":"min","message":"Must be greater than or equal to 2"}"#
+
+priv fn missing(noun: str, field: str) -> str {
+    r#"{"path":"","code":"missing","message":"This @N is required","field":"@F"}"#.replace("@N", noun).replace("@F", field)
+}
+
+priv fn unreadable(message: str, field: str) -> str {
+    r#"{"path":"","code":"decode","message":"@M","field":"@F"}"#.replace("@M", message).replace("@F", field)
+}
+
+priv fn check_every_input() needs { http.App, Probe, std.r#test.Asserts } fails { std.Malformed } {
+    let least = send(Parts {})
+    assert least.body_text()? == "5:5:5:0:0:5:0:5:0:ok"
+    assert least.status == 200
+    let most = send(Parts { id: "2", query: "size=9&q=2&o=3&m=4&m=5", tenant: "6", trace: "7", cookie: "theme=8; sid=9" })
+    assert most.body_text()? == "2:9:2:3:2:6:7:9:8:ok"
+    let form = http.call_req(http.TestReq.post("/form").body_text("user=Ada&n=9&tag=a&tag=b"))
+    assert form.body_text()? == "Ada:9:2"
+    assert http.call_req(http.TestReq.post("/form").body_text("user=%41%64a")).body_text()? == "Ada:0:0"
+    assert http.call_req(http.TestReq.get("/files/docs/a.txt")).body_text()? == "docs/a.txt"
+    assert Probe.calls() == 5
+
+    let number = "Expected a non-negative integer"
+    let range = "Must be an integer between 0 and 255"
+    let low = LOW.replace("@A", "")
+    for (parts, parameter, issue) in [
+        // A broken rule.
+        (Parts { id: "1" }, "id", low.clone()),
+        (Parts { query: "size=1&q=5" }, "page", LOW.replace("@A", "/size")),
+        (Parts { query: "size=5&q=1" }, "q", low.clone()),
+        (Parts { query: "size=5&q=5&o=1" }, "opt", low.clone()),
+        (Parts { query: "size=5&q=5&m=5&m=1" }, "many", LOW.replace("@A", "/1")),
+        (Parts { tenant: "1" }, "tenant", low.clone()),
+        (Parts { trace: "1" }, "trace", low.clone()),
+        (Parts { cookie: "sid=1" }, "sid", low.clone()),
+        (Parts { cookie: "sid=5; theme=1" }, "theme", low.clone()),
+        (Parts { body: r#"{"text":"x"}"# }, "note", r#"{"path":"/text","code":"min_len","message":"Must contain at least 2 characters"}"#),
+        // Missing.
+        (Parts { query: "q=5" }, "page", missing("query parameter", "size").replace(r#""path":"""#, r#""path":"/size""#)),
+        (Parts { query: "size=5" }, "q", missing("query parameter", "q")),
+        (Parts { tenant: "" }, "tenant", missing("header", "X-Tenant")),
+        (Parts { cookie: "" }, "sid", missing("cookie", "sid")),
+        (Parts { body: "{}" }, "note", r#"{"path":"","code":"missing","message":"This field is required","at":0,"field":"text"}"#),
+        (Parts { body: "" }, "note", r#"{"path":"","code":"decode","message":"Unexpected end of JSON input","at":0}"#),
+        // Unreadable.
+        (Parts { query: "size=zq&q=5" }, "page", unreadable(number, "size").replace(r#""path":"""#, r#""path":"/size""#)),
+        (Parts { query: "size=5&q=zq" }, "q", unreadable(number, "q")),
+        (Parts { query: "size=5&q=5&q=6" }, "q", unreadable("Provide this query parameter only once", "q")),
+        (Parts { query: "size=5&q=5&o=zq" }, "opt", unreadable(number, "o")),
+        (Parts { query: "size=5&q=5&m=5&m=777" }, "many", unreadable(range, "m")),
+        (Parts { query: "size=5&q=%FF" }, "query", r#"{"path":"","code":"decode","message":"Use valid percent encoding and UTF-8 in the query string"}"#),
+        (Parts { tenant: "zq" }, "tenant", unreadable(number, "X-Tenant")),
+        (Parts { trace: "777" }, "trace", unreadable(range, "X-Trace")),
+        (Parts { cookie: "sid=zq" }, "sid", unreadable(number, "sid")),
+        (Parts { cookie: "sid=5; theme=777" }, "theme", unreadable(range, "theme")),
+        (Parts { body: r#"{"text":7}"# }, "note", r#"{"path":"","code":"decode","message":"Expected a string, received a number","at":8,"field":"text"}"#),
+        // Every input is read before any rule runs. Then the first argument with a broken rule wins.
+        (Parts { id: "1", tenant: "zq" }, "tenant", unreadable(number, "X-Tenant")),
+        (Parts { id: "1", tenant: "1", body: r#"{"text":"x"}"# }, "id", low.clone()),
+    ] {
+        expect_422(send(parts), parameter, issue)?
+    }
+
+    for (raw, issue) in [
+        ("user=A&n=10&tag=a&tag=b&tag=c", r#"{"path":"/user","code":"min_len","message":"Must contain at least 2 characters"},{"path":"/n","code":"max","message":"Must be less than or equal to 9"},{"path":"/tag","code":"max_items","message":"Must contain at most 2 items"}"#),
+        ("", r#"{"path":"/user","code":"missing","message":"This form field is required","field":"user"}"#),
+        ("user=Ada&user=Bob", r#"{"path":"/user","code":"decode","message":"Provide this form field only once","field":"user"}"#),
+        ("user=Ada&n=zq", r#"{"path":"/n","code":"decode","message":"Expected a non-negative integer","field":"n"}"#),
+        ("user=%FF", r#"{"path":"","code":"decode","message":"Use valid percent encoding and UTF-8 in the form body"}"#),
+    ] {
+        expect_422(http.call_req(http.TestReq.post("/form").body_text(raw)), "login", issue)?
+    }
+    let binary: [u8] = [0x75, 0x73, 0x65, 0x72, 0x3d, 0xff]
+    expect_422(http.call_req(http.TestReq.post("/form").body_bytes(binary)), "login",
+        r#"{"path":"","code":"decode","message":"Use valid percent encoding and UTF-8 in the form body"}"#)?
+    expect_422(http.call_req(http.TestReq.get("/files/src/a.txt")), "rest",
+        r#"{"path":"","code":"starts_with","message":"Must start with \"docs/\""}"#)?
+
+    // A path that cannot be read names nothing that exists.
+    for id in ["zq", "777"] {
+        let res = send(Parts { id: id.clone() })
+        assert res.status == 404
+        assert res.content_type() == .Some("application/problem+json")
+        assert !res.body_text()?.contains(id)
+    }
+    assert send(Parts { id: "%FF" }).status == 400
+    assert Probe.calls() == 5
+}
+
+test "a handler that cannot fail gets only valid inputs" {
+    provide { Counter, PlainLive, Plain.Http.App } { check_every_input()? }
+}
+
+test "a handler with its own error gets only valid inputs and keeps its error" {
+    provide { Counter, FailingLive, Failing.Http.App } {
+        check_every_input()?
+        assert send(Parts { body: r#"{"text":"busy"}"# }).status == 503
+        assert Probe.calls() == 6
+    }
+}
+
+test "a handler that declares http.Answered gets only valid inputs and keeps its answer" {
+    provide { Counter, AnsweringLive, Answering.Http.App } {
+        check_every_input()?
+        let later = send(Parts { body: r#"{"text":"busy"}"# })
+        assert later.status == 202
+        assert later.body_text()? == "later"
+        assert Probe.calls() == 6
+    }
+}
+
+// --- The same path errors as Blood ---
+
+@derive(http.Api)
+pub service Native {
+    @http.get(path: "/n/{n}")
+    fn number(n: u16) -> str
+    @http.get(path: "/c/{color}")
+    fn color(color: Color) -> str
+}
+
+@derive(shape.http.Api)
+pub service Checked {
+    @http.get(path: "/n/{n}")
+    fn number(n: u16) -> str
+    @http.get(path: "/c/{color}")
+    fn color(color: Color) -> str
+    @http.get(path: "/e/{echo}")
+    @http.headers(by_header: "X-Echo")
+    @http.query_params(by_query: "q")
+    fn echo(echo: Echo, by_header: Option<Echo>, by_query: Option<Echo>) -> str
+}
+
+@derive(Copy, http.ParamValue, shape.Schema)
+pub enum Color { Red, Green }
+
+// The author of this type puts the submitted text in the description.
+@derive(shape.Schema)
+@shape.Schema(transparent)
+pub struct Echo { pub value: str }
+
+impl http.ParamValue for Echo {
+    fn from_param(text: str) -> Self fails { http.ParamError } {
+        if text != "ok" { fail .InvalidValue { text: text.clone(), expected: "ok, not $text or ${std.text.upper(text)}" } }
+        Echo { value: text.clone() }
+    }
+    fn write_param(echo: Self, mut out: str) { out.push(echo.value) }
+}
+
+priv layer NativeLive: Native {
+    fn number(n: u16) -> str { "$n" }
+    fn color(color: Color) -> str { "color" }
+}
+priv layer CheckedLive: Checked {
+    fn number(n: u16) -> str { "$n" }
+    fn color(color: Color) -> str { "color" }
+    fn echo(echo: Echo, by_header: Option<Echo>, by_query: Option<Echo>) -> str { "echo" }
+}
+
+priv const FIXED_404: str = r#"{"title":"Not Found","status":404,"detail":"invalid path parameter"}"#
+
+priv fn answers(paths: Vec<str>) -> Vec<str> needs { http.App } {
+    let out: Vec<str> = []
+    for path in paths {
+        let res = http.call_req(http.TestReq.get(path))
+        out.push("${res.status} ${res.content_type() ?? "none"} ${res.body_text() ?? "?"}")
+    }
+    out
+}
+
+test "a path value gets the same status as from Blood, and a fixed text when its type cannot read it" {
+    let paths: Vec<str> = ["/n/7", "/n/%ZZ", "/n/%FF", "/n/a%2Fb", "/c/red", "/c/Red", "/n/zq", "/n/70000", "/n/-1", "/c/blue"]
+    let native = provide { NativeLive, Native.Http.App } { answers(paths) }
+    let checked = provide { CheckedLive, Checked.Http.App } { answers(paths) }
+    assert checked[0..6] == native[0..6]
+    for i in 6..paths.len() {
+        assert native[i].starts_with("404 application/problem+json ")
+        assert checked[i] == "404 application/problem+json $FIXED_404"
+    }
+}
+
+test "no response repeats a value that a type's own error contains" {
+    provide { CheckedLive, Checked.Http.App } {
+        let path = http.call_req(http.TestReq.get("/e/zq"))
+        assert path.status == 404
+        assert !path.body_text()?.contains("zq")
+        assert path.body_text()? == FIXED_404
+        expect_422(http.call_req(http.TestReq.get("/e/ok").header("X-Echo", "zq")), "by_header",
+            unreadable("Provide a valid value for this header", "X-Echo"))?
+        expect_422(http.call_req(http.TestReq.get("/e/ok?q=zq")), "by_query",
+            unreadable("Provide a valid value for this query parameter", "q"))?
+    }
+}
+
+// --- Services without validated inputs ---
+
+@derive(shape.http.Api)
+pub service Raw {
+    @http.post(path: "/raw")
+    @http.raw_body(raw)
+    @http.request(req)
+    fn bytes(raw: [u8], req: http.Request) -> str
+
+    @http.post(path: "/owned/{n}")
+    @http.raw_body(raw)
+    @http.request(head)
+    fn owned(n: Level, raw: Vec<u8>, head: http.RequestHead) -> str
+
+    @http.get(path: "/none")
+    fn none() -> str
+
+    @http.post(path: "/both")
+    @http.raw_body(raw)
+    @http.body(note)
+    fn both(raw: [u8], note: Note) -> str
+}
+
+priv layer RawLive: Raw {
+    fn bytes(raw: [u8], req: http.Request) -> str { "${raw.len()}:${req.header("X-Tenant") ?? "none"}" }
+    fn owned(n: Level, raw: Vec<u8>, head: http.RequestHead) -> str { "${n.value}:${raw.len()}" }
+    fn none() -> str { "none" }
+    fn both(raw: [u8], note: Note) -> str { "${raw.len()}:${note.text}" }
+}
+
+@derive(shape.http.Api)
+pub service Empty {
+    @http.get(path: "/ping")
+    fn ping() -> str
+}
+priv layer EmptyLive: Empty { fn ping() -> str { "pong" } }
+
+test "raw bodies and requests pass through beside validated inputs" {
+    provide { RawLive, Raw.Http.App } {
+        assert http.call_req(http.TestReq.post("/raw").body_text("abc").header("X-Tenant", "t")).body_text()? == "3:t"
+        assert http.call_req(http.TestReq.post("/owned/2").body_text("abc")).body_text()? == "2:3"
+        expect_422(http.call_req(http.TestReq.post("/owned/1").body_text("abc")), "n", LOW.replace("@A", ""))?
+        assert http.call_req(http.TestReq.get("/none")).body_text()? == "none"
+        assert http.call_req(http.TestReq.post("/both").body_text(r#"{"text":"ok"}"#)).body_text()? == "13:ok"
+        assert http.call_req(http.TestReq.post("/both").body_text(r#"{"text":"x"}"#)).status == 422
+    }
+}
+
+test "a service without inputs works and documents no error" {
+    provide { EmptyLive, Empty.Http.App } {
+        assert http.call_req(http.TestReq.get("/ping")).body_text()? == "pong"
+    }
+    assert std.json.encode(Empty.Http.openapi()?) == r#"{"openapi":"3.1.0","info":{"title":"Empty","version":"1.0.0"},"paths":{"/ping":{"get":{"operationId":"ping","responses":{"200":{"description":"OK"}}}}}}"#
+}
+
+// --- Generic and optional carriers ---
+
+// Shape cannot derive a generic model, but the traits can be written by hand.
+@derive(std.Json)
+pub struct Batch<T> { pub items: Vec<T> }
+
+impl<T: shape.Validate> shape.Validate for Batch<T> {
+    fn validate_into(x: Batch<T>, mut ctx: shape.Context) { shape.Validate.validate_into(x.items, mut ctx) }
+    fn validate(x: Batch<T>) fails { shape.Error } { shape.validate_with(x, shape.Limits.default())? }
+    fn check(x: Batch<T>) -> bool { shape.is_valid(x) }
+}
+
+impl<T: shape.Describe> shape.Describe for Batch<T> {
+    fn describe_ref(mut g: shape.GraphBuilder) -> shape.TypeRef { shape.Describe.describe_ref<Vec<T>>(mut g) }
+}
+
+@derive(shape.http.Api)
+pub service Carriers {
+    @http.post(path: "/batch")
+    fn batch(batch: Batch<Note>) -> str
+    @http.post(path: "/maybe")
+    fn maybe(note: Option<Note>) -> str
+    @http.post(path: "/map")
+    fn map(notes: Map<str, Note>) -> str
+    @http.post(path: "/owned")
+    fn owned(move notes: Vec<Note>) -> str
+}
+
+priv layer CarriersLive: Carriers {
+    fn batch(batch: Batch<Note>) -> str { "${batch.items.len()}" }
+    fn maybe(note: Option<Note>) -> str { if note.is_some() { "some" } else { "none" } }
+    fn map(notes: Map<str, Note>) -> str { "${notes.len()}" }
+    fn owned(move notes: Vec<Note>) -> str { "${notes.len()}" }
+}
+
+test "generic, optional, map and moved bodies are validated through the carrier" {
+    let short = r#"{"path":"@A","code":"min_len","message":"Must contain at least 2 characters"}"#
+    provide { CarriersLive, Carriers.Http.App } {
+        for (path, raw, want) in [
+            ("/batch", r#"{"items":[{"text":"ok"}]}"#, "1"), ("/maybe", "null", "none"), ("/maybe", r#"{"text":"ok"}"#, "some"),
+            ("/map", r#"{"a":{"text":"ok"}}"#, "1"), ("/owned", r#"[{"text":"ok"},{"text":"ok"}]"#, "2"),
+        ] {
+            assert http.call_req(http.TestReq.post(path).body_json(raw)).body_text()? == want
+        }
+        for (path, raw, parameter, pointer) in [
+            ("/batch", r#"{"items":[{"text":"ok"},{"text":"x"}]}"#, "batch", "/1/text"),
+            ("/maybe", r#"{"text":"x"}"#, "note", "/text"),
+            ("/map", r#"{"a":{"text":"x"}}"#, "notes", "/a/text"),
+            ("/owned", r#"[{"text":"x"}]"#, "notes", "/0/text"),
+        ] {
+            expect_422(http.call_req(http.TestReq.post(path).body_json(raw)), parameter, short.replace("@A", pointer))?
+        }
+    }
+}
+
+// --- Client and URL helpers ---
+
+test "the generated client and URL helpers send values that the routes accept" {
+    let five = Level { value: 5 }
+    let url = Plain.Http.Url {}
+    assert url.all(five, Page { limit: 7 }, five, .Some(five), [five, five]) == "/all/5?size=7&q=5&o=5&m=5&m=5"
+    assert url.files(Folder { value: "docs/a b" }) == "/files/docs/a%20b"
+    provide { Counter, PlainLive, Plain.Http.App } {
+        provide { http.Call.Loopback } {
+            let client = Plain.Http.Client { base: "http://local" }
+            let note = Note { text: "ok" }
+            assert client.all(five, Page { limit: 7 }, five, .None, [five], five, .Some(five), five, .None, note)? == "5:7:5:0:1:5:5:5:0:ok"
+            assert client.form(Login { user: "Ada", tries: .Some(3), tag: ["a"] })? == "Ada:3:1"
+            assert client.files(Folder { value: "docs/a" })? == "docs/a"
+            let refused = try client.all(Level { value: 1 }, Page { limit: 7 }, five, .None, [], five, .None, five, .None, note)
+            assert refused is .Err(http.ClientError.Response { status: 422, .. })
+            assert Probe.calls() == 3
+        }
+    }
+}

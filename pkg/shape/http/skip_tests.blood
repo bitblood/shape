@@ -1,0 +1,153 @@
+namespace shape_http_skip
+
+// A skipped input must behave as it does with `http.Api`. None of these types has Shape rules.
+
+@derive(std.Json)
+pub struct Draft { pub title: str }
+
+@derive(Copy, http.Query)
+pub struct Window {
+    pub from: u8 = 1
+    pub to: Option<u8>
+}
+
+@derive(Copy, http.ParamValue)
+pub enum Order { Up, Down }
+
+@derive(http.Api)
+pub service Native {
+    @http.post(path: "/drafts/{id}")
+    @http.query_struct(window)
+    @http.query_params(order: "o", maybe: "m", tags: "t")
+    @http.headers(tenant: "X-Tenant", trace: "X-Trace")
+    @http.cookies(sid, theme)
+    fn save(id: u8, window: Window, order: Order, maybe: Option<u8>, tags: Vec<u8>, tenant: u8, trace: Option<u8>, sid: u8, theme: Option<u8>, draft: Draft) -> str
+
+    @http.post(path: "/form")
+    @http.form(window)
+    fn form(window: Window) -> str
+}
+
+@derive(shape.http.Api)
+pub service Skipping {
+    @http.post(path: "/drafts/{id}")
+    @http.query_struct(window)
+    @http.query_params(order: "o", maybe: "m", tags: "t")
+    @http.headers(tenant: "X-Tenant", trace: "X-Trace")
+    @http.cookies(sid, theme)
+    @shape.http.skip(draft, id, window, order, maybe, tags, tenant, trace, sid, theme)
+    fn save(id: u8, window: Window, order: Order, maybe: Option<u8>, tags: Vec<u8>, tenant: u8, trace: Option<u8>, sid: u8, theme: Option<u8>, draft: Draft) -> str
+
+    @http.post(path: "/form")
+    @http.form(window)
+    @shape.http.skip(window)
+    fn form(window: Window) -> str
+}
+
+priv fn save_text(id: u8, window: Window, tags: Vec<u8>, draft: Draft) -> str {
+    "$id:${window.from}:${window.to ?? 0}:${tags.len()}:${draft.title}"
+}
+
+priv layer NativeLive: Native {
+    fn save(id: u8, window: Window, order: Order, maybe: Option<u8>, tags: Vec<u8>, tenant: u8, trace: Option<u8>, sid: u8, theme: Option<u8>, draft: Draft) -> str { save_text(id, window, tags, draft) }
+    fn form(window: Window) -> str { "${window.from}" }
+}
+
+priv layer SkippingLive: Skipping {
+    fn save(id: u8, window: Window, order: Order, maybe: Option<u8>, tags: Vec<u8>, tenant: u8, trace: Option<u8>, sid: u8, theme: Option<u8>, draft: Draft) -> str { save_text(id, window, tags, draft) }
+    fn form(window: Window) -> str { "${window.from}" }
+}
+
+priv fn answers() -> Vec<str> needs { http.App } {
+    let out: Vec<str> = []
+    for (path, tenant, trace, cookie, body) in [
+        ("/drafts/7?o=up&from=2&to=3&t=1&t=2", "1", "2", "sid=1; theme=2", r#"{"title":"T"}"#),
+        ("/drafts/zq?o=up", "1", "2", "sid=1", r#"{"title":"T"}"#),
+        ("/drafts/7?o=zq", "1", "2", "sid=1", r#"{"title":"T"}"#),
+        ("/drafts/7", "1", "2", "sid=1", r#"{"title":"T"}"#),
+        ("/drafts/7?o=up&o=down", "1", "2", "sid=1", r#"{"title":"T"}"#),
+        ("/drafts/7?o=up&m=zq", "1", "2", "sid=1", r#"{"title":"T"}"#),
+        ("/drafts/7?o=up&t=zq", "1", "2", "sid=1", r#"{"title":"T"}"#),
+        ("/drafts/7?o=up&from=zq", "1", "2", "sid=1", r#"{"title":"T"}"#),
+        ("/drafts/7?o=%FF", "1", "2", "sid=1", r#"{"title":"T"}"#),
+        ("/drafts/7?o=up", "zq", "2", "sid=1", r#"{"title":"T"}"#),
+        ("/drafts/7?o=up", "1", "zq", "sid=1", r#"{"title":"T"}"#),
+        ("/drafts/7?o=up", "1", "2", "theme=1", r#"{"title":"T"}"#),
+        ("/drafts/7?o=up", "1", "2", "sid=1; theme=zq", r#"{"title":"T"}"#),
+        ("/drafts/7?o=up", "1", "2", "sid=1", "{}"),
+        ("/drafts/7?o=up", "1", "2", "sid=1", "{bad"),
+        ("/form", "1", "2", "sid=1", "from=4"),
+        ("/form", "1", "2", "sid=1", "from=zq"),
+        ("/form", "1", "2", "sid=1", "from=%FF"),
+    ] {
+        let req = http.TestReq.post(path).header("X-Tenant", tenant).header("X-Trace", trace).header("Cookie", cookie).body_text(body)
+        let res = http.call_req(req)
+        out.push("${res.status} ${res.content_type() ?? "none"} ${res.body_text() ?? "?"}")
+    }
+    out
+}
+
+test "skipped inputs of every kind answer exactly like http.Api" {
+    let native = provide { NativeLive, Native.Http.App } { answers() }
+    let skipping = provide { SkippingLive, Skipping.Http.App } { answers() }
+    assert skipping == native
+    assert native[0].ends_with(" 7:2:3:2:T")
+    for i in 1..native.len() { assert native[i].starts_with("4") || i == 15 }
+}
+
+test "skipped inputs appear in OpenAPI only as an untyped path parameter" {
+    let doc = Skipping.Http.openapi()?
+    assert std.json.encode(doc.get("paths")?.get("/drafts/{id}")?.get("post")?) == r#"{"operationId":"save","parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],"responses":{"200":{"description":"OK"}}}"#
+    assert doc.get_view("components").is_none()
+}
+
+// --- Validated and skipped inputs on one route ---
+
+@derive(Copy, http.ParamValue, shape.Schema)
+@shape.Schema(transparent)
+pub struct Size {
+    @shape.Number(min: 2)
+    pub value: u8
+}
+
+@derive(shape.http.Api)
+pub service Mixed {
+    @http.get(path: "/both")
+    @shape.http.skip(order)
+    fn both(size: Size, order: Order) -> str
+
+    @http.get(path: "/other/{id}")
+    @http.headers(order: "X-Order")
+    @shape.http.skip(id, order)
+    fn other(id: Order, size: Size, order: Order) -> str
+}
+
+priv layer MixedLive: Mixed {
+    fn both(size: Size, order: Order) -> str { "${size.value}" }
+    fn other(id: Order, size: Size, order: Order) -> str { "${size.value}" }
+}
+
+test "a broken query string gets Blood's 400 only when a skipped input reads the query" {
+    provide { MixedLive, Mixed.Http.App } {
+        assert http.call_req(http.TestReq.get("/both?size=2&order=up")).body_text()? == "2"
+        for (url, status, kind) in [
+            ("/both?size=1&order=up", 422u16, "application/json"),
+            ("/both?size=zq&order=up", 422, "application/json"),
+            ("/both?size=2&order=zq", 400, "application/problem+json"),
+            ("/both?size=2&order=%FF", 400, "application/problem+json"),
+            // The skipped inputs of this route are not in the query.
+            ("/other/up?size=%FF", 422, "application/json"),
+            ("/other/zq?size=2", 404, "application/problem+json"),
+            ("/other/up?size=2", 400, "application/problem+json"),
+        ] {
+            let res = http.call_req(http.TestReq.get(url))
+            assert res.status == status
+            assert res.content_type() == .Some(kind)
+        }
+    }
+    let paths = Mixed.Http.openapi()?.get("paths")?
+    let both = paths.get("/both")?.get("get")?
+    assert both.get("parameters")?.len() == 1
+    assert both.get("responses")?.get_view("400").is_some()
+    assert paths.get("/other/{id}")?.get("get")?.get("responses")?.get_view("400").is_none()
+}

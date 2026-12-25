@@ -1,0 +1,348 @@
+namespace shape_http_test
+
+// --- OpenAPI documents ---
+
+@derive(shape.Schema)
+pub struct Filter {
+    @shape.Number(min: 1, max: 25)
+    pub size: u64 = 10
+    pub q: str
+    pub tags: Vec<str>
+}
+
+// An input and the operation it belongs to. A contract can then be combined with inputs that do
+// not match it, which the derive never does.
+priv struct Bound {
+    operation: str
+    input: shape.http.internal.Input
+}
+
+priv fn describe_input<T: shape.Describe>(operation: str, name: str, grouped: bool) -> Bound fails { shape.Error } {
+    Bound { operation: operation.clone(), input: shape.http.internal.Input { name: name.clone(), grouped, schema: shape.json_schema<T>()? } }
+}
+
+priv fn openapi(contract: http.ApiContract, inputs: Vec<Bound>) -> std.json.Value fails { shape.Error } {
+    let routes: Vec<shape.http.internal.RouteInputs> = []
+    let used: u64 = 0
+    for ep in contract.endpoints {
+        let own: Vec<shape.http.internal.Input> = []
+        for i in 0..inputs.len() {
+            if inputs[i].operation == ep.operation { own.push(inputs[i].input.clone()) }
+        }
+        used += own.len()
+        routes.push(shape.http.internal.RouteInputs { operation: ep.operation.clone(), id: ep.operation.clone(), inputs: own })
+    }
+    if used < inputs.len() { routes.push(shape.http.internal.RouteInputs { operation: "unknown", id: "unknown" }) }
+    shape.http.internal.render(contract, routes)?
+}
+
+priv fn contacts_contract() -> http.ApiContract {
+    http.ApiContract {
+        name: "Contacts",
+        endpoints: [
+            http.EndpointContract {
+                operation: "add",
+                method: .Post,
+                path: "/contacts",
+                summary: "Add a contact",
+                status: 201,
+                params: [
+                    http.ParamContract { name: "contact", wire_name: "contact", type_name: "Contact", required: true, location: .Body },
+                ],
+            },
+            http.EndpointContract {
+                operation: "list",
+                method: .Get,
+                path: "/contacts",
+                params: [
+                    http.ParamContract { name: "filters", wire_name: "filters", type_name: "Filter", required: false, location: .Query },
+                ],
+            },
+        ],
+    }
+}
+
+test "OpenAPI preserves the route and adds JSON schema and validation responses" {
+    let inputs: Vec<Bound> = [describe_input<Contact>("add", "contact", false)?]
+    let doc = openapi(contacts_contract(), inputs)?
+    let path = doc.get("paths")?.get("/contacts")?
+    let add = path.get("post")?
+    assert add.get("summary")?.as_str() == .Some("Add a contact")
+    assert add.get("responses")?.get_view("201").is_some()
+    let errors = add.get("responses")?.get("422")?.get("content")?
+    assert errors.get_view("application/problem+json").is_none()
+    let failure = errors.get("application/json")?.get("schema")?
+    assert failure.get("$$ref")?.as_str() == .Some("#/components/schemas/ValidationError")
+    let body = add.get("requestBody")?
+    assert body.get("required")?.as_bool() == .Some(true)
+    let link = body.get("content")?.get("application/json")?.get("schema")?
+    assert link.get("$$ref")?.as_str() == .Some("#/components/schemas/Input1")
+    let schemas = doc.get("components")?.get("schemas")?
+    let user = schemas.get("Input1")?
+    let properties = user.get("properties")?
+    assert properties.get("name")?.get("minLength")?.as_u64() == .Some(2)
+    assert properties.get("email")?.get("$$ref")?.as_str() == .Some("#/components/schemas/Input1/$$defs/shape.Email")
+    assert schemas.get("ValidationError")?.get("properties")?.get_view("parameter").is_some()
+    assert path.get("get")?.get("responses")?.get_view("422").is_none()
+}
+
+test "grouped queries expand into parameters with defaults and repeated keys" {
+    let inputs: Vec<Bound> = [describe_input<Filter>("list", "filters", true)?]
+    let doc = openapi(contacts_contract(), inputs)?
+    let list = doc.get("paths")?.get("/contacts")?.get("get")?
+    let params = list.get("parameters")?
+    assert params.len() == 3
+    let size = params.at(0)?
+    assert size.get("name")?.as_str() == .Some("size")
+    assert size.get("in")?.as_str() == .Some("query")
+    assert size.get("required")?.as_bool() == .Some(false)
+    assert size.get("schema")?.get("default")?.as_u64() == .Some(10)
+    assert size.get("schema")?.get("maximum")?.as_u64() == .Some(25)
+    assert params.at(1)?.get("required")?.as_bool() == .Some(true)
+    assert params.at(2)?.get("required")?.as_bool() == .Some(false)
+    assert list.get("responses")?.get_view("400").is_none()
+    assert list.get("responses")?.get("422")?.get("content")?.get_view("application/problem+json").is_none()
+}
+
+priv fn expect_unsupported(inputs: Vec<Bound>, contract: http.ApiContract) {
+    match (try openapi(contract, inputs)) {
+        .Ok(_) => assert(false),
+        .Err(err) => assert(err.issues[0].code == .UnsupportedProfile),
+    }
+}
+
+test "OpenAPI refuses missing duplicate and mismatched bindings" {
+    let contract = contacts_contract()
+    expect_unsupported([describe_input<Contact>("create", "contact", false)?], contract)
+    expect_unsupported([describe_input<Contact>("add", "typo", false)?], contract)
+    expect_unsupported([describe_input<Contact>("add", "contact", true)?], contract)
+    expect_unsupported([describe_input<str>("list", "filters", true)?], contract)
+    expect_unsupported([
+        describe_input<Contact>("add", "contact", false)?,
+        describe_input<Contact>("add", "contact", false)?,
+    ], contract)
+}
+
+test "OpenAPI refuses conflicting endpoints and duplicate query names" {
+    let contract = contacts_contract()
+    let duplicate = contract.endpoints[0].clone()
+    contract.endpoints.push(move duplicate)
+    expect_unsupported([], contract)
+
+    let other = contacts_contract()
+    other.endpoints[1].params.push(move http.ParamContract {
+        name: "search",
+        wire_name: "q",
+        type_name: "str",
+        location: .Query,
+        required: true,
+    })
+    expect_unsupported([
+        describe_input<Filter>("list", "filters", true)?,
+        describe_input<str>("list", "search", false)?,
+    ], other)
+}
+
+test "decline unsupported methods ambiguous operation IDs and wildcard path contracts" {
+    let repeated = contacts_contract()
+    repeated.endpoints[1].operation = "add"
+    expect_unsupported([], repeated)
+    for method in [http.Method.Connect, http.Method.Query] {
+        let c = contacts_contract()
+        c.endpoints[0].method = method
+        expect_unsupported([], c)
+    }
+    let wildcard = contacts_contract()
+    wildcard.endpoints[1].path = "/files/*rest"
+    wildcard.endpoints[1].params.push(move http.ParamContract {
+        name: "rest", wire_name: "rest", type_name: "str", location: .Path, required: true, wildcard: true,
+    })
+    expect_unsupported([], wildcard)
+}
+
+@derive(shape.Schema)
+pub struct CollectionDefaults {
+    @shape.List(min_items: 1)
+    pub values: Vec<str> = ["one"]
+    @shape.List(min_items: 1)
+    pub required_values: Vec<str>
+}
+
+test "a repeated query with a valid initializer can be omitted" {
+    let inputs: Vec<Bound> = [
+        describe_input<CollectionDefaults>("list", "filters", true)?,
+    ]
+    let doc = openapi(contacts_contract(), inputs)?
+    let params = doc.get("paths")?.get("/contacts")?.get("get")?.get("parameters")?
+    assert params.at(0)?.get("required")?.as_bool() == .Some(false)
+    assert params.at(1)?.get("required")?.as_bool() == .Some(true)
+}
+
+@derive(http.ParamValue, shape.Schema)
+pub struct Word {
+    pub value: str
+}
+
+@derive(shape.Schema)
+pub struct WordQuery {
+    pub term: Option<Word>
+}
+
+test "an object schema cannot document a scalar query wire value" {
+    let c = contacts_contract()
+    expect_unsupported([describe_input<Word>("list", "filters", false)?], c)
+    expect_unsupported([describe_input<Option<Word>>("list", "filters", false)?], c)
+    expect_unsupported([describe_input<WordQuery>("list", "filters", true)?], c)
+}
+
+test "HTTP field metadata controls query requiredness and wire names" {
+    let query = shape.http.internal.group_schema<Filter>("filters", [false, true, true], ["n", "text", "tag"])?
+    let props = query.get("properties")?
+    assert props.get("n")?.get("maximum")?.as_u64() == .Some(25)
+    assert props.get_view("size").is_none()
+    assert query.get("required")?.at(0)?.as_str() == .Some("text")
+    let wrong = try shape.http.internal.group_schema<Filter>("filters", [], [])
+    assert wrong.is_err()
+}
+
+test "inline query schemas reserve room for the OpenAPI paths and parameters" {
+    let literal = "true"
+    for _i in 0..(std.json.MAX_DEPTH - 7) { literal = "[$literal]" }
+    let at_limit = Bound {
+        operation: "list",
+        input: shape.http.internal.Input { name: "filters", schema: std.json.Value.parse("{\"type\":\"string\",\"examples\":$literal}")? },
+    }
+    let doc = openapi(contacts_contract(), [at_limit])?
+    assert (try std.json.Value.parse(std.json.encode(doc))).is_ok()
+    let too_deep = Bound {
+        operation: "list",
+        input: shape.http.internal.Input { name: "filters", schema: std.json.Value.parse("{\"type\":\"string\",\"examples\":[$literal]}")? },
+    }
+    match (try openapi(contacts_contract(), [too_deep])) {
+        .Ok(_) => assert(false),
+        .Err(err) => assert(err.issues[0].code == .LimitExceeded),
+    }
+}
+
+// --- Validation errors ---
+
+@derive(shape.Schema)
+pub struct Contact {
+    @shape.Str(min_len: 2)
+    pub name: str
+    pub email: shape.Email
+}
+
+test "validation reports the argument and all failing fields" {
+    let bad = Contact { name: "A", email: shape.Email { value: "private_input" } }
+    match (try shape.http.check(bad, "contact")) {
+        .Ok(_) => assert(false),
+        .Err(answered) => {
+            assert answered.answer.status == 422
+            let .Text(text) = answered.answer.body else {
+                assert(false)
+                return
+            }
+            assert !text.contains("private_input")
+            let err = std.json.decode<shape.http.ValidationError>(text)?
+            assert err.parameter == "contact"
+            assert err.issues.len() == 2
+            assert err.issues[0].path == "/name"
+            assert err.issues[0].code == .MinLen
+            assert err.issues[1].path == "/email"
+            assert err.issues[1].code == .Format
+            assert !err.truncated
+        }
+    }
+}
+
+@derive(Copy, http.Query)
+priv struct EscapedKey {
+    @http.Query(name: "a~/b")
+    pub size: u16
+}
+
+test "grouped decode errors escape the pointer but keep the original wire key" {
+    let pairs = http.parse_query_pairs("a~%2Fb=private-value")?
+    let .Err(answered) = try shape.http.internal.query_struct<EscapedKey>(pairs, "page") else {
+        assert(false)
+        return
+    }
+    assert answered.answer.status == 422
+    let .Text(text) = answered.answer.body else { assert(false); return }
+    assert !text.contains("private-value")
+    let err = std.json.decode<shape.http.ValidationError>(text)?
+    assert err.parameter == "page"
+    assert err.issues[0].field == .Some("a~/b")
+    assert err.issues[0].path == "/a~0~1b"
+    assert err.issues[0].code == .Decode
+}
+
+test "query field names obey the same escaped segment budget as JSON" {
+    let key = ""
+    let cap = shape.Limits.default().max_path_bytes
+    for _i in 0..(cap / 2) { std.text.push_byte(mut key, '/') }
+    let pairs: Vec<(str, str)> = []
+    let .Err(answered) = try shape.http.internal.query<u64>(pairs, key, false, "count") else {
+        assert(false)
+        return
+    }
+    let .Text(text) = answered.answer.body else { assert(false); return }
+    let err = std.json.decode<shape.http.ValidationError>(text)?
+    assert err.parameter == "count"
+    assert err.issues[0].code == .Missing
+    assert err.issues[0].field.is_none()
+    assert err.issues[0].path == ""
+}
+
+test "HTTP decoding explains numeric range and boolean syntax without exposing raw input" {
+    let pairs = http.parse_query_pairs("page=65536&active=private-input")?
+    let .Err(page) = try shape.http.internal.query<u16>(pairs, "page", false, "page") else {
+        assert(false)
+        return
+    }
+    let .Text(first) = page.answer.body else { assert(false); return }
+    let range = std.json.decode<shape.http.ValidationError>(first)?
+    assert range.issues[0].message == "Must be an integer between 0 and 65535"
+    let .Err(active) = try shape.http.internal.query_optional<bool>(pairs, "active", false, "active") else {
+        assert(false)
+        return
+    }
+    let .Text(second) = active.answer.body else { assert(false); return }
+    assert !second.contains("private-input")
+    let flag = std.json.decode<shape.http.ValidationError>(second)?
+    assert flag.issues[0].message == "Use true, false, 1 or 0"
+}
+
+@derive(shape.Schema)
+pub struct Sample {
+    /// The name on the profile page.
+    @shape.Schema(examples: r#"["Ada", "Grace"]"#)
+    pub name: str
+}
+
+@derive(http.Query, shape.Schema, Copy)
+pub struct SamplePage {
+    /// How many results to return.
+    @shape.Schema(examples: "[10, 50]")
+    pub limit: u64 = 20
+}
+
+@derive(shape.http.Api)
+pub service Samples {
+    @http.post(path: "/samples")
+    fn add(sample: Sample) -> str
+
+    @http.get(path: "/samples")
+    @http.query_struct(page)
+    fn list(page: SamplePage) -> str
+}
+
+test "OpenAPI shows field descriptions and examples of bodies and queries" {
+    let doc = Samples.Http.openapi()?
+    let text = std.json.encode(doc)
+    assert text.contains(r#""description":"The name on the profile page.","examples":["Ada","Grace"]"#)
+    let limit = doc.get("paths")?.get("/samples")?.get("get")?.get("parameters")?.at(0)?.get("schema")?
+    assert limit.get("description")?.as_str() == .Some("How many results to return.")
+    assert std.json.encode(limit.get("examples")?) == "[10,50]"
+}

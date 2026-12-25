@@ -1,0 +1,301 @@
+namespace shape_http_integration
+
+@derive(shape.Schema)
+@shape.Schema(check: in_order, message: "end must follow start")
+pub struct Meeting {
+    @shape.Schema(check: room_open, message: "room unavailable")
+    pub room: str
+    pub start: u8
+    pub end: u8
+    pub guests: Vec<shape.Email> = []
+}
+
+pub fn room_open(room: str) -> bool { room != "closed" }
+pub fn in_order(meeting: Meeting) -> bool { meeting.start < meeting.end }
+
+@derive(http.Query, shape.Schema)
+pub struct Filter {
+    @shape.Number(min: 1, max: 3)
+    pub size: Option<u8>
+    @shape.List(unique_items: true, max_items: 2)
+    pub tag: Vec<str>
+}
+
+@derive(http.ParamValue, shape.Schema)
+@shape.Schema(transparent)
+pub struct Term {
+    @shape.Str(min_len: 2)
+    pub value: str
+}
+
+pub struct Conflict {
+    pub internal: str
+}
+
+impl http.Status for Conflict {
+    fn status(_e: Self) -> u16 { 409 }
+}
+
+@derive(shape.http.Api)
+pub service Meetings {
+    @http.post(path: "/meetings", status: 201)
+    fn schedule(body: Meeting) -> str fails { Conflict, http.Answered }
+
+    @http.get(path: "/meetings")
+    @http.query_struct(filter)
+    fn list(filter: Filter) -> str fails { http.Answered }
+
+    @http.get(path: "/rooms")
+    @http.query_params(term: "q")
+    fn rooms(term: Term) -> str fails { http.Answered }
+}
+
+// Observe entry directly, including failed calls. Checking the status alone
+// would miss a layer that called the handler before rejecting a bad request.
+priv service Probe {
+    fn calls() -> u64
+}
+
+priv layer Live: Meetings, Probe {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn schedule(body: Meeting) -> str fails { Conflict, http.Answered } {
+        let _ = count.fetch_add(1, .AcqRel)
+        if body.room == "taken" {
+            fail Conflict { internal: "private details" }
+        }
+        if body.room == "manual" {
+            fail http.Answered { answer: http.Response.text(422, "application error") }
+        }
+        if body.room == "offline" {
+            fail http.Answered { answer: http.Response.text(503, "try later") }
+        }
+        body.room.clone()
+    }
+
+    fn list(filter: Filter) -> str {
+        let _ = count.fetch_add(1, .AcqRel)
+        let size = filter.size ?? 0
+        let tags = std.text.join(filter.tag, ",")
+        "$size:$tags"
+    }
+
+    fn rooms(term: Term) -> str {
+        let _ = count.fetch_add(1, .AcqRel)
+        term.value.clone()
+    }
+
+    fn calls() -> u64 { count.load(.Acquire) }
+}
+
+priv fn schedule_request(raw: str) -> http.TestRes needs { http.App } {
+    http.call_req(http.TestReq.post("/meetings").body_json(raw))
+}
+
+test "typed checks stop dispatch and preserve field and model messages" {
+    provide { Live, Meetings.Http.App } {
+        let closed = schedule_request(r#"{"room":"closed","start":9,"end":8}"#)
+        assert closed.status == 422
+        assert closed.content_type() == .Some("application/json")
+        let err = closed.json<shape.http.ValidationError>()?
+        assert err.parameter == "body"
+        assert err.issues.len() == 1
+        assert err.issues[0].path == "/room"
+        assert err.issues[0].code == .Custom
+        assert err.issues[0].message == "room unavailable"
+
+        let reversed = schedule_request(r#"{"room":"main","start":9,"end":9}"#)
+        assert reversed.status == 422
+        let model = reversed.json<shape.http.ValidationError>()?
+        assert model.issues.len() == 1
+        assert model.issues[0].path == ""
+        assert model.issues[0].code == .Custom
+        assert model.issues[0].message == "end must follow start"
+        assert Probe.calls() == 0
+
+        let good = schedule_request(r#"{"room":"main","start":9,"end":10}"#)
+        assert good.status == 201
+        assert good.body_text()? == "main"
+        assert Probe.calls() == 1
+    }
+}
+
+test "body decode failures return the same issues as shape.parse before dispatch" {
+    provide { Live, Meetings.Http.App } {
+        for raw in [
+            "", "{bad", r#"{"room":"closed","start":9}"#,
+            r#"{"room":"main","start":"private-value","end":10}"#,
+            r#"{"room":"main","start":256,"end":10}"#,
+        ] {
+            let response = schedule_request(raw)
+            assert response.status == 422
+            assert response.content_type() == .Some("application/json")
+            assert !response.body_text()?.contains("private-value")
+            let err = response.json<shape.http.ValidationError>()?
+            assert err.parameter == "body"
+            let .Err(expected) = try shape.parse<Meeting>(raw) else { assert(false); return }
+            assert err.issues == expected.issues
+            assert !err.truncated
+            assert err.issues.len() == 1
+            assert err.issues[0].at.is_some()
+            if raw == r#"{"room":"closed","start":9}"# {
+                assert err.issues[0].field == .Some("end")
+                assert err.issues[0].code == .Missing
+            } else {
+                assert err.issues[0].code == .Decode
+            }
+        }
+        assert Probe.calls() == 0
+    }
+}
+
+test "domain failures and explicit HTTP responses survive validation" {
+    provide { Live, Meetings.Http.App } {
+        let conflict = schedule_request(r#"{"room":"taken","start":9,"end":10}"#)
+        assert conflict.status == 409
+        assert !conflict.body_text()?.contains("private details")
+        let answered = schedule_request(r#"{"room":"offline","start":9,"end":10}"#)
+        assert answered.status == 503
+        assert answered.body_text()? == "try later"
+        assert Probe.calls() == 2
+        let manual = schedule_request(r#"{"room":"manual","start":9,"end":10}"#)
+        assert manual.status == 422
+        assert manual.body_text()? == "application error"
+        assert Probe.calls() == 3
+    }
+}
+
+test "collection failures retain indices and report truncation only past the issue limit" {
+    provide { Live, Meetings.Http.App } {
+        let cap = shape.Limits.default().max_issues
+        for n in [cap, cap + 1] {
+            let guests: Vec<shape.Email> = []
+            for _i in 0..n {
+                guests.push(move shape.Email { value: "invalid" })
+            }
+            let input = Meeting { room: "main", start: 9, end: 10, guests }
+            let response = http.call_req(http.TestReq.post("/meetings").json(input))
+            assert response.status == 422
+            let err = response.json<shape.http.ValidationError>()?
+            assert err.truncated == (n > cap)
+            assert err.issues.len() == cap
+            for i in 0..cap {
+                assert err.issues[i].path == "/guests/$i"
+                assert err.issues[i].code == .Format
+            }
+        }
+        assert Probe.calls() == 0
+    }
+}
+
+test "OpenAPI matches native extraction, validated query fields and nested JSON types" {
+    let source = Meetings.Http.openapi()?
+    let doc = std.json.Value.parse(std.json.encode(source))?
+    let path = doc.get("paths")?.get("/meetings")?
+    let list = path.get("get")?
+    let params = list.get("parameters")?
+    assert params.len() == 2
+
+    let size = params.at(0)?
+    assert size.get("name")?.as_str() == .Some("size")
+    assert size.get("required")?.as_bool() == .Some(false)
+    assert size.get("schema")?.get("minimum")?.as_u64() == .Some(1)
+    assert size.get("schema")?.get("maximum")?.as_u64() == .Some(3)
+    let tags = params.at(1)?
+    assert tags.get("name")?.as_str() == .Some("tag")
+    assert tags.get("required")?.as_bool() == .Some(false)
+    assert tags.get("schema")?.get("maxItems")?.as_u64() == .Some(2)
+    assert tags.get("schema")?.get("uniqueItems")?.as_bool() == .Some(true)
+    assert list.get("responses")?.get_view("400").is_none()
+
+    let post = path.get("post")?
+    let media = post.get("responses")?.get("422")?.get("content")?
+    assert media.get_view("application/json").is_some()
+    assert media.get_view("application/problem+json").is_none()
+    let schemas = doc.get("components")?.get("schemas")?
+    let meeting = schemas.get("Input1")?
+    let guests = meeting.get("properties")?.get("guests")?
+    let item = guests.get("items")?.get("$$ref")?
+    assert item.as_str() == .Some("#/components/schemas/Input1/$$defs/shape.Email")
+    assert meeting.get("$$defs")?.get("shape.Email")?.get("format")?.as_str() == .Some("email")
+}
+
+test "typed query validation follows HTTP extraction and repeated key handling" {
+    provide { Live, Meetings.Http.App } {
+        for (path, parameter, field, pointer, code) in [
+            ("/rooms", "term", "q", "", shape.IssueCode.Missing),
+            ("/rooms?q=aa&q=bb", "term", "q", "", shape.IssueCode.Decode),
+            ("/meetings?size=private-value", "filter", "size", "/size", shape.IssueCode.Decode),
+            ("/meetings?size=1&size=2", "filter", "size", "/size", shape.IssueCode.Decode),
+        ] {
+            let response = http.call_req(http.TestReq.get(path))
+            assert response.status == 422
+            assert response.content_type() == .Some("application/json")
+            assert !response.body_text()?.contains("private-value")
+            let decoded = response.json<shape.http.ValidationError>()?
+            assert decoded.parameter == parameter
+            assert decoded.issues.len() == 1
+            assert decoded.issues[0].code == code
+            assert decoded.issues[0].path == pointer
+            assert decoded.issues[0].field == .Some(field.clone())
+            if path == "/rooms" {
+                assert decoded.issues[0].message == "This query parameter is required"
+            } else if path.contains("private-value") {
+                assert decoded.issues[0].message == "Expected a non-negative integer"
+            } else {
+                assert decoded.issues[0].message == "Provide this query parameter only once"
+            }
+            assert !decoded.truncated
+        }
+        let malformed = http.call_req(http.TestReq.get("/rooms?private-name=%FF"))
+        assert malformed.status == 422
+        assert !malformed.body_text()?.contains("private-name")
+        let query = malformed.json<shape.http.ValidationError>()?
+        assert query.parameter == "query"
+        assert query.issues[0].field.is_none()
+        assert query.issues[0].code == .Decode
+        let short = http.call_req(http.TestReq.get("/rooms?q=x"))
+        assert short.status == 422
+        let err = short.json<shape.http.ValidationError>()?
+        assert err.parameter == "term"
+        assert err.issues[0].code == .MinLen
+        assert err.issues[0].message == "Must contain at least 2 characters"
+        assert Probe.calls() == 0
+
+        let good = http.call_req(http.TestReq.get("/rooms?q=ab"))
+        assert good.status == 200
+        assert good.body_text()? == "ab"
+        assert Probe.calls() == 1
+    }
+}
+
+test "grouped query validates optional bounds and repeated values in input order" {
+    provide { Live, Meetings.Http.App } {
+        let bad = http.call_req(http.TestReq.get("/meetings?size=0&tag=a&tag=%61"))
+        assert bad.status == 422
+        let err = bad.json<shape.http.ValidationError>()?
+        assert err.parameter == "filter"
+        assert err.issues.len() == 2
+        assert err.issues[0].path == "/size"
+        assert err.issues[0].code == .Min
+        assert err.issues[0].message == "Must be greater than or equal to 1"
+        assert err.issues[1].path == "/tag/1"
+        assert err.issues[1].code == .UniqueItems
+        assert err.issues[1].message == "Each item must be unique"
+        let overflow = http.call_req(http.TestReq.get("/meetings?size=4&tag=a&tag=b&tag=c"))
+        assert overflow.status == 422
+        let high = overflow.json<shape.http.ValidationError>()?
+        assert high.issues.len() == 2
+        assert high.issues[0].code == .Max
+        assert high.issues[1].code == .MaxItems
+        assert Probe.calls() == 0
+
+        let empty = http.call_req(http.TestReq.get("/meetings"))
+        assert empty.status == 200
+        assert empty.body_text()? == "0:"
+        let full = http.call_req(http.TestReq.get("/meetings?tag=b&size=3&tag=a"))
+        assert full.status == 200
+        assert full.body_text()? == "3:b,a"
+        assert Probe.calls() == 2
+    }
+}

@@ -1,6 +1,6 @@
 # List libraries with consumers outside this workspace by manifest name.
 # Add new public packages here when publishing additional libraries.
-public_packages = ["shape"]
+public_packages = ["shape", "shape.http"]
 
 [complexity]
 # The gate fails when a function's cognitive complexity exceeds this score.

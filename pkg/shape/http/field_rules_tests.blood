@@ -1,0 +1,164 @@
+namespace shape_http_field_rules
+
+@derive(http.ParamValue, shape.Schema)
+@shape.Schema(transparent)
+pub struct Term {
+    @shape.Str(min_len: 2)
+    pub value: str
+}
+
+@derive(shape.Schema)
+@shape.Schema(transparent)
+pub struct Labels {
+    @shape.List(min_items: 1)
+    pub values: Map<str, str>
+}
+
+@derive(shape.Schema)
+pub struct Item {
+    pub name: Term
+    @shape.Str(max_len: 8)
+    pub contact: shape.Email
+    pub labels: Labels
+}
+
+@derive(http.Query, shape.Schema)
+pub struct Filters {
+    @http.Query(name: "q")
+    @shape.Schema(rename: "q")
+    @shape.Str(min_len: 4)
+    pub prefix: Option<str>
+    pub near: Option<Term>
+}
+
+@derive(shape.http.Api)
+pub service Catalog {
+    @http.post(path: "/items")
+    fn create(body: Item) -> str
+
+    @http.get(path: "/items")
+    @http.query_struct(filters)
+    fn list(filters: Filters) -> str
+
+    @http.get(path: "/search")
+    @http.query_params(term: "q")
+    fn search(term: Term) -> str
+}
+
+priv service Probe {
+    fn calls() -> u64
+}
+
+priv layer Live: Catalog, Probe {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn create(body: Item) -> str {
+        let _ = count.fetch_add(1, .AcqRel)
+        body.name.value.clone()
+    }
+
+    fn list(filters: Filters) -> str {
+        let _ = count.fetch_add(1, .AcqRel)
+        match filters.prefix {
+            .Some(t) => t.clone(),
+            .None => "all",
+        }
+    }
+
+    fn search(term: Term) -> str {
+        let _ = count.fetch_add(1, .AcqRel)
+        term.value.clone()
+    }
+
+    fn calls() -> u64 { count.load(.Acquire) }
+}
+
+test "a JSON body checks reusable types and each format before its field rule, and dispatches once on success" {
+    provide { Live, Catalog.Http.App } {
+        for (raw, code, message) in [
+            (r#"{"name":"x","contact":"not an address","labels":{}}"#, shape.IssueCode.Format, "Must be a valid email address"),
+            (r#"{"name":"x","contact":"abc@de.co","labels":{}}"#, shape.IssueCode.MaxLen, "Must contain at most 8 characters"),
+        ] {
+            let response = http.call_req(http.TestReq.post("/items").body_json(raw))
+            assert response.status == 422
+            let err = response.json<shape.http.ValidationError>()?
+            assert err.parameter == "body"
+            assert err.issues.len() == 3
+            assert err.issues[0].path == "/name"
+            assert err.issues[0].code == .MinLen
+            assert err.issues[0].message == "Must contain at least 2 characters"
+            assert err.issues[1].path == "/contact"
+            assert err.issues[1].code == code
+            assert err.issues[1].message == message
+            assert err.issues[2].path == "/labels"
+            assert err.issues[2].code == .MinItems
+        }
+        assert Probe.calls() == 0
+        let valid = r#"{"name":"ab","contact":"ab@cd.co","labels":{"a":"b"}}"#
+        let good = http.call_req(http.TestReq.post("/items").body_json(valid))
+        assert good.status == 200
+        assert good.body_text()? == "ab"
+        assert Probe.calls() == 1
+    }
+}
+
+test "a grouped query field can be stricter than a scalar query that reads the same key" {
+    provide { Live, Catalog.Http.App } {
+        for (path, parameter, pointer, minimum) in [
+            ("/search?q=x", "term", "", 2u64),
+            ("/items?near=x", "filters", "/near", 2u64),
+            ("/items?q=x", "filters", "/q", 4u64),
+            ("/items?q=abc", "filters", "/q", 4u64),
+        ] {
+            let response = http.call_req(http.TestReq.get(path))
+            assert response.status == 422
+            let err = response.json<shape.http.ValidationError>()?
+            assert err.parameter == parameter
+            assert err.issues.len() == 1
+            assert err.issues[0].path == pointer
+            assert err.issues[0].code == .MinLen
+            assert err.issues[0].message == "Must contain at least $minimum characters"
+        }
+        assert Probe.calls() == 0
+        for (path, expected) in [("/items", "all"), ("/items?q=abcd", "abcd"), ("/search?q=ab", "ab")] {
+            let response = http.call_req(http.TestReq.get(path))
+            assert response.status == 200
+            assert response.body_text()? == expected
+        }
+        assert Probe.calls() == 3
+    }
+}
+
+test "OpenAPI keeps reusable definitions and puts field rules beside a format reference" {
+    let doc = Catalog.Http.openapi()?
+    let schemas = doc.get("components")?.get("schemas")?
+    let item = schemas.get("Input1")?
+    let defs = item.get("$$defs")?
+    assert defs.get("shape_http_field_rules.Term")?.get("minLength")?.as_u64() == .Some(2)
+    let labels = defs.get("shape_http_field_rules.Labels")?
+    assert labels.get("minProperties")?.as_u64() == .Some(1)
+    assert labels.get_view("minItems").is_none()
+    assert defs.get("shape.Email")?.get_view("maxLength").is_none()
+    let props = item.get("properties")?
+    for (field, name) in [("name", "shape_http_field_rules.Term"), ("contact", "shape.Email"), ("labels", "shape_http_field_rules.Labels")] {
+        assert props.get(field)?.get("$$ref")?.as_str() == .Some("#/components/schemas/Input1/$$defs/$name")
+    }
+    assert props.get("contact")?.get("maxLength")?.as_u64() == .Some(8)
+
+    let paths = doc.get("paths")?
+    let grouped = paths.get("/items")?.get("get")?.get("parameters")?
+    let prefix = grouped.at(0)?
+    assert prefix.get("name")?.as_str() == .Some("q")
+    assert prefix.get("required")?.as_bool() == .Some(false)
+    assert prefix.get("schema")?.get("minLength")?.as_u64() == .Some(4)
+    let near = grouped.at(1)?
+    assert near.get("required")?.as_bool() == .Some(false)
+    assert near.get("schema")?.get("$$ref")?.as_str() == .Some("#/components/schemas/Input2/$$defs/shape_http_field_rules.Term")
+    let term = schemas.get("Input2")?.get("$$defs")?.get("shape_http_field_rules.Term")?
+    assert term.get("minLength")?.as_u64() == .Some(2)
+
+    let scalar = paths.get("/search")?.get("get")?.get("parameters")?.at(0)?
+    assert scalar.get("name")?.as_str() == .Some("q")
+    assert scalar.get("required")?.as_bool() == .Some(true)
+    assert scalar.get("schema")?.get("minLength")?.as_u64() == .Some(2)
+}

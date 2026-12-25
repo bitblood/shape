@@ -1,0 +1,345 @@
+namespace shape_http_documents
+
+@derive(Copy, http.ParamValue, shape.Schema)
+@shape.Schema(transparent)
+pub struct Level {
+    @shape.Number(min: 2, max: 9)
+    pub value: u8
+}
+
+@derive(http.Query, shape.Schema)
+pub struct Login {
+    @http.Query(name: "u")
+    @shape.Schema(rename: "u")
+    @shape.Str(min_len: 2, max_len: 4)
+    pub user: str
+    pub level: Option<Level>
+    pub remember: bool = false
+    @shape.List(min_items: 1, max_items: 2)
+    @shape.Str(max_len: 3)
+    pub tag: Vec<str>
+    @shape.List(max_items: 2)
+    pub note: Vec<str>
+}
+
+@derive(shape.http.Api)
+pub service Docs {
+    @http.get(path: "/items/{id}", description: "Read one item")
+    @http.headers(tenant: "X-Tenant", trace: "X-Trace")
+    @http.cookies(sid, theme)
+    @http.query_params(many: "m")
+    fn read(id: Level, tenant: Level, trace: Option<Level>, sid: Level, theme: Option<Level>, many: Vec<Level>) -> str
+
+    @http.post(path: "/login")
+    @http.form(login)
+    fn login(login: Login) -> str
+}
+
+priv layer Live: Docs {
+    fn read(id: Level, tenant: Level, trace: Option<Level>, sid: Level, theme: Option<Level>, many: Vec<Level>) -> str { "read" }
+    fn login(login: Login) -> str { "login" }
+}
+
+// Follows a reference, so that a dangling one fails.
+priv fn resolve(doc: std.json.Value, schema: std.json.Value) -> std.json.Value fails { NotFound } {
+    let .Some(link) = schema.get_view("$$ref") else { return schema.clone() }
+    let node = doc.clone()
+    let steps = std.text.split(link.as_str() ?? "", "/")
+    for i in 1..steps.len() {
+        let next = node.get(steps[i])?
+        node = next
+    }
+    node
+}
+
+// The schema of one value of a repeated parameter.
+priv fn single_value(schema: std.json.Value) -> std.json.Value {
+    schema.get("items") ?? schema.clone()
+}
+
+test "path parameters, headers and cookies are documented with their limits" {
+    let doc = Docs.Http.openapi()?
+    let read = doc.get("paths")?.get("/items/{id}")?.get("get")?
+    let limits = r#"{"type":"integer","minimum":2,"maximum":9}"#
+    let params = read.get("parameters")?
+    assert params.len() == 6
+    for (i, name, location, required) in [
+        (0u64, "id", "path", true), (1, "X-Tenant", "header", true), (2, "X-Trace", "header", false),
+        (3, "sid", "cookie", true), (4, "theme", "cookie", false), (5, "m", "query", false),
+    ] {
+        let param = params.at(i)?
+        assert param.get("name")?.as_str() == .Some(name.clone())
+        assert param.get("in")?.as_str() == .Some(location.clone())
+        assert param.get("required")?.as_bool() == .Some(required)
+        let schema = param.get("schema")?
+        let single = single_value(schema)
+        assert std.json.encode(resolve(doc, single)?) == limits
+    }
+    assert read.get("summary")?.as_str() == .Some("Read one item")
+    assert read.get("responses")?.get_view("422").is_some()
+}
+
+test "a form is a request body with its own media type and HTTP's field names" {
+    let doc = Docs.Http.openapi()?
+    let login = doc.get("paths")?.get("/login")?.get("post")?
+    assert std.json.encode(login.get("requestBody")?) == r##"{"required":true,"content":{"application/x-www-form-urlencoded":{"schema":{"$ref":"#/components/schemas/Input2"}}}}"##
+    let schema = doc.get("components")?.get("schemas")?.get("Input2")?
+    assert std.json.encode(schema.get("required")?) == r#"["u","tag"]"#
+    assert std.json.encode(schema.get("properties")?) == r##"{"u":{"type":"string","minLength":2,"maxLength":4},"level":{"$ref":"#/components/schemas/Input2/$defs/shape_http_documents.Level"},"remember":{"type":"boolean","default":false},"tag":{"type":"array","items":{"type":"string","maxLength":3},"minItems":1,"maxItems":2},"note":{"type":"array","items":{"type":"string"},"maxItems":2}}"##
+    assert login.get("responses")?.get("422")?.get("content")?.get_view("application/problem+json").is_none()
+}
+
+priv fn limit_of(schema: std.json.Value, key: str) -> u64 fails { NotFound } {
+    schema.get(key)?.as_u64() ?? fail NotFound {}
+}
+
+priv fn accepts(req: http.TestReq, ok: bool, label: str) needs { http.App, std.r#test.Asserts } {
+    let status = http.call_req(req).status
+    std.r#test.assert_eq(label, status == 200, ok)
+}
+
+priv fn read_request(id: u64, tenant: u64, trace: u64, sid: u64, theme: u64, many: u64) -> http.TestReq {
+    http.TestReq.get("/items/$id?m=5&m=$many").header("X-Tenant", "$tenant").header("X-Trace", "$trace").header("Cookie", "sid=$sid; theme=$theme")
+}
+
+// Take each limit from the document and send requests on both sides of it.
+test "the documented limits of every kind of input are the enforced ones" {
+    let doc = Docs.Http.openapi()?
+    let params = doc.get("paths")?.get("/items/{id}")?.get("get")?.get("parameters")?
+    let fields = doc.get("components")?.get("schemas")?.get("Input2")?.get("properties")?
+    provide { Live, Docs.Http.App } {
+        for i in 0..params.len() {
+            let schema = params.at(i)?.get("schema")?
+            let single = single_value(schema)
+            let limits = resolve(doc, single)?
+            let low = limit_of(limits, "minimum")?
+            let high = limit_of(limits, "maximum")?
+            for (n, ok) in [(low - 1, false), (low, true), (high, true), (high + 1, false)] {
+                let v: Vec<u64> = [if k == i { n } else { 5 } for k in 0..6]
+                accepts(read_request(v[0], v[1], v[2], v[3], v[4], v[5]), ok, "parameter $i = $n")
+            }
+        }
+        let user = fields.get("u")?
+        let short = limit_of(user, "minLength")?
+        let long = limit_of(user, "maxLength")?
+        let level = resolve(doc, fields.get("level")?)?
+        let top = limit_of(level, "maximum")?
+        let tag = fields.get("tag")?
+        let most = limit_of(tag, "maxItems")?
+        let tag_long = limit_of(tag.get("items")?, "maxLength")?
+        for (raw, ok) in [
+            ("u=${"a".repeat(short)}&tag=a", true), ("u=${"a".repeat(short - 1)}&tag=a", false),
+            ("u=${"a".repeat(long)}&tag=a", true), ("u=${"a".repeat(long + 1)}&tag=a", false),
+            ("u=Ada&tag=a&level=$top", true), ("u=Ada&tag=a&level=${top + 1}", false),
+            ("u=Ada${"&tag=a".repeat(most)}", true), ("u=Ada${"&tag=a".repeat(most + 1)}", false),
+            ("u=Ada&tag=${"a".repeat(tag_long)}", true), ("u=Ada&tag=${"a".repeat(tag_long + 1)}", false),
+            // `tag` is required and `note` is not.
+            ("u=Ada", false), ("tag=a", false), ("u=Ada&tag=a&remember=1", true),
+        ] {
+            accepts(http.TestReq.post("/login").body_text(raw), ok, raw)
+        }
+    }
+}
+
+// --- Components ---
+
+priv fn collect_links(node: std.json.Value, mut links: Vec<str>) {
+    match node {
+        .Object { keys, values } => for i in 0..keys.len() {
+            if keys[i] == "$$ref" && values[i].is_str() { links.push(values[i].as_str() ?? "") } else { collect_links(values[i], mut links) }
+        },
+        .List { items } => for i in 0..items.len() { collect_links(items[i], mut links) },
+        _ => {}
+    }
+}
+
+test "every reference resolves, and the operations refer to every component" {
+    let docs: Vec<std.json.Value> = [
+        Docs.Http.openapi()?, Colors.Http.openapi()?, shape_http_derive_tests.Inventory.Http.openapi()?, shape_http_derive_tests.Search.Http.openapi()?, shape_http_field_rules.Catalog.Http.openapi()?,
+        shape_http_mounts.Root.Http.openapi()?, shape_http_requests.Orders.Http.openapi()?, shape_http_third_party.Members.Http.openapi()?,
+    ]
+    for doc in docs {
+        let links: Vec<str> = []
+        collect_links(doc, mut links)
+        for link in links {
+            if (try resolve(doc, std.json.Value.parse(r#"{"$ref":"@"}"#.replace("@", link))?)).is_err() { assert link == "" }
+        }
+        let used: Vec<str> = []
+        collect_links(doc.get("paths")?, mut used)
+        let .Object { keys, .. } = doc.get("components")?.get("schemas")? else { assert(false); return }
+        for i in 0..keys.len() {
+            let target = "#/components/schemas/${keys[i]}"
+            if !used.any(|link| link == target || link.starts_with("$target/")) { assert keys[i] == "" }
+        }
+    }
+}
+
+// --- Options that work only in JSON ---
+
+@derive(Copy, http.Query, shape.Schema)
+pub struct WithAlias {
+    @shape.Schema(alias: "lim")
+    pub limit: u64 = 20
+}
+
+@derive(Copy, http.Query, shape.Schema)
+@shape.Schema(deny_unknown_fields)
+pub struct Closed { pub limit: u64 = 20 }
+
+// The derive evaluates this function when the program is built. A route with `WithAlias` or
+// `Closed` cannot be in a test, because building it fails with the name of the constant below.
+test "a query struct or form with an option that works only in JSON is found" {
+    assert shape.http.internal.has_json_only_option<WithAlias>()?
+    assert shape.http.internal.has_json_only_option<Closed>()?
+    assert !shape.http.internal.has_json_only_option<Login>()?
+    assert !shape.http.internal.has_json_only_option<GoodFields>()?
+    assert Docs_login_queries_and_forms_must_have_a_valid_description
+    assert Docs_login_no_crashing_default_alias_or_deny_unknown_fields_in_queries_and_forms
+}
+
+// --- Enum names ---
+
+@derive(Copy, http.ParamValue, shape.Schema)
+@shape.Schema(rename_all: "snake_case")
+pub enum Bad { Red, DarkBlue }
+
+@derive(Copy, http.ParamValue, shape.Schema)
+@shape.Schema(transparent)
+pub struct Wrapped { pub value: Bad }
+
+@derive(Copy, http.ParamValue, shape.Schema)
+@shape.Schema(rename_all: "snake_case")
+pub enum Good {
+    Red,
+    @http.ParamValue(name: "dark_blue")
+    DarkBlue,
+}
+
+@derive(http.Query, shape.Schema, shape_fixture_code.Code)
+pub struct GoodFields {
+    pub needed: u8
+    @http.Query(name: "c")
+    pub color: Option<Good>
+    pub colors: Vec<Good>
+    @shape_fixture_code.Code(min_len: 5)
+    pub code: Option<shape_fixture_code.CodeStr>
+}
+
+// The derive evaluates this function at compile time. A service that uses `Bad` cannot be in a
+// test, because building it fails with "assertion_failed" and the name of the constant below.
+test "a documented enum name that the server refuses is found, also behind a transparent type" {
+    assert shape.http.internal.refused_name<Bad>()? == .Some("dark_blue")
+    assert shape.http.internal.refused_name<Wrapped>()? == .Some("dark_blue")
+    assert shape.http.internal.refused_name<Good>()?.is_none()
+    assert shape.http.internal.refused_name<u8>()?.is_none()
+}
+
+@derive(shape.http.Api)
+pub service Colors {
+    @http.get(path: "/colors/{color}")
+    @http.headers(first: "X-First")
+    @http.cookies(second)
+    @http.query_params(many: "m")
+    fn show(color: Good, first: Good, second: Option<Good>, many: Vec<Good>) -> str
+    @http.get(path: "/colors")
+    @http.query_struct(fields)
+    fn list(fields: GoodFields) -> str
+    // JSON reads and writes the documented name, so a body needs no second rename.
+    @http.post(path: "/colors")
+    fn add(color: Bad) -> str
+    // A skipped input documents no names.
+    @http.get(path: "/skipped/{color}")
+    @shape.http.skip(color)
+    fn skipped(color: Bad) -> str
+}
+
+priv layer ColorsLive: Colors {
+    fn show(color: Good, first: Good, second: Option<Good>, many: Vec<Good>) -> str { "ok" }
+    fn list(fields: GoodFields) -> str { "ok" }
+    fn add(color: Bad) -> str { "ok" }
+    fn skipped(color: Bad) -> str { "ok" }
+}
+
+test "every documented enum name is accepted in the path, a header, a cookie and the query" {
+    assert Colors_show_enum_names_must_be_the_same_in_http_and_openapi
+    let doc = Colors.Http.openapi()?
+    let params = doc.get("paths")?.get("/colors/{color}")?.get("get")?.get("parameters")?
+    provide { ColorsLive, Colors.Http.App } {
+        for i in 0..params.len() {
+            let schema = params.at(i)?.get("schema")?
+            let single = single_value(schema)
+            let names = resolve(doc, single)?.get("enum")?
+            assert std.json.encode(names) == r#"["red","dark_blue"]"#
+            for j in 0..names.len() {
+                let name = names.at(j)?.as_str() ?? ""
+                let v: Vec<str> = [if k == i { name.clone() } else { "red" } for k in 0..4]
+                let req = http.TestReq.get("/colors/${v[0]}?m=${v[3]}").header("X-First", v[1]).header("Cookie", "second=${v[2]}")
+                accepts(req, true, "parameter $i = $name")
+            }
+        }
+        accepts(http.TestReq.post("/colors").body_json("\"dark_blue\""), true, "body")
+        accepts(http.TestReq.get("/colors?needed=1&c=dark_blue&colors=red"), true, "fields")
+    }
+}
+
+// --- Documents that cannot be right ---
+
+@derive(shape.http.Api)
+pub service Files {
+    @http.get(path: "/files/*rest")
+    fn read(rest: str) -> str
+}
+
+@derive(http.ParamValue, shape.Schema)
+pub struct Loose { pub value: str }
+
+@derive(shape.http.Api)
+pub service Objects {
+    @http.get(path: "/objects")
+    @http.headers(loose)
+    fn read(loose: Loose) -> str
+}
+
+test "OpenAPI refuses a wildcard path and a value that JSON writes as an object" {
+    let .Err(wildcard) = try Files.Http.openapi() else { assert(false); return }
+    assert wildcard.issues[0].message == "rest: OpenAPI cannot express a wildcard path"
+    let .Err(object) = try Objects.Http.openapi() else { assert(false); return }
+    assert object.issues[0].message == "loose: use a transparent Shape wrapper for a single value"
+}
+
+// A handwritten description with a mistake: `min` is a rule for numbers.
+@derive(http.ParamValue)
+pub struct Misfit { pub value: str }
+
+impl shape.Validate for Misfit {
+    fn validate_into(_x: Misfit, mut _ctx: shape.Context) {}
+    fn validate(_x: Misfit) fails { shape.Error } {}
+    fn check(_x: Misfit) -> bool { true }
+}
+
+impl shape.Describe for Misfit {
+    fn describe_ref(mut g: shape.GraphBuilder) -> shape.TypeRef {
+        if g.begin_type("Misfit") {
+            g.add_type(move shape.TypeSchema { id: "Misfit", name: "Misfit", kind: shape.TypeKind.Value {
+                inner: shape.TypeRef.Str, format: .None, constraints: shape.Constraints { min: .Some("1") },
+            } })
+        }
+        shape.TypeRef.named("Misfit")
+    }
+}
+
+@derive(shape.http.Api)
+pub service Misfits {
+    @http.get(path: "/misfits/{key}")
+    fn read(key: Misfit) -> str
+}
+
+test "a mistake in a description is reported as it is, not as a wrong name or option" {
+    let refused = try shape.http.internal.refused_name<Misfit>()
+    let option = try shape.http.internal.has_json_only_option<Misfit>()
+    let document = try Misfits.Http.openapi()
+    for found in [refused.err(), option.err(), document.err()] {
+        let .Some(err) = found else { assert(false); return }
+        assert err.issues[0].message == "Model `Misfit`: `min` is a rule for numbers, not for text"
+    }
+}

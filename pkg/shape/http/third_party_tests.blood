@@ -1,0 +1,317 @@
+namespace shape_http_third_party
+
+// Types from two other packages in HTTP inputs: `shape_fixture_code` in fixture_code_tests.blood and `shape_fixture_level` in
+// fixture_level_tests.blood.
+
+@derive(shape.Schema, shape_fixture_code.Code)
+pub struct Desk {
+    @shape_fixture_code.Code(min_len: 2)
+    pub tag: shape_fixture_code.CodeStr
+}
+
+@derive(shape.Schema, shape_fixture_code.Code, shape_fixture_level.Level)
+pub struct Member {
+    @shape_fixture_code.Code(min_len: 6, require_digit: true)
+    pub code: shape_fixture_code.CodeStr
+    @shape_fixture_code.Code(min_len: 3)
+    pub hint: Option<shape_fixture_code.CodeStr>
+    @shape.List(min_items: 1, max_items: 2)
+    @shape_fixture_code.Code(min_len: 5)
+    pub old: Vec<shape_fixture_code.CodeStr>
+    @shape_fixture_level.Level(highest: 9)
+    pub floor: shape_fixture_level.LevelU16
+    pub desk: Desk
+    pub desks: Vec<Desk> = []
+    pub spare: shape_fixture_code.CodeStr = shape_fixture_code.CodeStr { value: "none" }
+}
+
+// `shape_fixture_level` has no HTTP support, so a transparent type of our own reads its value from the URL.
+@derive(Copy, shape.Schema, shape_fixture_level.Level)
+@shape.Schema(transparent)
+pub struct Floor {
+    @shape_fixture_level.Level(lowest: 2, highest: 5)
+    pub value: shape_fixture_level.LevelU16
+}
+
+impl http.ParamValue for Floor {
+    fn from_param(text: str) -> Self fails { http.ParamError } {
+        Floor { value: shape_fixture_level.LevelU16 { value: http.ParamValue.from_param<u16>(text)? } }
+    }
+    fn write_param(floor: Self, mut out: str) { out.push("${floor.value.value}") }
+}
+
+@derive(http.Query, shape.Schema, shape_fixture_code.Code)
+pub struct Filter {
+    @http.Query(name: "c")
+    @shape.Schema(rename: "c")
+    @shape_fixture_code.Code(min_len: 6)
+    pub code: shape_fixture_code.CodeStr
+    @shape_fixture_code.Code(min_len: 3, require_digit: true)
+    pub hint: Option<shape_fixture_code.CodeStr>
+    @shape.List(max_items: 2)
+    pub tag: Vec<shape_fixture_code.CodeStr>
+    pub floor: Option<Floor>
+}
+
+@derive(shape.http.Api)
+pub service Members {
+    @http.post(path: "/members", status: 201)
+    fn create(member: Member) -> str
+
+    @http.get(path: "/members")
+    @http.query_struct(filter)
+    fn list(filter: Filter) -> str
+
+    @http.get(path: "/floor")
+    @http.query_params(floor: "f")
+    fn floor(floor: Floor) -> str
+
+    @http.get(path: "/floors")
+    @http.query_params(first: "first", floors: "f")
+    fn floors(first: Option<Floor>, floors: Vec<Floor>) -> str
+
+    @http.post(path: "/floors/{floor}")
+    @http.headers(level: "X-Level")
+    @http.cookies(last)
+    @http.form(filter)
+    fn visit(floor: Floor, level: Option<Floor>, last: Option<Floor>, filter: Filter) -> str
+
+    @http.post(path: "/drafts")
+    @shape.http.skip(member)
+    fn draft(member: Member) -> str
+}
+
+priv service Probe {
+    fn calls() -> u64
+}
+
+priv layer Live: Members, Probe {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn create(member: Member) -> str {
+        let _ = count.fetch_add(1, .AcqRel)
+        "${member.code.value}:${member.old.len()}:${member.floor.value}:${member.desk.tag.value}:${member.spare.value}"
+    }
+
+    fn list(filter: Filter) -> str {
+        let _ = count.fetch_add(1, .AcqRel)
+        let hint = match filter.hint { .Some(h) => h.value.clone(), .None => "none" }
+        let floor = match filter.floor { .Some(f) => f.value.value, .None => 0 }
+        "${filter.code.value}:$hint:${filter.tag.len()}:$floor"
+    }
+
+    fn floor(floor: Floor) -> str {
+        let _ = count.fetch_add(1, .AcqRel)
+        "${floor.value.value}"
+    }
+
+    fn floors(first: Option<Floor>, floors: Vec<Floor>) -> str {
+        let _ = count.fetch_add(1, .AcqRel)
+        "${first.is_some()}:${floors.len()}"
+    }
+
+    fn visit(floor: Floor, level: Option<Floor>, last: Option<Floor>, filter: Filter) -> str {
+        let _ = count.fetch_add(1, .AcqRel)
+        "${floor.value.value}:${level.is_some()}:${last.is_some()}:${filter.code.value}"
+    }
+
+    fn draft(member: Member) -> str {
+        let _ = count.fetch_add(1, .AcqRel)
+        member.code.value.clone()
+    }
+
+    fn calls() -> u64 { count.load(.Acquire) }
+}
+
+priv fn expect_ok(req: http.TestReq, status: u16, want: str) needs { http.App, std.r#test.Asserts } fails { std.Malformed } {
+    let res = http.call_req(req)
+    assert res.body_text()? == want
+    assert res.status == status
+}
+
+// Compares the complete response, so it also proves that no submitted value is in it.
+priv fn expect_422(req: http.TestReq, parameter: str, issues: str) needs { http.App, std.r#test.Asserts } fails { std.Malformed } {
+    let res = http.call_req(req)
+    assert res.body_text()? == r#"{"parameter":"@P","issues":[@I],"truncated":false}"#.replace("@P", parameter).replace("@I", issues)
+    assert res.status == 422
+}
+
+priv fn post(raw: str) -> http.TestReq { http.TestReq.post("/members").body_json(raw) }
+
+test "third-party body fields are checked as plain, Option, list and nested values" {
+    provide { Live, Members.Http.App } {
+        expect_ok(post(r#"{"code":"abcde1","old":["abcde"],"floor":9,"desk":{"tag":"ab"}}"#), 201, "abcde1:1:9:ab:none")?
+        expect_ok(post(r#"{"code":"abcde1","hint":"abc","old":["abcde","fghij"],"floor":1,"desk":{"tag":"ab"},"desks":[{"tag":"cd"}],"spare":"abcd"}"#), 201, "abcde1:2:1:ab:abcd")?
+        assert Probe.calls() == 2
+        expect_422(
+            post(r#"{"code":"zq","hint":"zq","old":["abcde","zq","zq"],"floor":10,"desk":{"tag":"z"},"desks":[{"tag":"ab"},{"tag":"z"}],"spare":"zqz"}"#),
+            "member",
+            std.text.join([
+                r#"{"path":"/code","code":"min_len","message":"Use at least 6 characters"}"#,
+                r#"{"path":"/code","code":"custom","message":"Add a digit"}"#,
+                r#"{"path":"/hint","code":"min_len","message":"Use at least 3 characters"}"#,
+                r#"{"path":"/old","code":"max_items","message":"Must contain at most 2 items"}"#,
+                r#"{"path":"/old/1","code":"min_len","message":"Use at least 5 characters"}"#,
+                r#"{"path":"/old/2","code":"min_len","message":"Use at least 5 characters"}"#,
+                r#"{"path":"/floor","code":"max","message":"The highest level is 9"}"#,
+                r#"{"path":"/desk/tag","code":"min_len","message":"Use at least 2 characters"}"#,
+                r#"{"path":"/desks/1/tag","code":"min_len","message":"Use at least 2 characters"}"#,
+                r#"{"path":"/spare","code":"min_len","message":"Use at least 4 characters"}"#,
+            ], ","),
+        )?
+        expect_422(post(r#"{"code":"abcde1","old":[],"floor":0,"desk":{"tag":"ab"}}"#), "member",
+            r#"{"path":"/old","code":"min_items","message":"Must contain at least 1 item"},{"path":"/floor","code":"min","message":"The lowest level is 1"}"#)?
+        // The wrong JSON type stops at decoding, like any other field.
+        expect_422(post(r#"{"code":7}"#), "member",
+            r#"{"path":"","code":"decode","message":"Expected a string, received a number","at":8,"field":"code"}"#)?
+        assert Probe.calls() == 2
+    }
+}
+
+test "third-party fields of a grouped query are checked when present, missing and invalid" {
+    provide { Live, Members.Http.App } {
+        expect_ok(http.TestReq.get("/members?c=abcdef"), 200, "abcdef:none:0:0")?
+        expect_ok(http.TestReq.get("/members?c=abcdef&hint=ab1&tag=abcd&tag=efgh&floor=5"), 200, "abcdef:ab1:2:5")?
+        assert Probe.calls() == 2
+        expect_422(http.TestReq.get("/members?hint=ab1"), "filter",
+            r#"{"path":"/c","code":"missing","message":"This query parameter is required","field":"c"}"#)?
+        expect_422(
+            http.TestReq.get("/members?c=zq&hint=zq&tag=abcd&tag=zq&tag=zq&floor=6"),
+            "filter",
+            std.text.join([
+                r#"{"path":"/c","code":"min_len","message":"Use at least 6 characters"}"#,
+                r#"{"path":"/hint","code":"min_len","message":"Use at least 3 characters"}"#,
+                r#"{"path":"/hint","code":"custom","message":"Add a digit"}"#,
+                r#"{"path":"/tag","code":"max_items","message":"Must contain at most 2 items"}"#,
+                r#"{"path":"/tag/1","code":"min_len","message":"Use at least 4 characters"}"#,
+                r#"{"path":"/tag/2","code":"min_len","message":"Use at least 4 characters"}"#,
+                r#"{"path":"/floor","code":"max","message":"The highest level is 5"}"#,
+            ], ","),
+        )?
+        assert Probe.calls() == 2
+    }
+}
+
+test "a transparent type carries third-party rules into single and repeated parameters" {
+    provide { Live, Members.Http.App } {
+        expect_ok(http.TestReq.get("/floor?f=2"), 200, "2")?
+        expect_ok(http.TestReq.get("/floors"), 200, "false:0")?
+        expect_ok(http.TestReq.get("/floors?first=2&f=5&f=3"), 200, "true:2")?
+        assert Probe.calls() == 3
+        expect_422(http.TestReq.get("/floor?f=1"), "floor", r#"{"path":"","code":"min","message":"The lowest level is 2"}"#)?
+        expect_422(http.TestReq.get("/floor?f=zq"), "floor",
+            r#"{"path":"","code":"decode","message":"Expected a non-negative integer","field":"f"}"#)?
+        expect_422(http.TestReq.get("/floors?first=6"), "first", r#"{"path":"","code":"max","message":"The highest level is 5"}"#)?
+        expect_422(http.TestReq.get("/floors?f=5&f=77"), "floors", r#"{"path":"/1","code":"max","message":"The highest level is 5"}"#)?
+        assert Probe.calls() == 3
+    }
+}
+
+priv fn visit(floor: u64, level: str, last: str, form: str) -> http.TestReq {
+    http.TestReq.post("/floors/$floor").header("X-Level", level).header("Cookie", "last=$last").body_text(form)
+}
+
+test "third-party rules apply in the path, a header, a cookie and a form" {
+    provide { Live, Members.Http.App } {
+        expect_ok(visit(2, "3", "5", "c=abcdef"), 200, "2:true:true:abcdef")?
+        let high = r#"{"path":"","code":"max","message":"The highest level is 5"}"#
+        expect_422(visit(6, "3", "5", "c=abcdef"), "floor", high)?
+        expect_422(visit(2, "6", "5", "c=abcdef"), "level", high)?
+        expect_422(visit(2, "3", "6", "c=abcdef"), "last", high)?
+        expect_422(visit(2, "3", "5", "c=zq&hint=ab1&floor=6"), "filter",
+            r#"{"path":"/c","code":"min_len","message":"Use at least 6 characters"},{"path":"/floor","code":"max","message":"The highest level is 5"}"#)?
+        expect_422(visit(2, "zq", "5", "c=abcdef"), "level",
+            r#"{"path":"","code":"decode","message":"Expected a non-negative integer","field":"X-Level"}"#)?
+        assert Probe.calls() == 1
+    }
+}
+
+test "a skipped argument does not run third-party rules" {
+    provide { Live, Members.Http.App } {
+        let raw = r#"{"code":"x","old":[],"floor":0,"desk":{"tag":""}}"#
+        expect_ok(http.TestReq.post("/drafts").body_json(raw), 200, "x")?
+        assert Probe.calls() == 1
+    }
+}
+
+// --- OpenAPI ---
+
+priv fn members_doc() -> std.json.Value fails { shape.Error } {
+    Members.Http.openapi()?
+}
+
+test "OpenAPI shows each third-party field's own limits in the body, its components and the query" {
+    let doc = members_doc()?
+    let schemas = doc.get("components")?.get("schemas")?
+    let member = schemas.get("Input1")?
+    let props = member.get("properties")?
+    for (field, want) in [
+        ("code", r#"{"type":"string","minLength":6}"#),
+        ("hint", r#"{"anyOf":[{"type":"string","minLength":3},{"type":"null"}]}"#),
+        ("old", r#"{"type":"array","items":{"type":"string","minLength":5},"minItems":1,"maxItems":2}"#),
+        ("floor", r#"{"type":"integer","minimum":1,"maximum":9}"#),
+        ("desk", r##"{"$ref":"#/components/schemas/Input1/$defs/shape_http_third_party.Desk"}"##),
+    ] {
+        assert std.json.encode(props.get(field)?) == want
+    }
+    assert props.get("spare")?.get("minLength")?.as_u64() == .Some(4)
+    let desk = member.get("$$defs")?.get("shape_http_third_party.Desk")?
+    assert std.json.encode(desk.get("properties")?.get("tag")?) == r#"{"type":"string","minLength":2}"#
+
+    let paths = doc.get("paths")?
+    assert std.json.encode(paths.get("/members")?.get("get")?.get("parameters")?) == r##"[{"name":"c","in":"query","required":true,"schema":{"type":"string","minLength":6}},{"name":"hint","in":"query","required":false,"schema":{"type":"string","minLength":3}},{"name":"tag","in":"query","required":false,"schema":{"type":"array","items":{"type":"string","minLength":4},"maxItems":2}},{"name":"floor","in":"query","required":false,"schema":{"$ref":"#/components/schemas/Input2/$defs/shape_http_third_party.Floor"}}]"##
+    let limits = r#"{"type":"integer","minimum":2,"maximum":5}"#
+    assert std.json.encode(schemas.get("Input2")?.get("$$defs")?.get("shape_http_third_party.Floor")?) == limits
+    assert std.json.encode(paths.get("/floor")?.get("get")?.get("parameters")?.at(0)?.get("schema")?) == limits
+    let floors = paths.get("/floors")?.get("get")?.get("parameters")?
+    assert floors.at(1)?.get("schema")?.get("items")?.get("$$ref")?.as_str() == .Some("#/components/schemas/Input5/$$defs/shape_http_third_party.Floor")
+    assert std.json.encode(schemas.get("Input5")?.get("$$defs")?.get("shape_http_third_party.Floor")?) == limits
+}
+
+priv fn limit_of(schema: std.json.Value, key: str) -> u64 fails { NotFound } {
+    schema.get(key)?.as_u64() ?? fail NotFound {}
+}
+
+priv fn accepts(req: http.TestReq, ok: bool) needs { http.App, std.r#test.Asserts } {
+    let status = http.call_req(req).status
+    std.r#test.assert_eq("${req.req_target()} ${std.text.from_utf8_slice(req.body_view()) ?? "?"}", status < 300, ok)
+}
+
+// Take each limit from the document and send requests on both sides of it.
+test "documented third-party limits are the enforced ones" {
+    let doc = members_doc()?
+    let schemas = doc.get("components")?.get("schemas")?
+    let member = schemas.get("Input1")?
+    let props = member.get("properties")?
+    let desk = member.get("$$defs")?.get("shape_http_third_party.Desk")?.get("properties")?
+    let query = doc.get("paths")?.get("/members")?.get("get")?.get("parameters")?
+    provide { Live, Members.Http.App } {
+        for (schema, body) in [
+            (props.get("code")?, r#"{"code":"@V","old":["abcde"],"floor":1,"desk":{"tag":"ab"}}"#),
+            (props.get("hint")?.get("anyOf")?.at(0)?, r#"{"code":"abcde1","hint":"@V","old":["abcde"],"floor":1,"desk":{"tag":"ab"}}"#),
+            (props.get("old")?.get("items")?, r#"{"code":"abcde1","old":["abcde","@V"],"floor":1,"desk":{"tag":"ab"}}"#),
+            (desk.get("tag")?, r#"{"code":"abcde1","old":["abcde"],"floor":1,"desk":{"tag":"@V"}}"#),
+            (props.get("spare")?, r#"{"code":"abcde1","old":["abcde"],"floor":1,"desk":{"tag":"ab"},"spare":"@V"}"#),
+        ] {
+            let least = limit_of(schema, "minLength")?
+            accepts(post(body.replace("@V", "1".repeat(least))), true)
+            accepts(post(body.replace("@V", "1".repeat(least - 1))), false)
+        }
+        for (schema, url) in [
+            (query.at(0)?.get("schema")?, "/members?c=@V"),
+            (query.at(1)?.get("schema")?, "/members?c=abcdef&hint=@V"),
+            (query.at(2)?.get("schema")?.get("items")?, "/members?c=abcdef&tag=abcd&tag=@V"),
+        ] {
+            let least = limit_of(schema, "minLength")?
+            accepts(http.TestReq.get(url.replace("@V", "1".repeat(least))), true)
+            accepts(http.TestReq.get(url.replace("@V", "1".repeat(least - 1))), false)
+        }
+        let floor = schemas.get("Input2")?.get("$$defs")?.get("shape_http_third_party.Floor")?
+        let low = limit_of(floor, "minimum")?
+        let high = limit_of(floor, "maximum")?
+        for (n, ok) in [(low - 1, false), (low, true), (high, true), (high + 1, false)] {
+            accepts(http.TestReq.get("/members?c=abcdef&floor=$n"), ok)
+            accepts(http.TestReq.get("/floor?f=$n"), ok)
+        }
+    }
+}

@@ -1,0 +1,87 @@
+namespace shape.http.internal
+
+@derive(shape.Schema)
+priv struct RecursiveContact {
+    pub email: shape.Email
+    pub children: Vec<RecursiveContact> = []
+}
+
+test "component references stay local to the current operation argument" {
+    let source = shape.json_schema<RecursiveContact>()?
+    let first = component_schema(source, "Submit")?
+    let second = component_schema(source, "Review")?
+    let fields = first.get("properties")?
+
+    assert fields.get("children")?.get("items")?.get("$$ref")?.as_str() == .Some("#/components/schemas/Submit")
+    assert fields.get("email")?.get("$$ref")?.as_str() == .Some("#/components/schemas/Submit/$$defs/shape.Email")
+    assert first.get("$$defs")?.get("shape.Email")?.get("format")?.as_str() == .Some("email")
+    assert first.get_view("$$schema").is_none()
+    let others = second.get("properties")?
+    assert others.get("children")?.get("items")?.get("$$ref")?.as_str() == .Some("#/components/schemas/Review")
+    assert source.get("properties")?.get("children")?.get("items")?.get("$$ref")?.as_str() == .Some("#")
+}
+
+test "schema references distinguish maps, branches and literal annotations" {
+    let source = std.json.Value.parse(r##"{
+        "properties":{
+            "$ref":{
+                "oneOf":[
+                    {"additionalProperties":{"items":{"anyOf":[
+                        {"$ref":"#/$defs/A~1B~0%20%C3%A9","maxLength":5},
+                        {"type":"null"}
+                    ]}}},
+                    {"const":{"$ref":"#"}}
+                ],
+                "default":{"$ref":"#","items":[{"$ref":"#/elsewhere"}]}
+            },
+            "$schema":{"enum":[{"$ref":"#"}]}
+        },
+        "$defs":{"A/B~ é":{"properties":{"back":{"$ref":"#"}}}},
+        "maximum":18446744073709551615
+    }"##)?
+    let result = component_schema(source, "Body")?
+    let props = result.get("properties")?
+    let field = props.get("$$ref")?
+    let branches = field.get("oneOf")?
+    let union = branches.at(0)?.get("additionalProperties")?.get("items")?.get("anyOf")?
+    assert union.at(0)?.get("$$ref")?.as_str() == .Some("#/components/schemas/Body/$$defs/A~1B~0%20%C3%A9")
+    assert union.at(0)?.get("maxLength")?.as_u64() == .Some(5)
+    let back = result.get("$$defs")?.get("A/B~ é")?.get("properties")?.get("back")?
+    assert back.get("$$ref")?.as_str() == .Some("#/components/schemas/Body")
+    let original = source.get("properties")?
+    assert field.get("default")? == original.get("$$ref")?.get("default")?
+    assert branches.at(1)? == original.get("$$ref")?.get("oneOf")?.at(1)?
+    assert props.get("$$schema")? == original.get("$$schema")?
+    assert result.get("maximum")? == source.get("maximum")?
+}
+
+test "component schema rejects unresolved and unsupported references" {
+    for raw in [
+        r##"{"$ref":"#/$defs/missing","$defs":{"other":{}}}"##,
+        r##"{"$ref":"#/$defs/a/b","$defs":{"a/b":{}}}"##,
+        r##"{"$ref":"#/$defs/a","$defs":{"a":{},"a":{}}}"##,
+        r##"{"items":{"$ref":"https://example.org/other"}}"##,
+        r##"{"$ref":42}"##,
+        r##"{"$defs":{"unused":{"$ref":"#/anything"}}}"##,
+    ] {
+        let doc = std.json.Value.parse(raw)?
+        match (try component_schema(doc, "Body")) {
+            .Ok(_) => assert(false),
+            .Err(e) => assert(e.issues[0].code == .UnsupportedProfile),
+        }
+    }
+}
+
+test "component depth budget includes the surrounding OpenAPI document" {
+    let text = "{}"
+    for _i in 0..(std.json.MAX_DEPTH - 4) {
+        text = "{\"items\":$text}"
+    }
+    let at_limit = std.json.Value.parse(text)?
+    assert (try component_schema(at_limit, "Body")).is_ok()
+    let too_deep = std.json.Value.parse("{\"items\":$text}")?
+    match (try component_schema(too_deep, "Body")) {
+        .Ok(_) => assert(false),
+        .Err(e) => assert(e.issues[0].code == .LimitExceeded),
+    }
+}

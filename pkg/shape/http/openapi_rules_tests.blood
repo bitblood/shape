@@ -1,0 +1,243 @@
+namespace qa_openapi
+
+// Whole OpenAPI documents against rules of the OpenAPI 3.1 specification that hold for any service.
+// Redocly or @hyperjump/json-schema refuse the same broken documents, except for the media type.
+
+@derive(http.ParamValue, shape.Schema)
+@shape.Schema(transparent)
+pub struct Name { @shape.Str(min_len: 2, max_len: 3) pub value: str }
+
+@derive(shape.Schema)
+@shape.Schema(deny_unknown_fields)
+pub struct Folder {
+    pub name: Name
+    @shape.Number(gt: 0, max: 9) pub size: u8
+    @shape.List(max_items: 1) pub kids: Vec<Folder> = []
+    // Names that look like keywords are still names.
+    @shape.Schema(rename: "$$ref") pub link: Option<shape.Email>
+    @shape.Schema(rename: "a/b~") pub odd: Map<str, Name>
+}
+
+@derive(http.Query, shape.Schema)
+pub struct Page { @shape.Number(max: 50) pub limit: u8 = 20, pub name: Option<Name>, pub tag: Vec<Name> }
+
+@derive(shape.http.Api)
+pub service Inner {
+    @http.get(path: "/{item}")
+    fn show(item: Name) -> str
+    @http.post(path: "/{item}")
+    fn add(item: Name, body: Folder) -> str
+}
+
+@derive(shape.http.Api)
+pub service Outer {
+    @http.post(path: "/folders", status: 201)
+    fn add(body: Folder) -> str
+    @http.get(path: "/folders/{first}/{second}")
+    @http.query_struct(page)
+    @http.headers(tenant: "X-Tenant")
+    @http.cookies(sid)
+    fn find(first: Name, second: u32, page: Page, tenant: Name, sid: Option<Name>) -> str
+    @http.post(path: "/search")
+    @http.form(page)
+    fn search(page: Page) -> str
+    @http.put(path: "/raw/{kind}")
+    @shape.http.skip(kind, body)
+    fn raw(kind: str, body: str) -> str
+    @http.mount(path: "/teams/{team}/items")
+    fn items(team: Name, mut at: http.At<Inner.Http.Routes>) -> http.Response
+    @http.mount(path: "/items")
+    fn plain(mut at: http.At<Inner.Http.Routes>) -> http.Response
+}
+
+// --- The checker ---
+
+priv struct Faults { found: Vec<str> = [] }
+
+priv fn Faults.check(mut f: Faults, ok: bool, fault: str) { if !ok { f.found.push(fault.clone()) } }
+
+priv fn text_at(node: std.json.Value, key: str) -> str {
+    match node.get_view(key) { .Some(v) => v.as_str() ?? "", .None => "" }
+}
+
+priv fn flag_at(node: std.json.Value, key: str) -> bool {
+    match node.get_view(key) { .Some(v) => v.as_bool() ?? false, .None => false }
+}
+
+priv fn names_of(node: std.json.Value) -> Vec<str> {
+    let .Object { keys, .. } = node else { return [] }
+    [keys[i].clone() for i in 0..keys.len()]
+}
+
+priv fn members(node: std.json.Value, key: str) -> std.json.Value { node.get(key) ?? std.json.object().finish() }
+
+// RFC 6901 section 6: percent-decode, split at "/", then "~1" is "/" and "~0" is "~".
+priv fn resolves(doc: std.json.Value, uri: str) -> bool {
+    if !uri.starts_with("#/") { return false }
+    let pointer = ""
+    std.enc.push_percent_decode(mut pointer, uri[2..uri.len()]) catch { std.Malformed { .. } => return false }
+    let node = doc.clone()
+    for step in pointer.split("/") {
+        let next = node.get(step.replace("~1", "/").replace("~0", "~")) catch { NotFound { .. } => return false }
+        node = next
+    }
+    node.is_object()
+}
+
+// Every reference in the document. The keys of `properties`, `$defs` and `schemas` are names.
+priv fn check_refs(doc: std.json.Value, node: std.json.Value, names: bool, mut f: Faults) {
+    match node {
+        .Object { keys, values } => for i in 0..keys.len() {
+            if !names && keys[i] == "$$ref" { f.check(resolves(doc, values[i].as_str() ?? ""), "dangling reference") }
+            else if names || (keys[i] != "default" && keys[i] != "const" && keys[i] != "enum") {
+                check_refs(doc, values[i], !names && (keys[i] == "properties" || keys[i] == "$$defs" || keys[i] == "schemas"), mut f)
+            }
+        },
+        .List { items } => for i in 0..items.len() { check_refs(doc, items[i], false, mut f) },
+        _ => {}
+    }
+}
+
+priv fn check_content(content: std.json.Value, mut f: Faults) {
+    for media in names_of(content) {
+        f.check(media.split("/").len() == 2, "media type")
+        f.check(members(content, media).get_view("schema").is_some(), "media type without a schema")
+    }
+}
+
+priv fn check_operation(path: str, op: std.json.Value, mut f: Faults) {
+    let wanted: Vec<str> = []
+    for part in path.split("{") { if part.contains("}") { wanted.push(part.split("}")[0].clone()) } }
+    let seen: Set<str> = Set.new()
+    let in_path: Vec<str> = []
+    let params = op.get("parameters") ?? std.json.Value.Null
+    for i in 0..(if params.is_array() { params.len() } else { 0 }) {
+        let p = params.at(i) ?? std.json.Value.Null
+        let place = text_at(p, "in")
+        let name = text_at(p, "name")
+        f.check(place == "path" || place == "query" || place == "header" || place == "cookie", "parameter place")
+        f.check(name != "" && seen.insert("$place $name"), "duplicate parameter")
+        f.check(p.get_view("schema").is_some(), "parameter without a schema")
+        if place == "path" {
+            in_path.push(name.clone())
+            f.check(flag_at(p, "required"), "optional path parameter")
+        }
+    }
+    wanted.sort()
+    in_path.sort()
+    f.check(wanted == in_path, "path parameters")
+    if op.get_view("requestBody") is .Some(body) {
+        f.check(names_of(members(body, "content")).len() > 0, "request body without content")
+        check_content(members(body, "content"), mut f)
+    }
+    let responses = members(op, "responses")
+    f.check(names_of(responses).len() > 0, "no responses")
+    for status in names_of(responses) {
+        let code = std.num.parse_u64(status) ?? 0
+        f.check(status.len() == 3 && code >= 100 && code <= 599, "response status")
+        let response = members(responses, status)
+        f.check(text_at(response, "description") != "", "response without a description")
+        check_content(members(response, "content"), mut f)
+    }
+}
+
+// Everything in `doc` that OpenAPI 3.1 forbids.
+priv fn faults(doc: std.json.Value) -> Vec<str> {
+    let f = Faults {}
+    f.check(text_at(doc, "openapi").starts_with("3.1."), "version")
+    f.check(text_at(members(doc, "info"), "title") != "" && text_at(members(doc, "info"), "version") != "", "info")
+    let paths = members(doc, "paths")
+    let ids: Set<str> = Set.new()
+    for path in names_of(paths) {
+        f.check(path.starts_with("/"), "path")
+        let item = members(paths, path)
+        for method in names_of(item) {
+            f.check(["get", "put", "post", "delete", "options", "head", "patch", "trace"].any(|m| m == method), "method")
+            let op = members(item, method)
+            let id = text_at(op, "operationId")
+            f.check(id != "" && ids.insert(id.clone()), "operation ID")
+            check_operation(path, op, mut f)
+        }
+    }
+    for name in names_of(members(members(doc, "components"), "schemas")) {
+        let ok = name != ""
+        for c in name.chars() {
+            if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_') { ok = false }
+        }
+        f.check(ok, "component name")
+    }
+    check_refs(doc, doc, false, mut f)
+    f.found
+}
+
+test "every document follows the structural rules of OpenAPI 3.1" {
+    let docs: Vec<(str, std.json.Value)> = [
+        ("Outer", Outer.Http.openapi()?), ("Inner", Inner.Http.openapi()?),
+        ("Docs", shape_http_documents.Docs.Http.openapi()?), ("Colors", shape_http_documents.Colors.Http.openapi()?),
+        ("Root", shape_http_mounts.Root.Http.openapi()?), ("Members", shape_http_third_party.Members.Http.openapi()?),
+        ("Orders", shape_http_requests.Orders.Http.openapi()?),
+    ]
+    for (name, doc) in docs { std.r#test.assert_eq(name, std.text.join(faults(doc), ", "), "") }
+    // No route is lost: four of its own, and two for each mount of `Inner`.
+    let paths = docs[0].1.get("paths")?
+    let count: u64 = 0
+    for path in names_of(paths) { count += names_of(paths.get(path)?).len() }
+    assert count == 8
+}
+
+test "the checker finds each kind of broken document" {
+    let text = std.json.encode(Outer.Http.openapi()?)
+    for (from, to, fault) in [
+        ("\"openapi\":\"3.1.0\"", "\"openapi\":\"3.0.0\"", "version"),
+        ("\"version\":\"1.0.0\"", "\"release\":\"1.0.0\"", "info"),
+        ("\"/folders\":", "\"folders\":", "path"),
+        ("\"put\":{", "\"fetch\":{", "method"),
+        ("\"operationId\":\"raw\"", "\"operationId\":\"add\"", "operation ID"),
+        ("/folders/{first}/{second}", "/folders/{first}/{other}", "path parameters"),
+        ("/folders/{first}/{second}", "/folders/{first}", "path parameters"),
+        ("\"name\":\"second\",\"in\":\"path\"", "\"name\":\"first\",\"in\":\"path\"", "duplicate parameter"),
+        ("\"name\":\"kind\",\"in\":\"path\",\"required\":true", "\"name\":\"kind\",\"in\":\"path\",\"required\":false", "optional path parameter"),
+        ("\"name\":\"sid\",\"in\":\"cookie\"", "\"name\":\"sid\",\"in\":\"body\"", "parameter place"),
+        ("\"description\":\"Created\"", "\"summary\":\"Created\"", "response without a description"),
+        ("\"201\":{", "\"20\":{", "response status"),
+        ("application/x-www-form-urlencoded", "form", "media type"),
+        ("\"ValidationError\":{", "\"Validation Error\":{", "component name"),
+        ("\"ValidationError\":{", "\"Other\":{", "dangling reference"),
+        ("/$$defs/qa_openapi.Name\"", "/$$defs/Name\"", "dangling reference"),
+    ] {
+        assert text.contains(from)
+        let found = faults(std.json.Value.parse(text.replace(from, to))?)
+        std.r#test.assert_eq("$fault in ${std.text.join(found, ", ")}", found.any(|x| x == fault), true)
+    }
+}
+
+test "a body taken out of the document keeps the limits of shape.parse" {
+    let doc = Outer.Http.openapi()?
+    let links: Vec<str> = []
+    for (path, method) in [("/folders", "post"), ("/items/{item}", "post"), ("/teams/{team}/items/{item}", "post")] {
+        let link = text_at(doc.get("paths")?.get(path)?.get(method)?.get("requestBody")?.get("content")?.get("application/json")?.get("schema")?, "$$ref")
+        assert !links.any(|x| x == link)
+        links.push(link.clone())
+        let key = link.replace("#/components/schemas/", "")
+        // The component becomes a document of its own, so its references start at the root again.
+        let schema = std.json.encode(doc.get("components")?.get("schemas")?.get(key)?).replace(link, "#")
+        let body = shape.Description.from_json_schema(schema)?
+        for (raw, ok) in [
+            (r#"{"name":"ab","size":9,"kids":[{"name":"abc","size":1,"a/b~":{}}],"$ref":"a@b.co","a/b~":{"~/":"ab"}}"#, true),
+            (r#"{"name":"éé","size":1,"$ref":null,"a/b~":{}}"#, true),
+            (r#"{"name":"a","size":1,"a/b~":{}}"#, false),
+            (r#"{"name":"abcd","size":1,"a/b~":{}}"#, false),
+            (r#"{"name":"ab","size":0,"a/b~":{}}"#, false),
+            (r#"{"name":"ab","size":10,"a/b~":{}}"#, false),
+            (r#"{"name":"ab","size":1}"#, false),
+            (r#"{"name":"ab","size":1,"a/b~":{"k":"a"}}"#, false),
+            (r#"{"name":"ab","size":1,"a/b~":{},"$ref":"a"}"#, false),
+            (r#"{"name":"ab","size":1,"a/b~":{},"more":1}"#, false),
+            (r#"{"name":"ab","size":1,"a/b~":{},"kids":[{"name":"a","size":1,"a/b~":{}}]}"#, false),
+            (r#"{"name":"ab","size":1,"a/b~":{},"kids":[{"name":"ab","size":1,"a/b~":{}},{"name":"ab","size":1,"a/b~":{}}]}"#, false),
+        ] {
+            std.r#test.assert_eq("parse $raw", (try shape.parse<Folder>(raw)).is_ok(), ok)
+            std.r#test.assert_eq("$link $raw", body.is_valid_json(raw), ok)
+        }
+    }
+}

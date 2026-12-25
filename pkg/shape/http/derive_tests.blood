@@ -1,0 +1,288 @@
+namespace shape_http_derive_tests
+
+@derive(shape.Schema)
+pub struct Item {
+    @shape.Str(min_len: 2)
+    pub name: str
+}
+
+@derive(Copy, http.Query, shape.Schema)
+pub struct Page {
+    @http.Query(name: "size")
+    @shape.Schema(rename: "size")
+    @shape.Number(min: 1, max: 10)
+    pub page_size: u64 = 5
+}
+
+@derive(http.ParamValue, shape.Schema)
+@shape.Schema(transparent)
+pub struct Term {
+    @shape.Str(min_len: 2)
+    pub value: str
+}
+
+@derive(shape.http.Api)
+pub service Inventory {
+    @http.post(path: "/items", status: 201)
+    @http.query_struct(page)
+    fn create(move item: Item, page: Page) -> str
+
+    @http.get(path: "/items/{store}")
+    @http.query_params(term: "q")
+    fn search(store: str, term: Option<Term>) -> str
+
+    @http.get(path: "/health")
+    fn health() -> str
+}
+
+priv layer Live: Inventory {
+    fn create(move item: Item, page: Page) -> str {
+        "${item.name}:${page.page_size}"
+    }
+
+    fn search(store: str, term: Option<Term>) -> str {
+        match term {
+            .Some(t) => "${store}:${t.value}",
+            .None => store.clone(),
+        }
+    }
+
+    fn health() -> str { "ok" }
+}
+
+test "validated service uses both the query and body and delegates other operations" {
+    provide { Live, Inventory.Http.App } {
+        let saved = http.call_req(http.TestReq.post("/items").body_json(r#"{"name":"Book"}"#))
+        assert saved.status == 201
+        assert saved.body_text()? == "Book:5"
+        let bad_item = http.call_req(http.TestReq.post("/items").body_json(r#"{"name":"a"}"#))
+        assert bad_item.status == 422
+        let bad_page = http.call_req(http.TestReq.post("/items?size=11").body_json(r#"{"name":"Book"}"#))
+        assert bad_page.status == 422
+        let err = bad_page.json<shape.http.ValidationError>()?
+        assert err.parameter == "page"
+        assert err.issues[0].path == "/size"
+        assert err.issues[0].code == .Max
+        let both = http.call_req(http.TestReq.post("/items?size=11").body_json(r#"{"name":"a"}"#))
+        assert both.json<shape.http.ValidationError>()?.parameter == "item"
+        assert http.call_req(http.TestReq.get("/health")).body_text()? == "ok"
+    }
+}
+
+test "optional scalar query uses a transparent newtype and preserves the path parameter" {
+    provide { Live, Inventory.Http.App } {
+        let missing = http.call_req(http.TestReq.get("/items/local"))
+        assert missing.body_text()? == "local"
+        let found = http.call_req(http.TestReq.get("/items/local?q=abc"))
+        assert found.body_text()? == "local:abc"
+        let bad = http.call_req(http.TestReq.get("/items/local?q=a"))
+        assert bad.status == 422
+        let err = bad.json<shape.http.ValidationError>()?
+        assert err.parameter == "term"
+        assert err.issues[0].code == .MinLen
+    }
+}
+
+test "the generated table lists the inputs of every operation in order" {
+    let table = shape.http.internal.Inputs.new()
+    shape.http.internal.InputTable.push_inputs<Inventory.Http.Routes>(mut table)?
+    let seen = ["${route.id}:${std.text.join(["${input.name}${if input.grouped { "*" } else { "" }}" for input in route.inputs], ",")}" for route in table.routes]
+    assert seen == ["create:item,page*", "search:store,term", "health:"]
+}
+
+test "the native API contract and derived descriptions agree on body and query bindings" {
+    let doc = Inventory.Http.openapi()?
+    let paths = doc.get("paths")?
+    let create = paths.get("/items")?.get("post")?
+    assert create.get("requestBody")?.get("required")?.as_bool() == .Some(true)
+    let size = create.get("parameters")?.at(0)?
+    assert size.get("name")?.as_str() == .Some("size")
+    assert size.get("required")?.as_bool() == .Some(false)
+    assert size.get("schema")?.get("default")?.as_u64() == .Some(5)
+    assert size.get("schema")?.get("maximum")?.as_u64() == .Some(10)
+
+    let params = paths.get("/items/{store}")?.get("get")?.get("parameters")?
+    assert params.at(0)?.get("in")?.as_str() == .Some("path")
+    let term = params.at(1)?
+    assert term.get("name")?.as_str() == .Some("q")
+    assert term.get("required")?.as_bool() == .Some(false)
+    let link = term.get("schema")?.get("$$ref")?
+    assert link.as_str() == .Some("#/components/schemas/Input3/$$defs/shape_http_derive_tests.Term")
+    let defs = doc.get("components")?.get("schemas")?.get("Input3")?.get("$$defs")?
+    assert defs.get("shape_http_derive_tests.Term")?.get("minLength")?.as_u64() == .Some(2)
+}
+
+@derive(http.Query, shape.Schema)
+pub struct Filters {
+    @http.Query(name: "q")
+    @shape.Schema(omit_empty)
+    pub term: str
+
+    @shape.Schema(default)
+    pub count: u64
+
+    pub cursor: Option<str>
+
+    @shape.List(min_items: 1)
+    pub tags: Vec<str> = ["all"]
+}
+
+@derive(shape.http.Api)
+pub service Search {
+    @http.get(path: "/search")
+    @http.query_struct(filters)
+    fn find(filters: Filters) -> str
+}
+
+priv layer SearchLive: Search {
+    fn find(filters: Filters) -> str {
+        "${filters.term}:${filters.count}:${filters.tags[0]}"
+    }
+}
+
+test "query documentation uses HTTP names and field initializers for required keys" {
+    provide { SearchLive, Search.Http.App } {
+        let valid = http.call_req(http.TestReq.get("/search?q=books&count=7"))
+        assert valid.status == 200
+        assert valid.body_text()? == "books:7:all"
+        for (url, key) in [("/search?q=books", "count"), ("/search?count=7", "q")] {
+            let missing = http.call_req(http.TestReq.get(url))
+            assert missing.status == 422
+            let err = missing.json<shape.http.ValidationError>()?
+            assert err.parameter == "filters"
+            assert err.issues[0].path == "/$key"
+            assert err.issues[0].field == .Some(key.clone())
+            assert err.issues[0].code == .Missing
+        }
+    }
+    let doc = Search.Http.openapi()?
+    let params = doc.get("paths")?.get("/search")?.get("get")?.get("parameters")?
+    let term = params.at(0)?
+    assert term.get("name")?.as_str() == .Some("q")
+    assert term.get("required")?.as_bool() == .Some(true)
+    let count = params.at(1)?
+    assert count.get("name")?.as_str() == .Some("count")
+    assert count.get("required")?.as_bool() == .Some(true)
+    assert params.at(2)?.get("required")?.as_bool() == .Some(false)
+    let tags = params.at(3)?
+    assert tags.get("required")?.as_bool() == .Some(false)
+    assert tags.get("schema")?.get("minItems")?.as_u64() == .Some(1)
+}
+
+@derive(shape.http.Api)
+pub service Mixed {
+    @http.post(path: "/lookup")
+    @http.query_params(ids: "id", page: "p", cursor: "after")
+    @http.last_wins(page)
+    @shape.http.skip(item, cursor)
+    fn lookup(item: Item, ids: Vec<u16>, page: Option<u16>, cursor: Option<u16>) -> str
+
+    @http.post(path: "/save")
+    @http.query_params(revision: "rev")
+    @shape.http.skip(revision)
+    fn save(item: Item, revision: u16) -> str
+
+    @http.post(path: "/plain")
+    @shape.http.skip(item)
+    fn plain(item: Item) -> str
+}
+
+priv layer MixedLive: Mixed {
+    fn lookup(item: Item, ids: Vec<u16>, page: Option<u16>, cursor: Option<u16>) -> str {
+        let number = page ?? 0
+        let after = cursor ?? 0
+        "${item.name}:${ids.len()}:$number:$after"
+    }
+
+    fn save(item: Item, revision: u16) -> str { "${item.name}:$revision" }
+
+    fn plain(item: Item) -> str { item.name.clone() }
+}
+
+test "only skipped inputs keep the behavior of http.Api" {
+    provide { MixedLive, Mixed.Http.App } {
+        for url in ["/lookup", "/plain"] {
+            let native = http.call_req(http.TestReq.post(url).body_json("{}"))
+            assert native.status == 422
+            assert native.content_type() == .Some("application/problem+json")
+            let problem = native.json<std.json.Value>()?
+            assert problem.get("field")?.as_str() == .Some("name")
+            assert problem.get_view("issues").is_none()
+        }
+        let good = r#"{"name":"Book"}"#
+        for url in ["/save", "/save?rev=bad", "/lookup?after=bad", "/lookup?after=%FF"] {
+            let native = http.call_req(http.TestReq.post(url).body_json(good))
+            assert native.status == 400
+            assert native.content_type() == .Some("application/problem+json")
+        }
+        let missing = http.call_req(http.TestReq.post("/save?rev=1").body_json("{}"))
+        assert missing.status == 422
+        let err = missing.json<shape.http.ValidationError>()?
+        assert err.parameter == "item"
+        assert err.issues[0].code == .Missing
+        assert err.issues[0].field == .Some("name")
+    }
+}
+
+test "validated lists and last-wins scalars preserve native extraction and URL generation" {
+    let url = Mixed.Http.Url {}
+    assert url.lookup([2, 4], .Some(3), .None) == "/lookup?id=2&id=4&p=3"
+    provide { MixedLive, Mixed.Http.App } {
+        // A one-character name is valid here because the body is skipped.
+        let raw = r#"{"name":"x"}"#
+        let ok = http.call_req(http.TestReq.post("/lookup?id=2&id=4&p=bad&p=3&after=6").body_json(raw))
+        assert ok.status == 200
+        assert ok.body_text()? == "x:2:3:6"
+        for (path, parameter, field) in [
+            ("/lookup?id=2&id=65536", "ids", "id"),
+            ("/lookup?p=3&p=bad", "page", "p"),
+        ] {
+            let bad = http.call_req(http.TestReq.post(path).body_json(raw))
+            assert bad.status == 422
+            let err = bad.json<shape.http.ValidationError>()?
+            assert err.parameter == parameter
+            assert err.issues[0].field == .Some(field.clone())
+            assert err.issues[0].code == .Decode
+        }
+    }
+}
+
+test "mixed route OpenAPI lists Blood errors only for skipped inputs" {
+    let doc = Mixed.Http.openapi()?
+    let paths = doc.get("paths")?
+    let lookup = paths.get("/lookup")?.get("post")?.get("responses")?
+    assert lookup.get_view("400").is_some()
+    let content = lookup.get("422")?.get("content")?
+    assert content.get_view("application/problem+json").is_some()
+    assert content.get_view("application/json").is_some()
+    let save = paths.get("/save")?.get("post")?.get("responses")?
+    assert save.get_view("400").is_some()
+    assert save.get("422")?.get("content")?.get_view("application/problem+json").is_none()
+}
+
+// The generated functions are in `Docs.Http`, so operations can have the same names.
+@derive(shape.http.Api)
+pub service Docs {
+    @http.get(path: "/openapi.json")
+    fn openapi(term: Term) -> str
+    @http.get(path: "/contract")
+    fn contract() -> str
+}
+
+priv layer DocsLive: Docs {
+    fn openapi(term: Term) -> str { "about ${term.value}" }
+    fn contract() -> str { "terms" }
+}
+
+test "operations can be called openapi and contract" {
+    provide { DocsLive, Docs.Http.App } {
+        assert http.call_req(http.TestReq.get("/openapi.json?term=tea")).body_text()? == "about tea"
+        assert http.call_req(http.TestReq.get("/openapi.json?term=t")).status == 422
+        assert http.call_req(http.TestReq.get("/contract")).body_text()? == "terms"
+        assert Docs.openapi(Term { value: "tea" }) == "about tea"
+        assert http.call_req(http.TestReq.get(Docs.Http.Url {}.openapi(Term { value: "tea" }))).body_text()? == "about tea"
+    }
+    let paths = Docs.Http.openapi()?.get("paths")?
+    assert paths.get("/openapi.json")?.get("get")?.get("operationId")?.as_str() == .Some("openapi")
+    assert Docs.Http.contract().find("openapi").is_some()
+}

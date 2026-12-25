@@ -1,0 +1,503 @@
+namespace shape.http.internal
+
+// --- OpenAPI documents ---
+
+// Build OpenAPI 3.1 from Blood's contract and the validated inputs of a service.
+
+priv fn api_text(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+// `ObjectBuilder.push` copies the value. These values are new, so move them.
+priv fn put(mut o: std.json.ObjectBuilder, key: str, move value: std.json.Value) {
+    o.keys.push(key.clone())
+    o.values.push(move value)
+}
+
+priv fn api_object(key: str, move value: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    put(mut o, key, move value)
+    o.finish()
+}
+
+priv fn api_ref(key: str) -> std.json.Value {
+    api_object("$$ref", api_text("#/components/schemas/$key"))
+}
+
+// Shape's error is itself a JSON codec, so describe this fixed HTTP envelope here.
+// Don't embed any submitted input or per-request messages in the document.
+priv fn failure_schema() -> std.json.Value fails { shape.Error } {
+    let schema = r#"{
+        "type":"object",
+        "required":["parameter","issues","truncated"],
+        "properties":{
+            "parameter":{"type":"string"},
+            "truncated":{"type":"boolean"},
+            "issues":{"type":"array","items":{
+                "type":"object",
+                "required":["path","code","message"],
+                "properties":{
+                    "path":{"type":"string"},
+                    "code":{"type":"string"},
+                    "message":{"type":"string"},
+                    "at":{"type":"integer","minimum":0},
+                    "field":{"type":"string"}
+                }
+            }}
+        }
+    }"#
+    std.json.Value.parse(schema) catch {
+        std.json.Bad { .. } => fail input_error("ValidationError", "invalid response schema")
+    }
+}
+
+// What an operation's inputs mean for its error responses.
+@derive(Copy)
+priv struct Sources {
+    priv validated: bool = false
+    priv native_body: bool = false
+    priv native_query: bool = false
+}
+
+priv fn api_responses(ep: http.EndpointContract, sources: Sources) -> std.json.Value fails { shape.Error } {
+    let out = std.json.object()
+    put(mut out, "${ep.status}", api_object("description", api_text(http.reason(ep.status))))
+    if sources.validated {
+        if ep.status == 422 || (sources.native_query && ep.status == 400) {
+            fail input_error(ep.operation, "success status conflicts with an input error")
+        }
+        let content = std.json.object()
+        put(mut content, "application/json", api_object("schema", api_ref("ValidationError")))
+        if sources.native_body {
+            put(mut content, "application/problem+json", api_object("schema", api_object("type", api_text("object"))))
+        }
+        let response = std.json.object()
+        put(mut response, "description", api_text("Request validation failed"))
+        put(mut response, "content", content.finish())
+        put(mut out, "422", response.finish())
+        if sources.native_query {
+            put(mut out, "400", api_object("description", api_text("Invalid query parameter")))
+        }
+    }
+    out.finish()
+}
+
+priv struct Parameters {
+    priv seen: Set<str> = Set.new()
+    priv items: Vec<std.json.Value> = []
+}
+
+priv fn add_parameter(mut out: Parameters, name: str, location: str, required: bool, move schema: std.json.Value) fails { shape.Error } {
+    if !out.seen.insert("$location:$name") {
+        fail input_error(name, "duplicate $location parameter")
+    }
+    let item = std.json.object()
+    put(mut item, "name", api_text(name))
+    put(mut item, "in", api_text(location))
+    put(mut item, "required", .Bool { value: required })
+    put(mut item, "schema", schema)
+    out.items.push(item.finish())
+}
+
+priv fn required_names(schema: std.json.Value) -> Set<str> {
+    let names: Set<str> = Set.new()
+    if schema.get_view("required") is .Some(keys) {
+        if keys is .List { items } {
+            for i in 0..items.len() {
+                if items[i].as_str() is .Some(name) {
+                    let _ = names.insert(name.clone())
+                }
+            }
+        }
+    }
+    names
+}
+
+priv fn has_type(schema: std.json.Value, name: str) -> bool {
+    match schema.get_view("type") { .Some(kind) => (kind.as_str() ?? "") == name, .None => false }
+}
+
+// Outside JSON a missing optional value is represented by required=false. HTTP never decodes the
+// text "null" as a JSON null.
+priv fn text_schema(schema: std.json.Value) -> std.json.Value {
+    let .Some(branches) = schema.get_view("anyOf") else { return schema.clone() }
+    let .List { items } = branches else { return schema.clone() }
+    if items.len() != 2 || !has_type(items[1], "null") { return schema.clone() }
+
+    let result = std.json.object()
+    if items[0] is .Object { keys, values } {
+        for i in 0..keys.len() { result.push(keys[i], values[i]) }
+    }
+    // Preserve annotations on the wrapper, except for a default of null.
+    if schema is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "anyOf" && keys[i] != "$$defs" && !values[i].is_null() {
+                result.push(keys[i], values[i])
+            }
+        }
+    }
+    result.finish()
+}
+
+// A one-field http.ParamValue can decode a scalar even if its JSON derive
+// describes an object. Do not publish that object as a parameter.
+priv fn ensure_text_value(schema: std.json.Value, name: str) fails { shape.Error } {
+    if has_type(schema, "object") || schema.get_view("oneOf").is_some() {
+        fail input_error(name, "use a transparent Shape wrapper for a single value")
+    }
+}
+
+priv fn check_text_definitions(schema: std.json.Value, name: str) fails { shape.Error } {
+    if schema.get_view("$$defs") is .Some(defs) {
+        if defs is .Object { values, .. } {
+            for i in 0..values.len() {
+                ensure_text_value(values[i], name)?
+            }
+        }
+    }
+}
+
+priv struct WireField {
+    priv name: str
+    priv required: bool
+    priv schema: std.json.Value
+}
+
+// The fields of a query struct or a form, as separate text values.
+priv fn wire_fields(schema: std.json.Value, name: str) -> Vec<WireField> fails { shape.Error } {
+    check_text_definitions(schema, name)?
+    let .Some(fields) = schema.get_view("properties") else { fail input_error(name, "expected a struct") }
+    let .Object { keys, values } = fields else { fail input_error(name, "expected a struct") }
+    let required_keys = required_names(schema)
+    let out: Vec<WireField> = []
+    for i in 0..keys.len() {
+        let field = text_schema(values[i])
+        ensure_text_value(field, keys[i])?
+        // http.Query collects an omitted repeated key into an empty vector.
+        let repeated = has_type(field, "array")
+        let needs_item = match field.get_view("minItems") {
+            .Some(n) => (n.as_u64() ?? 0) > 0,
+            .None => false,
+        }
+        out.push(move WireField {
+            name: keys[i].clone(),
+            required: required_keys.contains(keys[i]) && (!repeated || needs_item),
+            schema: field,
+        })
+    }
+    out
+}
+
+priv fn form_schema(schema: std.json.Value, name: str) -> std.json.Value fails { shape.Error } {
+    let properties = std.json.object()
+    let required: Vec<std.json.Value> = []
+    let fields = wire_fields(schema, name)?
+    for field in move fields {
+        put(mut properties, field.name, move field.schema)
+        if field.required { required.push(api_text(field.name)) }
+    }
+    let out = std.json.object()
+    if schema is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "properties" && keys[i] != "required" { out.push(keys[i], values[i]) }
+        }
+    }
+    put(mut out, "properties", properties.finish())
+    if !required.is_empty() { put(mut out, "required", .List { items: required.items }) }
+    out.finish()
+}
+
+// Bodies and query inputs are numbered over the whole document, and so are the other inputs. Only
+// service declarations name them, never request keys or submitted values.
+priv struct Components {
+    priv inputs: u64 = 0
+    priv params: u64 = 0
+    priv schemas: std.json.ObjectBuilder
+}
+
+priv fn Components.next_input(mut c: Components) -> str {
+    c.inputs += 1
+    "Input${c.inputs}"
+}
+
+// Inline parameters have six surrounding containers.
+priv const PARAMETER_DEPTH: u64 = 6
+
+// One value in the URL, a header or a cookie. Its schema is inline. A component exists
+// only to hold the definitions that the schema refers to.
+priv fn add_single(
+    mut params: Parameters, mut c: Components, input: Input, wire_name: str, location: str, required: bool,
+) fails { shape.Error } {
+    let key = if location == "query" { c.next_input() } else { c.params += 1; "Param${c.params}" }
+    let schema = component_schema(input.schema, key, PARAMETER_DEPTH)?
+    check_text_definitions(schema, input.name)?
+    let single = text_schema(schema)
+    ensure_text_value(single, input.name)?
+    c.add_definitions(key, schema)
+    add_parameter(mut params, wire_name, location, required, single)?
+}
+
+priv fn Components.add_definitions(mut c: Components, key: str, schema: std.json.Value) {
+    if schema.get_view("$$defs").is_some() { put(mut c.schemas, key, schema.clone()) }
+}
+
+priv fn request_body(media_type: str, required: bool, key: str) -> std.json.Value {
+    let request = std.json.object()
+    put(mut request, "required", .Bool { value: required })
+    put(mut request, "content", api_object(media_type, api_object("schema", api_ref(key))))
+    request.finish()
+}
+
+priv fn api_operation(ep: http.EndpointContract, route: RouteInputs, mut c: Components) -> std.json.Value fails { shape.Error } {
+    let op = std.json.object()
+    put(mut op, "operationId", api_text(route.id))
+    if !ep.summary.is_empty() { put(mut op, "summary", api_text(ep.summary)) }
+    let params = Parameters {}
+    let sources = Sources {}
+    for input in route.inherited {
+        if input.validated { sources.validated = true }
+        add_single(mut params, mut c, input, input.name, "path", true)?
+    }
+    let index: Map<str, u64> = Map.new()
+    for i in 0..route.inputs.len() {
+        if index.contains(route.inputs[i].name) {
+            fail input_error(route.inputs[i].name, "duplicate input")
+        }
+        index.insert(route.inputs[i].name.clone(), i)
+    }
+    let body = false
+    for p in ep.params {
+        if p.wildcard { fail input_error(p.name, "OpenAPI cannot express a wildcard path") }
+        let .Some(at) = index.remove(p.name) else {
+            match p.location {
+                .Body => { sources.native_body = true }
+                .Query => { sources.native_query = true }
+                .Path => add_parameter(mut params, p.wire_name, "path", true, api_object("type", api_text("string")))?,
+                _ => {}
+            }
+            continue
+        }
+        sources.validated = true
+        let input = route.inputs[at]
+        match p.location {
+            .Path => add_single(mut params, mut c, input, p.wire_name, "path", true)?,
+            .Header => add_single(mut params, mut c, input, p.wire_name, "header", p.required)?,
+            .Cookie => add_single(mut params, mut c, input, p.wire_name, "cookie", p.required)?,
+            .Body | .Form => {
+                let form = p.location is .Form
+                if body || input.grouped != form { fail input_error(p.name, "expected one body") }
+                body = true
+                let key = c.next_input()
+                let schema = component_schema(input.schema, key, 3)?
+                put(mut c.schemas, key, if form { form_schema(schema, p.name)? } else { schema })
+                let media = if form { "application/x-www-form-urlencoded" } else { "application/json" }
+                put(mut op, "requestBody", request_body(media, p.required, key))
+            }
+            .Query => {
+                if input.grouped {
+                    let key = c.next_input()
+                    // Projecting the fields of a struct drops two levels of the source tree.
+                    let schema = component_schema(input.schema, key, PARAMETER_DEPTH - 2)?
+                    c.add_definitions(key, schema)
+                    let fields = wire_fields(schema, p.name)?
+                    for field in move fields {
+                        add_parameter(mut params, field.name, "query", field.required, move field.schema)?
+                    }
+                } else {
+                    add_single(mut params, mut c, input, p.wire_name, "query", p.required)?
+                }
+            }
+            .RawBody => fail input_error(p.name, "a raw body has no schema"),
+        }
+    }
+    if !index.is_empty() { fail input_error(ep.operation, "an input has no matching HTTP argument") }
+    if !params.items.is_empty() {
+        put(mut op, "parameters", .List { items: params.items.items })
+    }
+    put(mut op, "responses", api_responses(ep, sources)?)
+    op.finish()
+}
+
+// The contract and the inputs come from the same service, and OpenAPI can express every route.
+priv fn check_routes(contract: http.ApiContract, routes: Vec<RouteInputs>) fails { shape.Error } {
+    if routes.len() != contract.endpoints.len() {
+        fail input_error(contract.name, "the contract and the inputs describe different routes")
+    }
+    let ids: Set<str> = Set.new()
+    for i in 0..routes.len() {
+        let ep = contract.endpoints[i]
+        if routes[i].operation != ep.operation {
+            fail input_error(ep.operation, "the contract and the inputs describe different routes")
+        }
+        if ep.method == .Connect || ep.method == .Query {
+            fail input_error(ep.operation, "unsupported HTTP method in OpenAPI 3.1")
+        }
+        if !ids.insert(routes[i].id.clone()) {
+            fail input_error(routes[i].id, "duplicate operation ID")
+        }
+    }
+}
+
+/// The body of the generated `{T}.Http.openapi`. `R` is `{T}.Http.Routes`.
+pub fn openapi<R: InputTable>(contract: http.ApiContract) -> std.json.Value fails { shape.Error } {
+    let inputs = Inputs.new()
+    R.push_inputs(mut inputs)?
+    render(contract, inputs.routes)?
+}
+
+pub fn render(contract: http.ApiContract, routes: Vec<RouteInputs>) -> std.json.Value fails { shape.Error } {
+    check_routes(contract, routes)?
+    let components = Components { schemas: std.json.object() }
+    let paths = std.json.object()
+    let done: Set<str> = Set.new()
+    let validated = false
+    for i in 0..routes.len() {
+        let path = contract.endpoints[i].path
+        if !done.insert(path.clone()) { continue }
+        // Every method of this path, in the order of declaration.
+        let methods = std.json.object()
+        let names: Set<str> = Set.new()
+        for j in i..routes.len() {
+            let ep = contract.endpoints[j]
+            if ep.path != path { continue }
+            let route = routes[j]
+            if !route.inputs.is_empty() || route.inherited.any(|input| input.validated) { validated = true }
+            let name = std.text.lower(http.method_name(ep.method))
+            if !names.insert(name.clone()) {
+                fail input_error(path, "duplicate HTTP method")
+            }
+            put(mut methods, name, api_operation(ep, route, mut components)?)
+        }
+        put(mut paths, path, methods.finish())
+    }
+    let info = std.json.object()
+    put(mut info, "title", api_text(contract.name))
+    put(mut info, "version", api_text("1.0.0"))
+    let doc = std.json.object()
+    put(mut doc, "openapi", api_text("3.1.0"))
+    put(mut doc, "info", info.finish())
+    put(mut doc, "paths", paths.finish())
+    if validated {
+        put(mut components.schemas, "ValidationError", failure_schema()?)
+        put(mut doc, "components", api_object("schemas", components.schemas.finish()))
+    }
+    doc.finish()
+}
+
+// --- References between schemas ---
+
+/// Place a standalone Draft schema below components/schemas without following
+/// its graph. Each argument keeps its own definitions, including recursive ones.
+priv fn component_schema(schema: std.json.Value, key: str, outer_depth: u64 = 3) -> std.json.Value fails { shape.Error } {
+    let root = "#/components/schemas/${shape.internal.escape_ref_fragment(key)}"
+    let refs: Vec<str> = []
+    if schema.get_view("$$defs") is .Some(defs) {
+        let .Object { keys, .. } = defs else {
+            fail shape.Error.single("", .UnsupportedProfile, "expected a schema definition map")
+        }
+        for i in 0..keys.len() {
+            refs.push(move "#/$$defs/${shape.internal.escape_ref_fragment(keys[i])}")
+        }
+        refs.sort()
+        for i in 1..refs.len() {
+            if refs[i] == refs[i - 1] {
+                fail shape.Error.single("", .UnsupportedProfile, "duplicate schema definition")
+            }
+        }
+    }
+    let scope = ComponentScope { root, refs }
+    // Components start three levels down. Inline query schemas can appear deeper.
+    scope.rebase(schema, .Schema, outer_depth)?
+}
+
+priv struct ComponentScope {
+    root: str
+    refs: Vec<str>
+}
+
+priv fn ComponentScope.reference(scope: ComponentScope, node: std.json.Value) -> std.json.Value fails { shape.Error } {
+    let .Str { value } = node else {
+        fail shape.Error.single("", .UnsupportedProfile, "schema reference must be a string")
+    }
+    if value == "#" {
+        return .Str { value: scope.root.clone() }
+    }
+    if (try scope.refs.binary_search(value)).is_err() {
+        fail shape.Error.single("", .UnsupportedProfile, "unsupported or unresolved Shape reference")
+    }
+    // Membership proves this starts with '#/' and the remainder is already escaped.
+    .Str { value: "${scope.root}${value[1..value.len()]}" }
+}
+
+// A property or definition may itself be named "$ref". Literal defaults, enums
+// and examples can also contain arbitrary objects that must remain data.
+@derive(Copy, Eq)
+priv enum SchemaPosition {
+    Schema,
+    Members,
+    Branches,
+    Literal,
+}
+
+priv fn child_position(position: SchemaPosition, key: str) -> SchemaPosition {
+    if position == .Members { return .Schema }
+    if position == .Literal { return .Literal }
+    match key {
+        "properties" | "$$defs" => .Members,
+        "oneOf" | "anyOf" | "allOf" => .Branches,
+        "items" | "additionalProperties" => .Schema,
+        _ => .Literal,
+    }
+}
+
+priv fn ComponentScope.rebase(
+    scope: ComponentScope,
+    node: std.json.Value,
+    position: SchemaPosition,
+    depth: u64,
+) -> std.json.Value fails { shape.Error } {
+    if depth >= std.json.MAX_DEPTH && (node.is_object() || node.is_array()) {
+        fail shape.Error.single("", .LimitExceeded, "OpenAPI component exceeds JSON depth limit")
+    }
+    match node {
+        .Object { keys, values } => {
+            if keys.len() != values.len() || position == .Branches {
+                fail shape.Error.single("", .UnsupportedProfile, "invalid Shape schema object")
+            }
+            // Move each rewritten child once. ObjectBuilder.push clones the subtree.
+            let names: Vec<str> = []
+            let children: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                let key = keys[i]
+                if position == .Schema && key == "$$schema" {
+                    continue
+                }
+                let child = if position == .Schema && key == "$$ref" {
+                    scope.reference(values[i])?
+                } else {
+                    scope.rebase(values[i], child_position(position, key), depth + 1)?
+                }
+                names.push(key.clone())
+                children.push(move child)
+            }
+            .Object { keys: names.items, values: children.items }
+        }
+        .List { items } => {
+            if position != .Branches && position != .Literal {
+                fail shape.Error.single("", .UnsupportedProfile, "unexpected array in Shape schema")
+            }
+            let children: Vec<std.json.Value> = []
+            let kind: SchemaPosition = if position == .Branches { .Schema } else { .Literal }
+            for i in 0..items.len() {
+                children.push(move scope.rebase(items[i], kind, depth + 1)?)
+            }
+            .List { items: children.items }
+        }
+        _ => {
+            if position != .Literal && !(position == .Schema && node.is_bool()) {
+                fail shape.Error.single("", .UnsupportedProfile, "invalid Shape subschema")
+            }
+            node.clone()
+        }
+    }
+}

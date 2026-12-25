@@ -1,0 +1,35 @@
+namespace shape_fixture_level
+
+// A second third-party package, for a number. It knows nothing about HTTP.
+
+@derive(Copy)
+pub struct LevelOptions {
+    pub lowest: u16 = 1
+    pub highest: u16 = 99
+}
+
+@deriver(shape.derive_options, attrs: LevelOptions, uses: [LevelOptions, LevelU16])
+pub trait Level {
+    fn options(slot: u64) -> LevelOptions
+}
+
+@derive(shape.CustomValue, Copy, Eq)
+pub struct LevelU16 {
+    pub value: u16
+    pub link: shape.Link<LevelRules<bool>> = shape.Link {}
+}
+
+@derive(Copy)
+pub struct LevelRules<M> {}
+
+impl<M: Level> shape.FieldRules<u16> for LevelRules<M> {
+    fn check(slot: u64, value: u16, mut ctx: shape.Context) {
+        let rules = Level.options<M>(slot)
+        if value < rules.lowest { ctx.record(.Min, "The lowest level is ${rules.lowest}") }
+        if value > rules.highest { ctx.record(.Max, "The highest level is ${rules.highest}") }
+    }
+    fn constraints(slot: u64) -> shape.Constraints {
+        let rules = Level.options<M>(slot)
+        shape.Constraints { min: .Some("${rules.lowest}"), max: .Some("${rules.highest}") }
+    }
+}

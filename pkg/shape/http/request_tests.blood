@@ -1,0 +1,444 @@
+namespace shape_http_requests
+
+@derive(http.ParamValue, shape.Schema)
+@shape.Schema(transparent)
+pub struct Sku {
+    @shape.Str(starts_with: "P-", min_len: 3)
+    pub value: str
+}
+
+@derive(Copy, shape.Schema)
+pub struct Line {
+    @shape.Number(min: 1)
+    pub quantity: u8
+}
+
+@derive(shape.Schema)
+pub struct Order {
+    @shape.Str(min_len: 2, max_len: 4)
+    pub name: str
+    @shape.Decimal(gt: "0", multiple_of: "0.01")
+    pub price: f64
+    @shape.List(min_items: 1, max_items: 3, unique_items: true)
+    @shape.Str(min_len: 2, max_len: 5)
+    pub tags: Vec<str>
+    @shape.Str(max_len: 6)
+    pub contacts: Vec<shape.Email> = []
+    @shape.List(max_items: 2)
+    @shape.Number(max: 10)
+    pub stock: Map<str, u8> = Map.new<str, u8>()
+    pub lines: Vec<Line> = []
+}
+
+@derive(shape.Schema)
+pub struct EditOrder {
+    @shape.Str(min_len: 2)
+    pub name: std.FieldPatch<str>
+    @shape.List(max_items: 2)
+    @shape.Str(min_len: 2)
+    pub tags: std.FieldPatch<Vec<str>>
+}
+
+@derive(http.Query, shape.Schema)
+pub struct Page {
+    @shape.Number(min: 1, max: 100)
+    pub limit: u64 = 20
+    @shape.Decimal(min: "9223372036854775808")
+    pub after: Option<u64>
+    @shape.Str(min_len: 2, max_len: 4)
+    pub q: Option<str>
+    @shape.List(max_items: 3)
+    @shape.Str(min_len: 2)
+    pub tag: Vec<str>
+    @shape.List(min_items: 1)
+    @shape.Number(gt: 0, lt: 9, multiple_of: 2)
+    pub size: Vec<i16>
+}
+
+@derive(shape.http.Api)
+pub service Orders {
+    @http.post(path: "/orders", status: 201)
+    fn create(order: Order) -> str
+
+    @http.patch(path: "/orders")
+    fn edit(edit: EditOrder) -> str
+
+    @http.get(path: "/orders")
+    @http.query_struct(page)
+    fn list(page: Page) -> str
+
+    @http.get(path: "/stock")
+    @http.query_params(skus: "sku", limit: "limit")
+    fn stock(skus: Vec<Sku>, limit: Option<u8>) -> str
+
+    @http.post(path: "/drafts")
+    @shape.http.skip(order)
+    fn draft(order: Order) -> str
+
+    @http.get(path: "/health")
+    fn health() -> str
+}
+
+priv service Probe {
+    fn calls() -> u64
+}
+
+priv layer Live: Orders, Probe {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn create(order: Order) -> str {
+        let _ = count.fetch_add(1, .AcqRel)
+        "${order.name}:${order.tags.len()}"
+    }
+
+    fn edit(edit: EditOrder) -> str {
+        let _ = count.fetch_add(1, .AcqRel)
+        let name = match edit.name { .Unchanged => "same", .Clear => "cleared", .Set { value } => value.clone() }
+        let tags = match edit.tags { .Unchanged => "same", .Clear => "cleared", .Set { value } => std.text.join(value, ",") }
+        "$name:$tags"
+    }
+
+    fn list(page: Page) -> str {
+        let _ = count.fetch_add(1, .AcqRel)
+        let q = page.q ?? "none"
+        "${page.limit}:$q:${page.tag.len()}:${page.size.len()}"
+    }
+
+    fn stock(skus: Vec<Sku>, limit: Option<u8>) -> str {
+        let _ = count.fetch_add(1, .AcqRel)
+        "${skus.len()}:${limit ?? 0}"
+    }
+
+    fn draft(order: Order) -> str {
+        let _ = count.fetch_add(1, .AcqRel)
+        order.name.clone()
+    }
+
+    fn health() -> str {
+        let _ = count.fetch_add(1, .AcqRel)
+        "ok"
+    }
+
+    fn calls() -> u64 { count.load(.Acquire) }
+}
+
+// The complete response, so an extra, missing or reordered member fails too.
+priv fn expect_422(
+    req: http.TestReq, parameter: str, issues: str,
+) needs { http.App, std.r#test.Asserts } fails { std.Malformed } {
+    let res = http.call_req(req)
+    std.r#test.assert_eq("status of $issues", res.status.to_u64(), 422)
+    assert res.content_type() == .Some("application/json")
+    let want = r#"{"parameter":"@P","issues":[@I],"truncated":false}"#.replace("@P", parameter).replace("@I", issues)
+    assert res.body_text()? == want
+}
+
+priv fn order_request(raw: str) -> http.TestReq { http.TestReq.post("/orders").body_json(raw) }
+
+test "one 422 lists every broken body rule in order, with item and map paths" {
+    provide { Live, Orders.Http.App } {
+        expect_422(
+            order_request(r#"{"name":"A","price":0.001,"tags":["ab","x","ab","toolong"],"contacts":["oops","ab@cd.co"],"stock":{"a/b":11,"ok":10,"c":12},"lines":[{"quantity":1},{"quantity":0}]}"#),
+            "order",
+            r#"{"path":"/name","code":"min_len","message":"Must contain at least 2 characters"},{"path":"/price","code":"multiple_of","message":"Must be a multiple of 0.01"},{"path":"/tags","code":"max_items","message":"Must contain at most 3 items"},{"path":"/tags/2","code":"unique_items","message":"Each item must be unique"},{"path":"/tags/1","code":"min_len","message":"Must contain at least 2 characters"},{"path":"/tags/3","code":"max_len","message":"Must contain at most 5 characters"},{"path":"/contacts/0","code":"format","message":"Must be a valid email address"},{"path":"/contacts/1","code":"max_len","message":"Must contain at most 6 characters"},{"path":"/stock","code":"max_items","message":"Must contain at most 2 items"},{"path":"/stock/a~1b","code":"max","message":"Must be less than or equal to 10"},{"path":"/stock/c","code":"max","message":"Must be less than or equal to 10"},{"path":"/lines/1/quantity","code":"min","message":"Must be greater than or equal to 1"}"#,
+        )?
+        assert Probe.calls() == 0
+        let good = http.call_req(order_request(r#"{"name":"Ab","price":0.01,"tags":["ab","cd"],"contacts":["a@b.co"],"stock":{"a/b":10},"lines":[{"quantity":1}]}"#))
+        assert good.status == 201
+        assert good.body_text()? == "Ab:2"
+        assert Probe.calls() == 1
+    }
+}
+
+test "malformed JSON and wrong content get an exact 422 and never reach the handler" {
+    provide { Live, Orders.Http.App } {
+        for (raw, issue) in [
+            ("", r#"{"path":"","code":"decode","message":"Unexpected end of JSON input","at":0}"#),
+            ("{bad", r#"{"path":"","code":"decode","message":"Invalid JSON syntax","at":1}"#),
+            (r#"{"name":"Ab""#, r#"{"path":"","code":"decode","message":"Unexpected end of JSON input","at":12}"#),
+            ("[]", r#"{"path":"","code":"decode","message":"The JSON value does not match the expected format","at":0}"#),
+            ("null", r#"{"path":"","code":"decode","message":"The JSON value does not match the expected format","at":0}"#),
+            ("name=Ab&price=1", r#"{"path":"","code":"decode","message":"Invalid JSON syntax","at":0}"#),
+            (r#"{"name":"Ab","price":1,"tags":["ab"]} trailing"#, r#"{"path":"","code":"decode","message":"Invalid JSON syntax","at":38}"#),
+            (r#"{"name":"Ab","price":"1","tags":["ab"]}"#, r#"{"path":"","code":"decode","message":"Expected a number, received a string","at":21,"field":"price"}"#),
+            (r#"{"name":"Ab","price":1,"tags":["ab",7]}"#, r#"{"path":"","code":"decode","message":"Expected a string, received a number","at":36,"field":"tags"}"#),
+            (r#"{"name":"Ab","price":1}"#, r#"{"path":"","code":"missing","message":"This field is required","at":0,"field":"tags"}"#),
+        ] {
+            expect_422(order_request(raw), "order", issue)?
+        }
+        let binary: [u8] = [0x7b, 0x22, 0xff, 0x22, 0x3a, 0x31, 0x7d]
+        expect_422(http.TestReq.post("/orders").body_bytes(binary), "order", r#"{"path":"","code":"decode","message":"Invalid JSON syntax","at":1}"#)?
+        assert Probe.calls() == 0
+    }
+}
+
+test "the body decides, not the Content-Type header" {
+    provide { Live, Orders.Http.App } {
+        let raw = r#"{"name":"Ab","price":1,"tags":["ab"]}"#
+        for kind in ["text/plain", "application/x-www-form-urlencoded"] {
+            let good = http.call_req(http.TestReq.post("/orders").header("Content-Type", kind).body_text(raw))
+            assert good.status == 201
+            let bad = http.call_req(http.TestReq.post("/orders").header("Content-Type", kind).body_text("name=Ab"))
+            assert bad.status == 422
+            assert bad.json<shape.http.ValidationError>()?.issues[0].code == .Decode
+        }
+        assert http.call_req(http.TestReq.post("/orders").body_text(raw)).status == 201
+        assert Probe.calls() == 3
+    }
+}
+
+test "a PATCH body checks only the values it sets" {
+    provide { Live, Orders.Http.App } {
+        for (raw, want) in [
+            ("{}", "same:same"),
+            (r#"{"name":null,"tags":null}"#, "cleared:cleared"),
+            (r#"{"name":"Ab","tags":["ab","cd"]}"#, "Ab:ab,cd"),
+        ] {
+            let good = http.call_req(http.TestReq.patch("/orders").body_json(raw))
+            assert good.status == 200
+            assert good.body_text()? == want
+        }
+        assert Probe.calls() == 3
+        expect_422(
+            http.TestReq.patch("/orders").body_json(r#"{"name":"A","tags":["ab","c","de"]}"#),
+            "edit",
+            r#"{"path":"/name","code":"min_len","message":"Must contain at least 2 characters"},{"path":"/tags","code":"max_items","message":"Must contain at most 2 items"},{"path":"/tags/1","code":"min_len","message":"Must contain at least 2 characters"}"#,
+        )?
+        assert Probe.calls() == 3
+    }
+}
+
+test "grouped query rules cover defaults, optional values and each repeated value" {
+    provide { Live, Orders.Http.App } {
+        for (query, want) in [
+            ("size=2", "20:none:0:1"),
+            ("size=2&size=8&limit=100&q=abcd&tag=ab&tag=cd&tag=ef&after=9223372036854775808", "100:abcd:3:2"),
+        ] {
+            let good = http.call_req(http.TestReq.get("/orders?$query"))
+            assert good.status == 200
+            assert good.body_text()? == want
+        }
+        assert Probe.calls() == 2
+        // An omitted list is empty, so its own rule reports it.
+        expect_422(http.TestReq.get("/orders"), "page",
+            r#"{"path":"/size","code":"min_items","message":"Must contain at least 1 item"}"#)?
+        expect_422(
+            http.TestReq.get("/orders?limit=101&after=9223372036854775807&q=a&tag=ab&tag=c&tag=de&tag=f&size=2&size=3&size=9"),
+            "page",
+            r#"{"path":"/limit","code":"max","message":"Must be less than or equal to 100"},{"path":"/after","code":"min","message":"Must be greater than or equal to 9223372036854775808"},{"path":"/q","code":"min_len","message":"Must contain at least 2 characters"},{"path":"/tag","code":"max_items","message":"Must contain at most 3 items"},{"path":"/tag/1","code":"min_len","message":"Must contain at least 2 characters"},{"path":"/tag/3","code":"min_len","message":"Must contain at least 2 characters"},{"path":"/size/1","code":"multiple_of","message":"Must be a multiple of 2"},{"path":"/size/2","code":"lt","message":"Must be less than 9"},{"path":"/size/2","code":"multiple_of","message":"Must be a multiple of 2"}"#,
+        )?
+        expect_422(http.TestReq.get("/orders?size=2&size=x"), "page",
+            r#"{"path":"/size","code":"decode","message":"Expected an integer","field":"size"}"#)?
+        assert Probe.calls() == 2
+    }
+}
+
+test "a repeated single parameter reports the index and the first failing argument wins" {
+    provide { Live, Orders.Http.App } {
+        for (url, want) in [("/stock", "0:0"), ("/stock?sku=P-1&sku=P-2&limit=9", "2:9")] {
+            let good = http.call_req(http.TestReq.get(url))
+            assert good.status == 200
+            assert good.body_text()? == want
+        }
+        expect_422(http.TestReq.get("/stock?sku=P-1&sku=x"), "skus",
+            r#"{"path":"/1","code":"min_len","message":"Must contain at least 3 characters"},{"path":"/1","code":"starts_with","message":"Must start with \"P-\""}"#)?
+        expect_422(http.TestReq.get("/stock?sku=x-1&limit=256"), "limit",
+            r#"{"path":"","code":"decode","message":"Must be an integer between 0 and 255","field":"limit"}"#)?
+        assert Probe.calls() == 2
+    }
+}
+
+test "skipped arguments and routes without inputs keep Blood's behavior" {
+    provide { Live, Orders.Http.App } {
+        // Breaks every rule on Order, but this route does not check them.
+        let draft = http.call_req(http.TestReq.post("/drafts").body_json(r#"{"name":"A","price":-1,"tags":[]}"#))
+        assert draft.status == 200
+        assert draft.body_text()? == "A"
+        assert http.call_req(http.TestReq.get("/health?limit=%FF")).body_text()? == "ok"
+        assert Probe.calls() == 2
+        assert http.call_req(http.TestReq.get("/nowhere")).status == 404
+        assert http.call_req(http.TestReq.delete("/orders")).status == 405
+        assert Probe.calls() == 2
+    }
+}
+
+// Decoding 400 long strings allocates at least once for each. Decoding twice would need 800.
+@budget(max_heap_allocs: 700)
+priv fn send_once(req: http.TestReq) -> u16 needs { http.App } { http.call_req(req).status }
+
+test "a body is decoded once" {
+    let tags: Vec<str> = []
+    for i in 0..400 { tags.push("a-tag-that-is-too-long-to-be-stored-inline-$i") }
+    let raw = r#"{"tags":@T}"#.replace("@T", std.json.encode(tags))
+    provide { BulkLive, Bulk.Http.App } {
+        assert send_once(http.TestReq.post("/bulk").body_json(raw)) == 200
+    }
+}
+
+@derive(shape.Schema)
+pub struct Tags {
+    @shape.List(max_items: 400)
+    @shape.Str(min_len: 2)
+    pub tags: Vec<str>
+}
+
+@derive(shape.http.Api)
+pub service Bulk {
+    @http.post(path: "/bulk")
+    fn load(input: Tags) -> str
+}
+
+priv layer BulkLive: Bulk {
+    fn load(input: Tags) -> str { "${input.tags.len()}" }
+}
+
+priv fn openapi_doc() -> std.json.Value fails { shape.Error } {
+    Orders.Http.openapi()?
+}
+
+test "OpenAPI shows item rules for bodies, grouped queries and repeated parameters" {
+    let doc = openapi_doc()?
+    let schemas = doc.get("components")?.get("schemas")?
+    let props = schemas.get("Input1")?.get("properties")?
+    for (field, want) in [
+        ("name", r#"{"type":"string","minLength":2,"maxLength":4}"#), ("price", r#"{"type":"number","exclusiveMinimum":0,"multipleOf":0.01}"#), ("tags", r#"{"type":"array","items":{"type":"string","minLength":2,"maxLength":5},"minItems":1,"maxItems":3,"uniqueItems":true}"#), ("contacts", r##"{"type":"array","items":{"$ref":"#/components/schemas/Input1/$defs/shape.Email","maxLength":6}}"##), ("stock", r#"{"type":"object","additionalProperties":{"type":"integer","minimum":0,"maximum":10},"maxProperties":2}"#), ("lines", r##"{"type":"array","items":{"$ref":"#/components/schemas/Input1/$defs/shape_http_requests.Line"}}"##),
+    ] {
+        assert std.json.encode(props.get(field)?) == want
+    }
+    let edit = schemas.get("Input2")?
+    assert edit.get_view("required").is_none()
+    assert std.json.encode(edit.get("properties")?.get("tags")?) == r#"{"anyOf":[{"type":"array","items":{"type":"string","minLength":2},"maxItems":2},{"type":"null"}]}"#
+    let paths = doc.get("paths")?
+    assert std.json.encode(paths.get("/orders")?.get("get")?.get("parameters")?) == r#"[{"name":"limit","in":"query","required":false,"schema":{"type":"integer","minimum":1,"maximum":100,"default":20}},{"name":"after","in":"query","required":false,"schema":{"type":"integer","minimum":9223372036854775808,"maximum":18446744073709551615}},{"name":"q","in":"query","required":false,"schema":{"type":"string","minLength":2,"maxLength":4}},{"name":"tag","in":"query","required":false,"schema":{"type":"array","items":{"type":"string","minLength":2},"maxItems":3}},{"name":"size","in":"query","required":true,"schema":{"type":"array","items":{"type":"integer","exclusiveMinimum":0,"exclusiveMaximum":9,"multipleOf":2},"minItems":1}}]"#
+    assert std.json.encode(paths.get("/stock")?.get("get")?.get("parameters")?) == r##"[{"name":"sku","in":"query","required":false,"schema":{"type":"array","items":{"$ref":"#/components/schemas/Input4/$defs/shape_http_requests.Sku"},"$defs":{"shape_http_requests.Sku":{"type":"string","minLength":3}}}},{"name":"limit","in":"query","required":false,"schema":{"type":"integer","minimum":0,"maximum":255}}]"##
+    let sku = schemas.get("Input4")?.get("$$defs")?.get("shape_http_requests.Sku")?
+    assert sku.get("minLength")?.as_u64() == .Some(3)
+}
+
+priv fn limit_of(schema: std.json.Value, key: str) -> u64 fails { NotFound } {
+    schema.get(key)?.as_u64() ?? fail NotFound {}
+}
+
+// Take each limit from the document and send requests on both sides of it.
+test "requests on each side of a documented limit are accepted and refused" {
+    let doc = openapi_doc()?
+    let query = doc.get("paths")?.get("/orders")?.get("get")?.get("parameters")?
+    let props = doc.get("components")?.get("schemas")?.get("Input1")?.get("properties")?
+    provide { Live, Orders.Http.App } {
+        let limit = query.at(0)?.get("schema")?
+        let q = query.at(2)?.get("schema")?
+        let tag = query.at(3)?.get("schema")?
+        let size = query.at(4)?.get("schema")?
+        let low = limit_of(limit, "minimum")?
+        let high = limit_of(limit, "maximum")?
+        let short = limit_of(q, "minLength")?
+        let long = limit_of(q, "maxLength")?
+        let many = limit_of(tag, "maxItems")?
+        let tag_len = limit_of(tag.get("items")?, "minLength")?
+        let step = limit_of(size.get("items")?, "multipleOf")?
+        let end = limit_of(size.get("items")?, "exclusiveMaximum")?
+        for (pair, ok) in [
+            ("limit=$low", true), ("limit=${low - 1}", false),
+            ("limit=$high", true), ("limit=${high + 1}", false),
+            ("q=${"a".repeat(short)}", true), ("q=${"a".repeat(short - 1)}", false),
+            ("q=${"a".repeat(long)}", true), ("q=${"a".repeat(long + 1)}", false),
+            ("tag=ab${"&tag=ab".repeat(many - 1)}", true), ("tag=ab${"&tag=ab".repeat(many)}", false),
+            ("tag=${"a".repeat(tag_len)}", true), ("tag=${"a".repeat(tag_len - 1)}", false),
+            ("size=$step", true), ("size=${step + 1}", false),
+            ("size=${end - 1}", true), ("size=$end", false),
+        ] {
+            let res = http.call_req(http.TestReq.get("/orders?size=2&$pair"))
+            std.r#test.assert_eq(pair, res.status == 200, ok)
+        }
+        let tags = props.get("tags")?
+        let stock = props.get("stock")?
+        let most = limit_of(tags, "maxItems")?
+        let item_long = limit_of(tags.get("items")?, "maxLength")?
+        let entries = limit_of(stock, "maxProperties")?
+        let value = limit_of(stock.get("additionalProperties")?, "maximum")?
+        for (n, len, keys, number, ok) in [
+            (most, item_long, entries, value, true),
+            (most + 1, item_long, entries, value, false),
+            (most, item_long + 1, entries, value, false),
+            (most, item_long, entries + 1, value, false),
+            (most, item_long, entries, value + 1, false),
+        ] {
+            let list: Vec<str> = []
+            for i in 0..n { list.push("$i${"a".repeat(len - 1)}") }
+            let map: Map<str, u64> = Map.new()
+            for i in 0..keys { map.insert("k$i", number) }
+            let raw = r#"{"name":"Ab","price":1,"tags":@T,"stock":@S}"#.replace("@T", std.json.encode(list)).replace("@S", std.json.encode(map))
+            std.r#test.assert_eq(raw, http.call_req(order_request(raw)).status == 201, ok)
+        }
+    }
+}
+
+@derive(Copy, http.ParamValue, shape.Schema)
+pub enum Color {
+    Red,
+    @http.ParamValue(name: "dark_blue")
+    @shape.Schema(rename: "dark_blue")
+    DarkBlue,
+}
+
+@derive(shape.http.Api)
+pub service Mixed {
+    @http.get(path: "/paint")
+    @http.query_params(color: "color")
+    fn paint(color: Color) -> str
+
+    @http.put(path: "/lines")
+    fn replace(lines: Vec<Line>) -> str
+}
+
+priv layer MixedLive: Mixed {
+    fn paint(color: Color) -> str { if color is .Red { "red" } else { "blue" } }
+    fn replace(lines: Vec<Line>) -> str { "${lines.len()}" }
+}
+
+test "every enum name in OpenAPI is accepted when both renames agree" {
+    let doc = Mixed.Http.openapi()?
+    let param = doc.get("paths")?.get("/paint")?.get("get")?.get("parameters")?.at(0)?
+    let names = param.get("schema")?.get("enum")?
+    assert std.json.encode(names) == r#"["Red","dark_blue"]"#
+    provide { MixedLive, Mixed.Http.App } {
+        for i in 0..names.len() {
+            let name = names.at(i)?.as_str() ?? ""
+            assert http.call_req(http.TestReq.get("/paint?color=$name")).status == 200
+        }
+        expect_422(http.TestReq.get("/paint?color=DarkBlue"), "color",
+            r#"{"path":"","code":"decode","message":"Provide a valid value for this query parameter","field":"color"}"#)?
+    }
+}
+
+test "a JSON list body reports the item and its field" {
+    provide { MixedLive, Mixed.Http.App } {
+        let good = http.call_req(http.TestReq.put("/lines").body_json(r#"[{"quantity":1}]"#))
+        assert good.body_text()? == "1"
+        expect_422(http.TestReq.put("/lines").body_json(r#"[{"quantity":1},{"quantity":0}]"#), "lines",
+            r#"{"path":"/1/quantity","code":"min","message":"Must be greater than or equal to 1"}"#)?
+    }
+}
+
+@derive(Copy, shape.Schema)
+pub struct Reading {
+    @shape.Decimal(min: "0.5")
+    pub small: f32 = 1.5
+    @shape.Decimal(max: "9.5")
+    pub large: f64 = 2.25
+    pub count: u32 = 3
+}
+
+@derive(shape.http.Api)
+pub service Readings {
+    @http.post(path: "/readings")
+    fn add(reading: Reading) -> str
+}
+
+test "OpenAPI shows float defaults as numbers and a format only for f32" {
+    let doc = Readings.Http.openapi()?
+    let props = doc.get("components")?.get("schemas")?.get("Input1")?.get("properties")?
+    assert std.json.encode(props.get("small")?) == r#"{"type":"number","format":"float","minimum":0.5,"default":1.5}"#
+    assert std.json.encode(props.get("large")?) == r#"{"type":"number","maximum":9.5,"default":2.25}"#
+    assert std.json.encode(props.get("count")?) == r#"{"type":"integer","minimum":0,"maximum":4294967295,"default":3}"#
+}

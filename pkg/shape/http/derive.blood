@@ -1,0 +1,576 @@
+namespace shape.http
+
+// --- shape.http.Api ---
+
+// Deriving through http.derive_api requires the same declared outputs and uses as http.Api.
+// Keep these in sync with Blood HTTP when updating the dependency.
+/// `http.Api` with every input validated before the handler runs, and `{T}.Http.openapi`.
+@deriver(
+    derive_http,
+    attr_owner: http.Query,
+    outputs: [
+        "struct {T}.Http",
+        "struct {T}.Http.Routes",
+        "enum {T}.Http.Route",
+        "struct {T}.Http.Url",
+        "fn {T}.Http.Routes.register",
+        "impl http.ApiTable for {T}.Http.Routes",
+        "fn {T}.Http.Url.of",
+        "fn {T}.Http.contract",
+        "fn {T}.Http.handle",
+        "layer {T}.Http.App",
+        "struct {T}.Http.Client",
+        "fn {T}.Http.Url.{op}",
+        "fn {T}.Http.Client.{op}",
+        "impl shape.http.internal.InputTable for {T}.Http.Routes",
+        "fn {T}.Http.openapi",
+        "const {T}_{op}_enum_names_must_be_the_same_in_http_and_openapi",
+        "const {T}_{op}_queries_and_forms_must_have_a_valid_description",
+        "const {T}_{op}_no_crashing_default_alias_or_deny_unknown_fields_in_queries_and_forms",
+    ],
+    uses: [
+        skip, check, std.json.Value,
+        shape.http.internal.body, shape.http.internal.form, shape.http.internal.path,
+        shape.http.internal.header, shape.http.internal.header_optional, shape.http.internal.cookie, shape.http.internal.cookie_optional,
+        shape.http.internal.query_pairs, shape.http.internal.query, shape.http.internal.query_optional, shape.http.internal.query_list, shape.http.internal.query_struct,
+        shape.http.internal.InputTable, shape.http.internal.openapi,
+        shape.http.internal.begin_route, shape.http.internal.route_input, shape.http.internal.route_group,
+        shape.http.internal.mount_input, shape.http.internal.skipped_mount_input, shape.http.internal.mount, shape.http.internal.skipped_mount,
+        shape.http.internal.require_same_names, shape.http.internal.require_description, shape.http.internal.require_no_json_only_options, shape.http.internal.build_checked,
+        http.Api, http.get, http.post, http.put, http.patch, http.delete, http.head, http.options, http.query, http.connect, http.trace, http.mount,
+        http.query_params, http.query_struct, http.last_wins, http.headers, http.cookies, http.body, http.form, http.raw_body, http.request,
+        http.ApiTable, http.ApiContract, http.EndpointContract, http.ParamContract, http.ParamIn, http.internal.ParamMode, http.internal.PathMode,
+        http.App, http.At, http.Response, http.Answered,
+        http.RouterBuilder, http.RouteKind, http.ParamEncoding, http.BodyPlan, http.Method,
+        std.Vec,
+        http.internal.query_write_req, http.internal.query_write_opt, http.internal.query_write_vec,
+        http.internal.u32_sat_add, http.internal.u8_sat_add, http.internal.current_param_count, http.internal.require_zero_params,
+        http.internal.register_leaf, http.internal.register_mount, http.internal.layout_mount,
+        http.internal.new_params, http.internal.new_errors,
+        http.internal.push_endpoint, http.internal.push_param, http.internal.push_error, http.internal.mount_endpoints,
+        http.internal.make_contract, http.internal.make_endpoint, http.internal.make_param, http.internal.opt_u64,
+        http.internal.url_new, http.internal.url_lit, http.internal.url_param, http.internal.url_wildcard, http.internal.url_query_struct, http.internal.url_append_query,
+        http.internal.url_join, http.internal.url_join_mount,
+        http.internal.unmatched, http.internal.match_offset, http.internal.in_range,
+        http.internal.take_at, http.internal.unpack_at, http.internal.into_request, http.internal.swap_table, http.internal.req_head, http.internal.req_body_bytes,
+        http.internal.path_param, http.internal.query_pairs, http.internal.query_req, http.internal.query_opt, http.internal.query_vec, http.internal.query_struct,
+        http.internal.header_req, http.internal.header_opt, http.internal.cookie_req, http.internal.cookie_opt,
+        http.internal.body_json, http.internal.body_form, http.internal.body_raw_vec,
+        http.internal.response_empty, http.internal.response_text, http.internal.response_bytes, http.internal.response_json,
+        http.internal.with_empty, http.internal.with_text, http.internal.with_bytes, http.internal.with_json,
+        http.internal.error_response,
+        http.Call, http.ClientRequest, http.ClientResponse,
+        http.internal.client_mount_base, http.internal.client_request,
+        http.internal.client_header_req, http.internal.client_header_opt,
+        http.internal.client_cookie_req, http.internal.client_cookie_opt,
+        http.internal.client_body_json, http.internal.client_body_form, http.internal.client_body_slice, http.internal.client_body_vec,
+        http.internal.client_send,
+        http.internal.client_recv_empty, http.internal.client_recv_text, http.internal.client_recv_bytes, http.internal.client_recv_json,
+        http.internal.client_recv_with_empty, http.internal.client_recv_with_text, http.internal.client_recv_with_bytes, http.internal.client_recv_with_json,
+    ],
+)
+pub trait Api {}
+
+@budget(max_steps: 18000000)
+pub fn derive_http(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let native = http.derive_api(with_api_options(s))
+    if native is .Refuse { .. } { return native }
+    let .Items { types, pats, exprs, items } = move native else {
+        return .Refuse { field: "", reason: "expected HTTP service items" }
+    }
+    let b = std.meta.Builder { types, pats, exprs }
+    try {
+        let all = add_validation(s, mut b, move items)?
+        std.meta.DerivePlan.Items { types: b.types, exprs: b.exprs, pats: b.pats, items: all }
+    } catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}
+
+// Blood takes the prefix from the attribute of the trait being derived. That is `shape.http.Api`
+// here, but `attr_owner` leaves its place to `http.Query`. So read `@http.Api(...)` as ours.
+priv fn with_api_options(s: std.meta.Schema) -> std.meta.Schema {
+    let own = s.clone()
+    if s.defs[s.target.id].shape is .Service { attrs, ops, mounts, doc } {
+        let renamed = [std.meta.Attr { by: if s.defs[a.by.id].path == "http.Api" { s.trait_def } else { a.by }, args: a.args.clone() } for a in attrs]
+        own.defs[s.target.id].shape = .Service { attrs: renamed, ops: ops.clone(), mounts: mounts.clone(), doc: doc.clone() }
+    }
+    own
+}
+
+// --- Adding checks to the generated routes ---
+
+/// Turn off validation for the named arguments of one operation: `@shape.http.skip(body)`.
+/// They behave as with `http.Api` and need no Shape rules. On an `@http.mount` operation, name
+/// the `http.At` argument to mount a service that does not derive `shape.http.Api`.
+pub trait skip {}
+
+priv fn refusal(field: str, move reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason }
+}
+
+priv fn skipped_names(op: std.meta.OpSig, skip_def: std.meta.Def) -> Set<str> fails { std.meta.Refused } {
+    let names: Set<str> = Set.new()
+    for attr in op.attrs {
+        if attr.by.id != skip_def.id { continue }
+        if !names.is_empty() { fail refusal(op.sig.name, "use one @shape.http.skip(...) for all names") }
+        if attr.args.is_empty() { fail refusal(op.sig.name, "@shape.http.skip(...) needs an argument name") }
+        for arg in attr.args {
+            if !(arg.value is .Bool { value: true }) {
+                fail refusal(arg.key, "@shape.http.skip takes only argument names, without values")
+            }
+            let found = for param in op.sig.params { if param.name == arg.key { break true } } else { false }
+            if !found { fail refusal(arg.key, "@shape.http.skip names an unknown argument of ${op.sig.name}") }
+            if !names.insert(arg.key.clone()) {
+                fail refusal(arg.key, "@shape.http.skip names this argument twice")
+            }
+        }
+    }
+    names
+}
+
+// --- Reading the code that http.derive_api generated ---
+
+// How one operation is called: the `let` chain that reads its inputs, and the service call.
+priv struct Route {
+    priv lets: Vec<std.meta.Expr>
+    priv names: Map<str, u64>
+    priv call: std.meta.Expr
+}
+
+// `{T}.Http.handle` binds the route ID, then matches one arm per route. Its last arm, or the whole
+// body without routes, tries each mount in an if chain. Anything else is a new layout, and
+// guessing at one could leave an input unchecked.
+priv fn find_routes(s: std.meta.Schema, b: std.meta.Builder, handle: std.meta.Expr) -> Map<str, Route> fails { std.meta.Refused } {
+    let routes: Map<str, Route> = Map.new()
+    let .Let { body: dispatch, .. } = b.exprs[handle.id] else { fail unknown_layout("") }
+    let rest = dispatch
+    if b.exprs[dispatch.id] is .Match { arms, .. } {
+        for i in 0..arms.len() {
+            if b.pats[arms[i].pat.id] is .Wildcard { rest = arms[i].body } else { add_route(s, b, arms[i].body, mut routes)? }
+        }
+    }
+    loop {
+        let .If { then_branch, else_branch, .. } = b.exprs[rest.id] else { break }
+        add_route(s, b, then_branch, mut routes)?
+        rest = else_branch
+    }
+    // Each call to an operation is one of these routes. No other code may reach a handler.
+    let calls: u64 = 0
+    for node in b.exprs {
+        if node is .Call { callee, has_member: true, .. } && callee.id == s.target.id { calls += 1 }
+    }
+    if calls != routes.len() { fail unknown_layout("") }
+    routes
+}
+
+priv fn unknown_layout(op: str) -> std.meta.Refused {
+    refusal(op, "this version of Blood's http package generates routes that shape.http does not know")
+}
+
+// An operation that can fail has its own `try` around the call. One that cannot has none.
+priv fn add_route(
+    s: std.meta.Schema, b: std.meta.Builder, branch: std.meta.Expr, mut routes: Map<str, Route>,
+) fails { std.meta.Refused } {
+    let lets: Vec<std.meta.Expr> = []
+    let names: Map<str, u64> = Map.new()
+    let cursor = branch
+    loop {
+        match b.exprs[cursor.id] {
+            .Try { body, .. } => { cursor = body }
+            .Let { name, value, body, .. } => {
+                if service_call(s, b, value) is .Some((op, call)) {
+                    if routes.contains(op) { fail unknown_layout(op) }
+                    routes.insert(op, move Route { lets, names, call })
+                    return
+                }
+                if names.contains(name) { fail unknown_layout(name) }
+                names.insert(name.clone(), lets.len())
+                lets.push(cursor)
+                cursor = body
+            }
+            _ => fail unknown_layout(""),
+        }
+    }
+}
+
+priv fn service_call(s: std.meta.Schema, b: std.meta.Builder, value: std.meta.Expr) -> Option<(str, std.meta.Expr)> {
+    let cursor = value
+    loop {
+        match b.exprs[cursor.id] {
+            .Try { body, .. } => { cursor = body }
+            .Propagate { value: inner } => { cursor = inner }
+            .Call { callee, has_member: true, member, .. } => {
+                return if callee.id == s.target.id { .Some((member.clone(), cursor)) } else { .None }
+            }
+            _ => return .None,
+        }
+    }
+}
+
+// The value of a local, stripped of its `?`.
+priv fn local_value(b: std.meta.Builder, route: Route, name: str) -> std.meta.Expr fails { std.meta.Refused } {
+    let at = route.names.lookup(name) ?? fail unknown_layout(name)
+    let .Let { value, .. } = b.exprs[route.lets[at].id] else { fail unknown_layout(name) }
+    if b.exprs[value.id] is .Propagate { value: inner } { inner } else { value }
+}
+
+// --- Validating the inputs of one route ---
+
+@derive(Copy, Eq)
+priv enum Source {
+    Single,
+    Group,
+    Query,
+    QueryGroup,
+    // The raw body and the request have no model.
+    Raw,
+    Mount,
+}
+
+priv struct Extraction {
+    priv source: Source
+    // The extractor call, and the helper of ours that replaces it.
+    priv call: std.meta.Expr
+    priv helper: str
+}
+
+priv fn extraction(
+    s: std.meta.Schema, b: std.meta.Builder, route: Route, arg: std.meta.Expr, param: str,
+) -> Extraction fails { std.meta.Refused } {
+    let value = if b.exprs[arg.id] is .Local { name } { local_value(b, route, name)? } else { arg }
+    let (source, helper): (Source, str) = match b.exprs[value.id] {
+        .Field { field, .. } => if field == "req" { (.Raw, "") } else { fail unknown_layout(param) },
+        .Call { callee, .. } => {
+            if callee.id >= s.defs.len() { fail unknown_layout(param) }
+            match s.defs[callee.id].path {
+                "http.internal.path_param" => (.Single, "path"),
+                "http.internal.header_req" => (.Single, "header"),
+                "http.internal.header_opt" => (.Single, "header_optional"),
+                "http.internal.cookie_req" => (.Single, "cookie"),
+                "http.internal.cookie_opt" => (.Single, "cookie_optional"),
+                "http.internal.body_json" => (.Single, "body"),
+                "http.internal.body_form" => (.Group, "form"),
+                "http.internal.query_req" => (.Query, "query"),
+                "http.internal.query_opt" => (.Query, "query_optional"),
+                "http.internal.query_vec" => (.Query, "query_list"),
+                "http.internal.query_struct" => (.QueryGroup, "query_struct"),
+                "http.internal.body_raw_vec" | "http.internal.req_body_bytes" | "http.internal.req_head" => (.Raw, ""),
+                "http.internal.take_at" => (.Mount, ""),
+                _ => fail unknown_layout(param),
+            }
+        }
+        _ => fail unknown_layout(param),
+    }
+    Extraction { source, call: value, helper }
+}
+
+// Keep the extractor's arguments (the name on the wire, last_wins) and types, and add the name
+// of the service argument for error messages.
+priv fn redirect(s: std.meta.Schema, mut b: std.meta.Builder, call: std.meta.Expr, helper: str, param: str) fails { std.meta.Refused } {
+    let .Call { type_args, args, .. } = b.exprs[call.id] else { fail unknown_layout(param) }
+    let types = type_args.clone()
+    let params = args.clone()
+    if !param.is_empty() { params.push(std.meta.read_arg(std.meta.str_lit(mut b, param))) }
+    b.exprs[call.id] = .Call {
+        callee: std.meta.declared_use(s, "shape.http.internal.$helper")?,
+        type_args: types, args: params, member: "", has_member: false,
+    }
+}
+
+// `api_qp`, the parsed query string that every query extractor of a route reads.
+priv fn query_parser(b: std.meta.Builder, route: Route, extractor: std.meta.Expr) -> std.meta.Expr fails { std.meta.Refused } {
+    if b.exprs[extractor.id] is .Call { args, .. } {
+        if !args.is_empty() && b.exprs[args[0].value.id] is .Local { name } {
+            return local_value(b, route, name)?
+        }
+    }
+    fail unknown_layout("")
+}
+
+priv fn check_call(
+    s: std.meta.Schema, mut b: std.meta.Builder, arg: std.meta.Expr, param: std.meta.ParamSig,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let .Local { name } = b.exprs[arg.id] else { fail unknown_layout(param.name) }
+    let value = std.meta.local(mut b, name.clone())
+    let label = std.meta.str_lit(mut b, param.name)
+    let call = std.meta.push_expr(mut b, .Call {
+        callee: std.meta.declared_use(s, "shape.http.check")?,
+        type_args: [param.ty], has_member: false, member: "",
+        args: [std.meta.read_arg(value), std.meta.read_arg(label)],
+    })
+    std.meta.push_expr(mut b, .Propagate { value: call })
+}
+
+// Check after the last input is read, so that an unreadable input is reported before any broken
+// rule. A mount then takes its child out of the route table, and must put it back.
+priv fn insert_checks(
+    mut b: std.meta.Builder, route: Route, args: Vec<std.meta.CallArg>, found: Vec<Extraction>, move checks: Vec<std.meta.Expr>,
+) fails { std.meta.Refused } {
+    let last: u64 = 0
+    for i in 0..args.len() {
+        if found[i].source == .Mount { continue }
+        if b.exprs[args[i].value.id] is .Local { name } {
+            let at = route.names.lookup(name) ?? fail unknown_layout(name)
+            if at > last { last = at }
+        }
+    }
+    let at = route.lets[last].id
+    let node = b.exprs[at].clone()
+    let .Let { ty, value, name, body } = node else { fail unknown_layout("") }
+    b.exprs[at] = .Let { ty, value, name: name.clone(), body: std.meta.block_tail(mut b, checks, body) }
+}
+
+// --- Emitting ---
+
+priv struct Emitter {
+    priv service: str
+    priv routes_ty: std.meta.Ty
+    // The statements of `push_inputs` and of `use_route_checks`.
+    priv table: Vec<std.meta.Expr> = []
+    priv route_checks: Vec<std.meta.Expr> = []
+    priv items: Vec<std.meta.Item>
+}
+
+priv fn call_helper(
+    s: std.meta.Schema, mut b: std.meta.Builder, helper: str, move types: Vec<std.meta.Ty>, move args: Vec<std.meta.CallArg>,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let callee = std.meta.declared_use(s, "shape.http.internal.$helper")?
+    std.meta.push_expr(mut b, .Call { callee, type_args: types, has_member: false, member: "", args })
+}
+
+// A statement `helper<types>(mut out, args..)` of the generated `push_inputs`.
+priv fn table_call(
+    s: std.meta.Schema, mut e: Emitter, mut b: std.meta.Builder, helper: str, move types: Vec<std.meta.Ty>, args: Vec<std.meta.Expr>, fallible: bool,
+) fails { std.meta.Refused } {
+    let all: Vec<std.meta.CallArg> = [std.meta.inout_arg(std.meta.param(mut b, 0))]
+    for a in args { all.push(std.meta.read_arg(a)) }
+    let call = call_helper(s, mut b, helper, move types, move all)?
+    e.table.push(if fallible { std.meta.push_expr(mut b, .Propagate { value: call }) } else { call })
+}
+
+// HTTP's own names and defaults for the fields of a query struct or a form, as two lists.
+// Adds an enum check for each field that may need one.
+priv fn group_fields(
+    s: std.meta.Schema, mut b: std.meta.Builder, param: std.meta.ParamSig, mut enum_checks: Vec<std.meta.Expr>,
+) -> (std.meta.Expr, std.meta.Expr) fails { std.meta.Refused } {
+    let .Named { def, .. } = std.meta.ty_node(s, param.ty) else { fail refusal(param.name, "expected a struct") }
+    let .Struct { fields, .. } = std.meta.def_info(s, def).shape else { fail refusal(param.name, "expected a struct") }
+    let required: Vec<std.meta.ListItem> = []
+    let names: Vec<std.meta.ListItem> = []
+    for f in fields {
+        let key = std.meta.attr_str(f.attrs, "name", f.name)?
+        let no_default = (f.default is .Required) && std.meta.instance_item(s, f.ty, "std.Option").is_none()
+        required.push(.Value { expr: std.meta.bool_lit(mut b, no_default) })
+        names.push(.Value { expr: std.meta.str_lit(mut b, key) })
+        add_enum_check(s, mut b, f.ty, mut enum_checks)?
+    }
+    let flags = std.meta.push_expr(mut b, .List { items: required, clause: .None })
+    let keys = std.meta.push_expr(mut b, .List { items: names, clause: .None })
+    (flags, keys)
+}
+
+priv fn add_enum_check(
+    s: std.meta.Schema, mut b: std.meta.Builder, ty: std.meta.Ty, mut enum_checks: Vec<std.meta.Expr>,
+) fails { std.meta.Refused } {
+    // The type that one text value is read as.
+    let single = std.meta.instance_item(s, ty, "std.Option") ?? std.meta.instance_item(s, ty, "std.Vec") ?? ty
+    if may_hold_enum(s, single) { enum_checks.push(call_helper(s, mut b, "require_same_names", [single], [])?) }
+}
+
+// True unless the type is known to hold no enum. The compile-time check then looks closer.
+priv fn may_hold_enum(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    let cursor = ty
+    for _i in 0..8 {
+        let .Named { def, .. } = std.meta.ty_node(s, cursor) else { return false }
+        let .Struct { fields, .. } = std.meta.def_info(s, def).shape else { return true }
+        // Only a type with one field is a wrapper. Two fields are a third-party value.
+        if fields.len() != 1 { return false }
+        cursor = fields[0].ty
+    }
+    true
+}
+
+priv fn validate_operation(
+    s: std.meta.Schema, mut e: Emitter, mut b: std.meta.Builder, op: std.meta.OpSig, route: Route, skip_def: std.meta.Def,
+) fails { std.meta.Refused } {
+    let skipped = skipped_names(op, skip_def)?
+    let .Call { args, .. } = b.exprs[route.call.id] else { fail unknown_layout(op.sig.name) }
+    let args = args.clone()
+    if args.len() != op.sig.params.len() { fail unknown_layout(op.sig.name) }
+    let found: Vec<Extraction> = []
+    let mounted: Option<u64> = .None
+    for i in 0..args.len() {
+        let x = extraction(s, b, route, args[i].value, op.sig.params[i].name)?
+        if x.source == .Mount { mounted = .Some(i) }
+        found.push(x)
+    }
+    let op_name = std.meta.str_lit(mut b, op.sig.name)
+    if mounted.is_none() { table_call(s, mut e, mut b, "begin_route", [], [op_name], false)? }
+
+    let checks: Vec<std.meta.Expr> = []
+    let enum_checks: Vec<std.meta.Expr> = []
+    let option_checks: Vec<std.meta.Expr> = []
+    let description_checks: Vec<std.meta.Expr> = []
+    let parser: Option<std.meta.Expr> = .None
+    let blood_reads_query = false
+    for i in 0..args.len() {
+        let param = op.sig.params[i]
+        let skip = skipped.contains(param.name)
+        let source = found[i].source
+        let name = std.meta.str_lit(mut b, param.name)
+        if source == .Mount { continue }
+        if source == .Raw {
+            if skip { fail refusal(param.name, "a raw body or request is never validated, so there is nothing to skip") }
+            continue
+        }
+        let in_query = source == .Query || source == .QueryGroup
+        if skip {
+            if in_query { blood_reads_query = true }
+            if mounted.is_some() { table_call(s, mut e, mut b, "skipped_mount_input", [], [name], false)? }
+            continue
+        }
+        if in_query { parser = .Some(query_parser(b, route, found[i].call)?) }
+        redirect(s, mut b, found[i].call, found[i].helper, if found[i].helper == "path" { "" } else { param.name })?
+        checks.push(check_call(s, mut b, args[i].value, param)?)
+        if source == .Group || source == .QueryGroup {
+            let (required, keys) = group_fields(s, mut b, param, mut enum_checks)?
+            table_call(s, mut e, mut b, "route_group", [param.ty], [name, required, keys], true)?
+            description_checks.push(call_helper(s, mut b, "require_description", [param.ty], [])?)
+            option_checks.push(call_helper(s, mut b, "require_no_json_only_options", [param.ty], [])?)
+            checks.push(std.meta.push_expr(mut b, .Call {
+                callee: std.meta.declared_use(s, "shape.http.internal.InputTable")?,
+                type_args: [e.routes_ty], has_member: true, member: "use_route_checks", args: [],
+            }))
+        } else {
+            let helper = if mounted.is_some() { "mount_input" } else { "route_input" }
+            table_call(s, mut e, mut b, helper, [param.ty], [name], true)?
+            if found[i].helper != "body" { add_enum_check(s, mut b, param.ty, mut enum_checks)? }
+        }
+    }
+    // `openapi` uses the first constant, and the routes use the others.
+    // The last one describes the model, which runs its defaults, so it has to name that cause too.
+    if emit_build_check(s, mut e, mut b, op.sig.name, "enum_names_must_be_the_same_in_http_and_openapi", move enum_checks)? is .Some(use_it) {
+        e.table.push(use_it)
+    }
+    if emit_build_check(s, mut e, mut b, op.sig.name, "queries_and_forms_must_have_a_valid_description", move description_checks)? is .Some(use_it) {
+        e.route_checks.push(use_it)
+    }
+    if emit_build_check(s, mut e, mut b, op.sig.name, "no_crashing_default_alias_or_deny_unknown_fields_in_queries_and_forms", move option_checks)? is .Some(use_it) {
+        e.route_checks.push(use_it)
+    }
+    if !checks.is_empty() { insert_checks(mut b, route, args, found, move checks)? }
+    // The query string is read once for the whole route. Its error belongs to Blood if any
+    // skipped argument reads from it.
+    if parser is .Some(call) && !blood_reads_query { redirect(s, mut b, call, "query_pairs", "")? }
+
+    if mounted is .Some(at) {
+        let .Call { type_args, .. } = b.exprs[found[at].call.id] else { fail unknown_layout(op.sig.name) }
+        let child = type_args.clone()
+        let added = std.meta.u64_lit(mut b, args.len() - 1)
+        let off = skipped.contains(op.sig.params[at].name)
+        table_call(s, mut e, mut b, if off { "skipped_mount" } else { "mount" }, child, [op_name, added], !off)?
+    }
+}
+
+// Emits a constant that runs `checks`, and returns the statement that uses it. A constant is
+// evaluated when the program is built, and only if something uses it. Its name is the only part of
+// the diagnostic that we control. Blood wants every declared output, so it exists without checks too.
+priv fn emit_build_check(
+    s: std.meta.Schema, mut e: Emitter, mut b: std.meta.Builder, op: str, rule: str, move checks: Vec<std.meta.Expr>,
+) -> Option<std.meta.Expr> fails { std.meta.Refused } {
+    let ok = std.meta.bool_lit(mut b, true)
+    let unused = checks.is_empty()
+    let value = if unused { ok } else { std.meta.block_tail(mut b, checks, ok) }
+    let constant = std.meta.push_expr(mut b, .Def { target: std.meta.emitted_def(e.items.len()) })
+    e.items.push(.Const { name: "${e.service}_${op}_$rule", ty: std.meta.push_ty(mut b, .Bool), value })
+    if unused { .None } else { .Some(call_helper(s, mut b, "build_checked", [], [std.meta.read_arg(constant)])?) }
+}
+
+priv fn add_validation(
+    s: std.meta.Schema, mut b: std.meta.Builder, move items: Vec<std.meta.Item>,
+) -> Vec<std.meta.Item> fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let .Service { ops, attrs, .. } = info.shape else { fail refusal("", "@derive(shape.http.Api) requires a service") }
+    let skip_def = std.meta.declared_use(s, "shape.http.skip")?
+    for attr in attrs {
+        if attr.by.id == skip_def.id { fail refusal("", "put @shape.http.skip(...) on an operation") }
+    }
+    let handle: Option<std.meta.Expr> = .None
+    let contract: Option<u64> = .None
+    let routes_ty: Option<std.meta.Ty> = .None
+    for i in 0..items.len() {
+        match items[i] {
+            .Fn { name, body, .. } => {
+                if name == "${info.name}.Http.handle" { handle = .Some(body) }
+                if name == "${info.name}.Http.contract" { contract = .Some(i) }
+            }
+            .Impl { self_type, .. } => { routes_ty = .Some(self_type) }
+            _ => {}
+        }
+    }
+    let handle = handle ?? fail unknown_layout("")
+    let contract = contract ?? fail unknown_layout("")
+    let routes_ty = routes_ty ?? fail unknown_layout("")
+
+    let routes = find_routes(s, b, handle)?
+    let e = Emitter { service: info.name.clone(), routes_ty, items }
+    for op in ops {
+        let .Some(route) = routes.remove(op.sig.name) else { fail unknown_layout(op.sig.name) }
+        validate_operation(s, mut e, mut b, op, route, skip_def)?
+    }
+    if !routes.is_empty() { fail unknown_layout("") }
+
+    let table = std.meta.block_stmts(mut b, e.table)
+    let route_checks = std.meta.block_stmts(mut b, e.route_checks)
+    e.items.push(.Impl {
+        trait_def: std.meta.declared_use(s, "shape.http.internal.InputTable")?,
+        self_type: routes_ty,
+        fns: [
+            std.meta.ImplFn { name: "push_inputs", overflow: .Default, body: table },
+            std.meta.ImplFn { name: "use_route_checks", overflow: .Default, body: route_checks },
+        ],
+    })
+    let described = std.meta.push_expr(mut b, .Call {
+        callee: std.meta.emitted_def(contract), type_args: [], has_member: false, member: "", args: [],
+    })
+    let document = call_helper(s, mut b, "openapi", [routes_ty], [std.meta.read_arg(described)])?
+    let value_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "std.json.Value")?)
+    e.items.push(.Fn {
+        name: "${info.name}.Http.openapi",
+        params: [],
+        return_type: value_ty,
+        needs: [],
+        overflow: .Default,
+        body: std.meta.push_expr(mut b, .Propagate { value: document }),
+    })
+    e.items
+}
+
+// --- The answer to an invalid input ---
+
+/// The JSON body of a `422`: an input could not be read or breaks a rule.
+/// `parameter` is the name of the handler's argument. Paths are relative to that argument.
+@derive(std.Json)
+pub struct ValidationError {
+    pub parameter: str
+    pub issues: Vec<shape.Issue>
+    pub truncated: bool
+}
+
+pub fn shape.http.internal.invalid(parameter: str, move err: shape.Error) -> http.Answered {
+    let detail = ValidationError {
+        parameter: parameter.clone(),
+        issues: err.issues,
+        truncated: err.truncated,
+    }
+    http.Answered { answer: http.Response.json(422, detail) }
+}
+
+/// Check a value that you decoded yourself, for example in a handwritten service layer.
+/// Services with `@derive(shape.http.Api)` do this for every input.
+pub fn check<T: shape.Validate>(value: T, parameter: str) fails { http.Answered } {
+    if (try shape.validate_with(value, shape.Limits.default())) is .Err(err) {
+        fail shape.http.internal.invalid(parameter, move err)
+    }
+}

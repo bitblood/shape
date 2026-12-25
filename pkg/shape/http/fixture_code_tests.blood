@@ -1,0 +1,43 @@
+namespace shape_fixture_code
+
+// A third-party package as its author would write it, with support for query parameters. It is
+// in a test file so that it does not ship with the adapter.
+
+@derive(Copy)
+pub struct CodeOptions {
+    pub min_len: u64 = 4
+    pub require_digit: bool = false
+}
+
+@deriver(shape.derive_options, attrs: CodeOptions, uses: [CodeOptions, CodeStr])
+pub trait Code {
+    fn options(slot: u64) -> CodeOptions
+}
+
+@derive(shape.CustomValue, Eq)
+pub struct CodeStr {
+    pub value: str
+    pub link: shape.Link<CodeRules<bool>> = shape.Link {}
+}
+
+@derive(Copy)
+pub struct CodeRules<M> {}
+
+impl<M: Code> shape.FieldRules<str> for CodeRules<M> {
+    fn check(slot: u64, value: str, mut ctx: shape.Context) {
+        let rules = Code.options<M>(slot)
+        if value.len() < rules.min_len { ctx.record(.MinLen, "Use at least ${rules.min_len} characters") }
+        if rules.require_digit {
+            let found = for c in value.chars() { if c >= '0' && c <= '9' { break true } } else { false }
+            if !found { ctx.record(.Custom, "Add a digit") }
+        }
+    }
+    fn constraints(slot: u64) -> shape.Constraints {
+        shape.Constraints { min_len: .Some(Code.options<M>(slot).min_len) }
+    }
+}
+
+impl http.ParamValue for CodeStr {
+    fn from_param(value: str) -> Self fails { http.ParamError } { CodeStr { value: value.clone() } }
+    fn write_param(value: Self, mut out: str) { out.push(value.value) }
+}
