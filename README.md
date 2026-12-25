@@ -1,3 +1,5 @@
+![Shape — Schemas & validation for Blood](assets/banner.jpg)
+
 # Shape
 
 Check your data in Blood. Write your rules on a struct, and Shape tells you what is wrong with a value. If you know Pydantic, you know the idea.
