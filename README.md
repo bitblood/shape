@@ -27,6 +27,16 @@ Run this in your app's folder:
 blood pkg add github:bitblood/shape@v0.1.0 --path pkg/shape
 ```
 
+### Use it with a coding agent
+
+Claude Code, Codex, Cursor and others can learn Shape from [our skill](skills/shape/SKILL.md). Run this in your project:
+
+```sh
+npx skills add bitblood/shape --skill shape
+```
+
+Then ask, for example: "Check the sign-up form with shape."
+
 ## First example
 
 ```blood
