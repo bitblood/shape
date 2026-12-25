@@ -11,10 +11,14 @@ Read the request, then the whole diff: `git diff HEAD` plus untracked files for 
 2. **Is it correct?** Check unchecked indexes, narrowing conversions, silent `??` fallbacks, missed cleanup and untrusted input without limits.
 3. **Do the tests prove it?** Each new behavior needs a test that would fail without it. Look for removed or weakened tests.
 4. **Does it follow `AGENTS.md`?** Check function and file length, tests beside the code, and changes to lint rules, workflows or tool versions nobody asked for.
-5. **Does it need more access?** Question every new dependency and permission in `package.blood`, and read the `package.lock` diff.
+5. **Does it need more access?** Question every new dependency and permission in `package.blood`, and read the `package.lock` diff. If either changed, follow [bb-security](../bb-security/SKILL.md).
 
 Run `mise run gate` and `bandage audit --base BASE`. Confirm a finding with `blood show --callers SYMBOL` before removing code.
 
 Report problems by impact, each with file, line, the input that triggers it and the result. If you find none, say what you could not check. When asked only for a review, change nothing.
 
-For a PR description, give the reason, a before/after example, the checks you ran and who is affected. The PR title becomes the release note, so write it for users.
+## Write the PR
+
+- **Title:** what changes, in a few words. "Add CSV export", not "refactor writer".
+- **Description:** the reason, a before/after example, the checks you ran and who is affected.
+- **Breaking change:** start the title with `Breaking:` and show the old and the new use, so it is not missed in the next release.
