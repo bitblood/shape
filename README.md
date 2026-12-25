@@ -113,6 +113,8 @@ assert std.json.encode(user) == r#"{"name":"Ada","age":36}"#
 
 `shape.http` checks requests before they reach your code. Bad requests get a `422` with the same issues as above.
 
+It works with Blood's own `http` package. Keep your `@http.get`, `@http.post` and other annotations, and replace `@derive(http.Api)` with `@derive(shape.http.Api)`.
+
 ```blood
 @derive(shape.http.Api)
 pub service Users {
@@ -231,6 +233,8 @@ pub service Drafts {
 ## MCP
 
 `shape.mcp` turns a service into tools for AI models such as Claude. The model sees your rules and `///` comments, and Shape checks what it sends.
+
+It is built on Blood's own `mcp` package, which handles the MCP messages. Use that package directly for resources and prompts.
 
 ```blood
 namespace example
