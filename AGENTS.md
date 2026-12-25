@@ -28,9 +28,13 @@ Read the file if your tool does not load skills by itself.
 | --- | --- |
 | Write Blood | `.agents/skills/blood/SKILL.md` |
 | Brainstorm, write a spec, split work | `.agents/skills/bb-plan/SKILL.md` |
+| Design an API, split packages, refactor | `.agents/skills/bb-architecture/SKILL.md` |
 | Build a feature or fix a known bug | `.agents/skills/bb-implement/SKILL.md` |
 | Find an unknown cause | `.agents/skills/bb-debug/SKILL.md` |
+| Dependencies, permissions, untrusted input, secrets | `.agents/skills/bb-security/SKILL.md` |
+| Write a README or examples | `.agents/skills/bb-readme/SKILL.md` |
 | Review a change, write a PR | `.agents/skills/bb-review/SKILL.md` |
+| Prepare a release | `.agents/skills/bb-release/SKILL.md` |
 
 ## Code rules
 
@@ -47,9 +51,14 @@ Read the file if your tool does not load skills by itself.
 - Loosen `bandage.toml` or `blood-lint.json`, silence a finding, or change the gate or workflows.
 - Change tool versions or add a dependency.
 - Skip the pre-commit hook with `--no-verify`.
-- Commit, push, label the release PR, tag or publish.
+- Commit, push, add or merge a file in `releases/`, tag or publish.
 - Put secrets in code, tests or logs.
 - Say something works when you did not run it.
+
+## Maintain
+
+- **Release:** merging `releases/v1.2.0.md` publishes v1.2.0 with that text. Other merges publish nothing.
+- **Update the shared files:** commit your work, then run `uvx copier update --defaults`. It never touches your code, README, `package.blood`, `mise.toml`, `bandage.toml` or `blood-lint.json`.
 
 ## Project notes
 
