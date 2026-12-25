@@ -1,0 +1,265 @@
+namespace shape_mcp_test
+
+@derive(shape.Schema)
+pub struct NewUser {
+    /// The full name.
+    @shape.Str(min_len: 2)
+    pub name: str
+    @shape.Number(min: 18)
+    pub age: u8
+}
+
+@derive(shape.Schema, Copy)
+pub struct Lookup { pub id: u64 }
+
+@derive(shape.Schema)
+pub struct Found { pub id: u64, pub name: str }
+
+@derive(shape.mcp.Tools)
+pub service Users {
+    /// Create a user.
+    fn create_user(user: NewUser) -> str
+
+    /// Find a user by id.
+    @shape.mcp.tool(title: "Find user", read_only: true, destructive: false)
+    fn find_user(move lookup: Lookup) -> Found fails { shape.mcp.ToolError }
+
+    fn count() -> u64
+    fn reset()
+    fn picture() -> mcp.Tool.Result
+}
+
+pub layer Live: Users {
+    fn create_user(user: NewUser) -> str { "Welcome, ${user.name}" }
+    fn find_user(move lookup: Lookup) -> Found fails { shape.mcp.ToolError } {
+        if lookup.id != 1 { fail shape.mcp.ToolError { message: "No user has this id" } }
+        Found { id: 1, name: "Ada" }
+    }
+    fn count() -> u64 { 3 }
+    fn reset() {}
+    fn picture() -> mcp.Tool.Result { mcp.Tool.Result.error("no picture") }
+}
+
+priv fn text_of(result: mcp.Tool.Result) -> str {
+    if result.content.len() == 0 { return "" }
+    if result.content[0] is .Text(text) { text.clone() } else { "not text" }
+}
+
+test "a tool list has names, descriptions, hints and the rules of each input" {
+    provide { Live, Users.Mcp.App } {
+        let tools = shape.mcp.App.tools()?
+        assert tools.len() == 5
+        assert tools[0].name == "create_user" && tools[0].description == .Some("Create a user.")
+        assert tools[0].annotations.is_none()
+        let schema = std.json.Value.parse(tools[0].input_schema.as_str())?
+        let name = schema.get("properties")?.get("name")?
+        assert name.get("minLength")?.as_u64() == .Some(2)
+        assert name.get("description")?.as_str() == .Some("The full name.")
+        assert tools[1].title == .Some("Find user")
+        let .Some(hints) = tools[1].annotations else { assert(false); return }
+        assert hints.read_only_hint == .Some(true) && hints.destructive_hint == .Some(false)
+        assert tools[2].description.is_none()
+        assert tools[2].input_schema == mcp.Schema.empty_object()
+    }
+}
+
+test "a tool runs only with valid input, and the answer names every problem" {
+    provide { Live, Users.Mcp.App } {
+        let good = shape.mcp.App.call("create_user", r#"{"name":"Ada","age":36}"#)
+        assert !good.is_error() && text_of(good) == "Welcome, Ada"
+        let bad = shape.mcp.App.call("create_user", r#"{"name":"A","age":3}"#)
+        assert bad.is_error()
+        assert text_of(bad).contains(r#""path":"/name""#) && text_of(bad).contains(r#""path":"/age""#)
+        for raw in ["{}", "[]", "oops", r#"{"name":"Ada","age":"36"}"#] {
+            assert shape.mcp.App.call("create_user", raw).is_error()
+        }
+    }
+}
+
+test "the return type decides the answer" {
+    provide { Live, Users.Mcp.App } {
+        let found = shape.mcp.App.call("find_user", r#"{"id":1}"#)
+        assert text_of(found) == r#"{"id":1,"name":"Ada"}"#
+        let .Some(object) = found.structured else { assert(false); return }
+        assert object.as_str() == r#"{"id":1,"name":"Ada"}"#
+        let missing = shape.mcp.App.call("find_user", r#"{"id":2}"#)
+        assert missing.is_error() && text_of(missing) == "No user has this id"
+        let count = shape.mcp.App.call("count", "{}")
+        assert text_of(count) == "3" && count.structured.is_none()
+        let reset = shape.mcp.App.call("reset", "{}")
+        assert !reset.is_error() && reset.content.len() == 0
+        assert text_of(shape.mcp.App.call("picture", "{}")) == "no picture"
+        let unknown = shape.mcp.App.call("nope", "{}")
+        assert unknown.is_error() && text_of(unknown) == "unknown tool: nope"
+    }
+}
+
+test "serve answers MCP messages on stdin until it closes" {
+    provide { std.sys.Stdio.Capture, Live, Users.Mcp.App } {
+        for line in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"c","version":"1"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_user","arguments":{"name":"Ada","age":36}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"create_user","arguments":{"name":"A","age":36}}}"#,
+        ] { std.sys.Stdio.Capture.feed_text("$line\n") }
+        shape.mcp.serve("users", "1.0.0")?
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        let lines = text.lines()
+        assert lines.len() == 4
+        assert lines[0].contains(r#""name":"users""#)
+        assert lines[1].contains("create_user") && lines[1].contains("minLength")
+        assert lines[2].contains("Welcome, Ada") && !lines[2].contains(r#""isError":true"#)
+        assert lines[3].contains("/name") && lines[3].contains(r#""isError":true"#)
+    }
+}
+
+/// Plain text in JSON.
+@derive(shape.Schema)
+@shape.Schema(transparent)
+pub struct Name { pub value: str }
+
+layer Twice: shape.mcp.App {
+    fn tools() -> Vec<mcp.Tool> {
+        [mcp.Tool.new("same", "", mcp.Schema.empty_object()), mcp.Tool.new("same", "", mcp.Schema.empty_object())]
+    }
+    fn call(_name: str, _arguments: str) -> mcp.Tool.Result { mcp.Tool.Result.text("") }
+}
+
+test "serve says why it cannot start" {
+    provide { std.sys.Stdio.Capture, Twice } {
+        let message = try { shape.mcp.serve("twice", "1")?; "" } catch { shape.mcp.ServeError { message } => message }
+        assert message == "duplicate tool: same"
+    }
+}
+
+// --- Several arguments ---
+
+@derive(shape.Schema)
+pub struct Edit {
+    @shape.Str(min_len: 2)
+    pub name: str
+}
+
+/// A folder can hold folders.
+@derive(shape.Schema)
+pub struct Folder { pub name: str, pub inside: Vec<Folder> = [] }
+
+@derive(shape.mcp.Tools)
+pub service Editor {
+    fn edit(id: u64, move edit: Edit, note: Option<str>) -> str
+    fn greet(name: Name) -> str
+    fn total(numbers: Vec<u8>) -> u64
+    fn move_folder(from: Folder, to: Folder) -> str
+}
+
+pub layer EditorLive: Editor {
+    fn edit(id: u64, move edit: Edit, note: Option<str>) -> str { "$id ${edit.name} ${note ?? "-"}" }
+    fn greet(name: Name) -> str { "Hello, ${name.value}" }
+    fn total(numbers: Vec<u8>) -> u64 { numbers.len() }
+    fn move_folder(from: Folder, to: Folder) -> str { "${from.inside[0].name} to ${to.name}" }
+}
+
+test "arguments that are not one struct go by their names" {
+    provide { EditorLive, Editor.Mcp.App } {
+        let run = shape.mcp.App.call("edit", r#"{"id":7,"edit":{"name":"Ada"},"note":"hi"}"#)
+        assert text_of(run) == "7 Ada hi"
+        assert text_of(shape.mcp.App.call("edit", r#"{"id":7,"edit":{"name":"Ada"}}"#)) == "7 Ada -"
+        assert text_of(shape.mcp.App.call("greet", r#"{"name":"Ada"}"#)) == "Hello, Ada"
+        assert text_of(shape.mcp.App.call("total", r#"{"numbers":[1,2]}"#)) == "2"
+        assert text_of(shape.mcp.App.call("move_folder", r#"{"from":{"name":"a","inside":[{"name":"b"}]},"to":{"name":"c"}}"#)) == "b to c"
+    }
+}
+
+test "a problem in an argument has a path that starts with its name" {
+    provide { EditorLive, Editor.Mcp.App } {
+        for (raw, part) in [
+            (r#"{"id":7,"edit":{"name":"A"}}"#, r#""path":"/edit/name","code":"min_len""#),
+            (r#"{"id":"7","edit":{"name":"Ada"}}"#, r#""path":"/id","code":"decode""#),
+            (r#"{"edit":{"name":"Ada"}}"#, r#""path":"/id","code":"missing""#),
+            (r#"{"id":null,"edit":{"name":"Ada"}}"#, r#""path":"/id","code":"decode""#),
+            ("[]", r#""path":"","code":"decode""#),
+            ("oops", r#""path":"","code":"decode""#),
+        ] {
+            let result = shape.mcp.App.call("edit", raw)
+            assert result.is_error()
+            assert text_of(result).contains(part)
+        }
+    }
+}
+
+test "the schema of several arguments accepts what the tool accepts" {
+    provide { EditorLive, Editor.Mcp.App } {
+        let tools = shape.mcp.App.tools()?
+        let edit = shape.Description.from_json_schema(tools[0].input_schema.as_str())?
+        assert edit.is_valid_json(r#"{"id":7,"edit":{"name":"Ada"}}"#)
+        assert edit.is_valid_json(r#"{"id":7,"edit":{"name":"Ada"},"note":null}"#)
+        assert !edit.is_valid_json(r#"{"edit":{"name":"Ada"}}"#)
+        assert !edit.is_valid_json(r#"{"id":7,"edit":{"name":"A"}}"#)
+        let greet = shape.Description.from_json_schema(tools[1].input_schema.as_str())?
+        assert greet.is_valid_json(r#"{"name":"Ada"}"#) && !greet.is_valid_json(r#""Ada""#)
+        let folders = shape.Description.from_json_schema(tools[3].input_schema.as_str())?
+        assert folders.is_valid_json(r#"{"from":{"name":"a","inside":[{"name":"b"}]},"to":{"name":"c"}}"#)
+        assert !folders.is_valid_json(r#"{"from":{"name":"a","inside":[{"name":1}]},"to":{"name":"c"}}"#)
+    }
+}
+
+// --- Your own errors ---
+
+@derive(Copy)
+pub struct Locked {}
+impl shape.mcp.Message for Locked { fn message(_e: Self) -> str { "The user is locked" } }
+
+pub enum Problem { NotFound, Taken { name: str }, Limit(u64) }
+impl shape.mcp.Message for Problem {
+    fn message(e: Self) -> str {
+        match e {
+            .NotFound => "Not found",
+            .Taken { name } => "$name is taken",
+            .Limit(n) => "At most $n users",
+        }
+    }
+}
+
+@derive(shape.mcp.Tools)
+pub service Failing {
+    fn one(id: u64) -> str fails { Problem }
+    fn many(id: u64) -> str fails { Problem, shape.mcp.ToolError, Locked }
+    fn plain() fails { Locked }
+}
+
+priv fn fail_with(id: u64) -> str fails { Problem } {
+    if id == 0 { fail .NotFound }
+    if id == 1 { fail .Taken { name: "Ada" } }
+    if id == 2 { fail .Limit(5) }
+    "fine"
+}
+
+pub layer FailingLive: Failing {
+    fn one(id: u64) -> str fails { Problem } { fail_with(id)? }
+    fn many(id: u64) -> str fails { Problem, shape.mcp.ToolError, Locked } {
+        if id == 3 { fail shape.mcp.ToolError { message: "Tool says no" } }
+        if id == 4 { fail Locked {} }
+        fail_with(id)?
+    }
+    fn plain() fails { Locked } { fail Locked {} }
+}
+
+test "a tool can fail with any error that has a message" {
+    provide { FailingLive, Failing.Mcp.App } {
+        let messages = ["Not found", "Ada is taken", "At most 5 users", "Tool says no", "The user is locked"]
+        for i in 0..messages.len() {
+            let many = shape.mcp.App.call("many", "{\"id\":$i}")
+            assert many.is_error() && text_of(many) == messages[i]
+            if i > 2 { continue }
+            let one = shape.mcp.App.call("one", "{\"id\":$i}")
+            assert one.is_error() && text_of(one) == messages[i]
+        }
+        for tool in ["one", "many"] {
+            let good = shape.mcp.App.call(tool, r#"{"id":9}"#)
+            assert !good.is_error() && text_of(good) == "fine"
+            assert text_of(shape.mcp.App.call(tool, "{}")).contains("missing")
+        }
+        assert text_of(shape.mcp.App.call("plain", "{}")) == "The user is locked"
+    }
+}

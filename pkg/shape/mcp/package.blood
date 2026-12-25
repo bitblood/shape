@@ -1,0 +1,8 @@
+Package {
+    name: "shape.mcp"
+    deps: [
+        Dep { name: "shape" }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+}

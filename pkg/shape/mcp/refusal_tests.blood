@@ -1,0 +1,67 @@
+namespace shape.mcp
+
+// Services that must not compile. A test cannot contain one, so these run the deriver on a
+// hand-made schema.
+
+priv const USES: [str; 21] = [
+    "shape.mcp.tool", "shape.mcp.App", "shape.mcp.ToolError", "mcp.Tool.Result", "std.json.Value",
+    "shape.mcp.internal.describe", "shape.mcp.internal.describe_all", "shape.mcp.internal.describe_empty",
+    "shape.mcp.internal.argument_type", "shape.mcp.internal.arguments", "shape.mcp.internal.argument",
+    "shape.mcp.internal.with_title",
+    "shape.mcp.internal.with_read_only", "shape.mcp.internal.with_destructive", "shape.mcp.internal.input",
+    "shape.mcp.internal.done", "shape.mcp.internal.text", "shape.mcp.internal.json", "shape.mcp.internal.failed",
+    "shape.mcp.internal.unknown", "http.headers",
+]
+
+priv fn define(path: str, move shape: std.meta.DefShape) -> std.meta.DefInfo {
+    std.meta.DefInfo { name: "Api", path: path.clone(), has_origin: true, generic_path: "", type_args: [], shape }
+}
+
+// Type 0 is text, type 1 is a struct.
+priv fn param(name: str, ty: u64, convention: std.meta.Convention = .Read) -> std.meta.ParamSig {
+    std.meta.ParamSig { name: name.clone(), ty: std.meta.Ty { id: ty }, convention, attrs: [], refined: .None }
+}
+
+// What the deriver says about a service with the operation `op(params) -> str`.
+priv fn verdict(params: Vec<std.meta.ParamSig>, options: Vec<std.meta.AttrArg>, by: str = "shape.mcp.tool") -> str {
+    let defs: Vec<std.meta.DefInfo> = [define("example.Api", .Other)]
+    let uses: Vec<std.meta.Def> = []
+    for path in USES {
+        uses.push(std.meta.Def { id: defs.len() })
+        defs.push(define(path, .Other))
+    }
+    let input = std.meta.Def { id: defs.len() }
+    defs.push(define("example.Input", .Struct { linear: false, fields: [] }))
+    let used = for i in 0..defs.len() { if defs[i].path == by { break std.meta.Def { id: i } } } else { uses[0] }
+    let sig = std.meta.FnSig { name: "op", params: params.clone(), return_type: std.meta.Ty { id: 0 }, fails: [], needs: [] }
+    let attrs: Vec<std.meta.Attr> = [std.meta.Attr { by: used, args: options.clone() }]
+    defs[0].shape = .Service { ops: [std.meta.OpSig { sig, suspends: false, attrs, doc: "" }], mounts: [], attrs: [], doc: "" }
+    let target = std.meta.Def { id: 0 }
+    let s = std.meta.Schema { target, trait_def: target, defs, uses, types: [.Str, .Named { def: input, args: [] }], implemented: [] }
+    if derive_tools(s) is .Refuse { field, reason } { "$field: $reason" } else { "ok" }
+}
+
+test "a tool takes any arguments that a model can write" {
+    assert verdict([], []) == "ok"
+    assert verdict([param("input", 1)], []) == "ok"
+    assert verdict([param("input", 1, .Move)], []) == "ok"
+    assert verdict([param("input", 1, .Inout)], []) == "input: a tool cannot take a `mut` argument"
+    assert verdict([param("name", 0)], []) == "ok"
+    assert verdict([param("a", 1), param("b", 0)], []) == "ok"
+    assert verdict([param("name", 0)], [], "http.headers")
+        == "op: a tool cannot take headers, cookies or a raw body, because an AI model writes its arguments"
+}
+
+priv fn arg(key: str, move value: std.meta.AttrValue) -> std.meta.AttrArg { std.meta.AttrArg { key: key.clone(), value } }
+
+test "tool options have fixed names and types" {
+    assert verdict([], [arg("title", .Str { value: "T" }), arg("read_only", .Bool { value: true }), arg("destructive", .Bool { value: false })]) == "ok"
+    let wrong = "@shape.mcp.tool takes `title` with a text, and `read_only` and `destructive` with true or false"
+    assert verdict([], [arg("titel", .Str { value: "T" })]) == "titel: $wrong"
+    assert verdict([], [arg("title", .Str { value: "" })]) == "title: $wrong"
+    assert verdict([], [arg("title", .Bool { value: true })]) == "title: $wrong"
+    assert verdict([], [arg("read_only", .Str { value: "yes" })]) == "read_only: $wrong"
+    assert verdict([], [arg("read_only", .Int { value: 1 })]) == "read_only: $wrong"
+    let twice: Vec<std.meta.AttrArg> = [arg("title", .Str { value: "A" }), arg("title", .Str { value: "B" })]
+    assert verdict([], twice) == "title: @shape.mcp.tool has this option twice"
+}

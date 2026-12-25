@@ -1,0 +1,423 @@
+namespace shape.mcp
+
+// --- Tools for AI models ---
+
+/// The tools of a program. `@derive(shape.mcp.Tools)` writes `{T}.Mcp.App`, a layer of it.
+pub service App {
+    /// Every tool, with the JSON Schema of its input.
+    fn tools() -> Vec<mcp.Tool> fails { mcp.Error }
+    /// Run one tool. `arguments` is a JSON object. Invalid input gives an error result, and the tool does not run.
+    fn call(name: str, arguments: str) -> mcp.Tool.Result
+}
+
+/// What an AI model reads when a tool fails with this error. Implement it for your own error
+/// types. The text leaves your program, so keep secrets and internal details out of it.
+pub trait Message {
+    fn message(e: Self) -> str
+}
+
+/// A ready-made error for tools.
+@derive(Eq, Show)
+pub struct ToolError {
+    pub message: str
+}
+
+impl Message for ToolError {
+    fn message(e: Self) -> str { e.message.clone() }
+}
+
+/// Why `serve` could not start or had to stop.
+@derive(Eq, Show)
+pub struct ServeError {
+    pub message: str
+}
+
+/// Answer MCP messages on standard input and output until the input closes.
+/// Standard output belongs to MCP, so a tool must log with `eprintln`.
+pub fn serve(name: str, version: str) needs { App, std.sys.Stdio } fails { ServeError } {
+    try { run(name, version)? } catch {
+        mcp.Error { message, .. } => fail ServeError { message }
+        mcp.stdio.Error { message, .. } => fail ServeError { message }
+    }
+}
+
+priv fn run(name: str, version: str) needs { App, std.sys.Stdio } fails { mcp.Error, mcp.stdio.Error } {
+    let catalog = mcp.Catalog.new(tools: App.tools()?)?
+    let session = mcp.Session.new(mcp.Session.Config.new(name.clone(), version.clone()), move catalog)?
+    let runner = mcp.stdio.Runner.new()
+    while runner.next(mut session)? is .Some(event) {
+        if move event is .CallTool(call) {
+            // A client may cancel a call, which then needs no answer.
+            let _ = session.reply_tool(call.id, App.call(call.name, call.arguments_raw))
+        }
+    }
+}
+
+/// Options of one tool: `@shape.mcp.tool(title: "Find user", read_only: true, destructive: false)`.
+/// The last two are hints for the program that runs the model. They do not restrict the tool.
+pub trait tool {}
+
+// --- What generated code calls ---
+
+// `shape.mcp.internal` is public only because generated code compiles outside this package.
+// It can change at any time, so never call it by hand.
+
+/// The tool of an operation with one struct, or any other single argument.
+pub fn shape.mcp.internal.describe<T: shape.Describe>(name: str, doc: str, argument: str) -> mcp.Tool fails { mcp.Error } {
+    let own = shape.mcp.internal.argument_type<T>(name)?
+    if is_record(own) { new_tool(name, doc, own)? } else { shape.mcp.internal.describe_all(name, doc, [argument.clone()], [own])? }
+}
+
+/// The tool of an operation with several arguments.
+pub fn shape.mcp.internal.describe_all(name: str, doc: str, arguments: [str], types: [shape.Description]) -> mcp.Tool fails { mcp.Error } {
+    let all = shape.internal.describe_record("shape.mcp.Arguments", arguments, types) catch { bad => fail invalid_schema(name, bad) }
+    new_tool(name, doc, all)?
+}
+
+pub fn shape.mcp.internal.argument_type<T: shape.Describe>(tool: str) -> shape.Description fails { mcp.Error } {
+    shape.describe<T>() catch { bad => fail invalid_schema(tool, bad) }
+}
+
+priv fn new_tool(name: str, doc: str, input: shape.Description) -> mcp.Tool fails { mcp.Error } {
+    let schema = input.render(.Draft2020_12) catch { bad => fail invalid_schema(name, bad) }
+    with_description(mcp.Tool.new(name.clone(), "", mcp.Schema.from_value(schema)?), doc)
+}
+
+priv fn invalid_schema(tool: str, bad: shape.Error) -> mcp.Error {
+    mcp.Error { kind: .InvalidSchema, message: "tool $tool: ${bad.issues[0].message}" }
+}
+
+// A struct is the whole input of a tool. A struct with `transparent` is written as its one value,
+// which is not an object, so it goes by the name of the argument.
+priv fn is_record(d: shape.Description) -> bool {
+    let .Named { id } = d.root() else { return false }
+    let .Some(found) = d.find_def(id) else { return false }
+    found.kind is .Record { .. }
+}
+
+pub fn shape.mcp.internal.describe_empty(name: str, description: str) -> mcp.Tool {
+    with_description(mcp.Tool.new(name.clone(), "", mcp.Schema.empty_object()), description)
+}
+
+priv fn with_description(move t: mcp.Tool, description: str) -> mcp.Tool {
+    t.description = if description == "" { .None } else { .Some(description.clone()) }
+    t
+}
+
+pub fn shape.mcp.internal.with_title(move t: mcp.Tool, title: str) -> mcp.Tool {
+    t.title = .Some(title.clone())
+    t
+}
+
+pub fn shape.mcp.internal.with_read_only(move t: mcp.Tool, value: bool) -> mcp.Tool {
+    let hints = t.annotations ?? mcp.Tool.Annotations {}
+    hints.read_only_hint = .Some(value)
+    t.annotations = .Some(hints)
+    t
+}
+
+pub fn shape.mcp.internal.with_destructive(move t: mcp.Tool, value: bool) -> mcp.Tool {
+    let hints = t.annotations ?? mcp.Tool.Annotations {}
+    hints.destructive_hint = .Some(value)
+    t.annotations = .Some(hints)
+    t
+}
+
+// The model gets the same JSON as from `std.json.encode(error)`.
+priv fn refuse(bad: shape.Error) -> ToolError { ToolError { message: std.json.encode(bad) } }
+
+/// The input of an operation with one argument, checked.
+pub fn shape.mcp.internal.input<T: std.Json + shape.Validate + shape.Describe>(arguments: str, name: str, optional: bool) -> T fails { ToolError } {
+    if (try shape.describe<T>()) is .Ok(own) {
+        if is_record(own) { return shape.parse<T>(arguments) catch { bad => fail refuse(bad) } }
+    }
+    shape.mcp.internal.argument<T>(shape.mcp.internal.arguments(arguments)?, name, optional)?
+}
+
+pub fn shape.mcp.internal.arguments(raw: str) -> std.json.Value fails { ToolError } {
+    let all = std.json.Value.parse(raw) catch { bad => fail refuse(shape.Error.from_json_bad(bad, shape.Limits.default().max_path_bytes)) }
+    if !all.is_object() { fail refuse(shape.Error.single("", .Decode, "Must be an object")) }
+    all
+}
+
+/// One of several arguments, checked. The paths of its issues start with its name.
+pub fn shape.mcp.internal.argument<T: std.Json + shape.Validate>(all: std.json.Value, name: str, optional: bool) -> T fails { ToolError } {
+    let raw = match all.get_view(name) {
+        .Some(value) => std.json.encode(value),
+        .None => {
+            if !optional { fail refuse(shape.Error.single("/$name", .Missing, "This field is required")) }
+            "null"
+        }
+    }
+    shape.parse<T>(raw) catch {
+        bad => {
+            let issues = [shape.Issue { path: "/$name${issue.path}", ..issue.clone() } for issue in bad.issues]
+            fail refuse(shape.Error { issues, truncated: bad.truncated })
+        }
+    }
+}
+
+pub fn shape.mcp.internal.done() -> mcp.Tool.Result { mcp.Tool.Result { content: [] } }
+pub fn shape.mcp.internal.text(value: str) -> mcp.Tool.Result { mcp.Tool.Result.text(value.clone()) }
+pub fn shape.mcp.internal.failed<E: Message>(error: E) -> mcp.Tool.Result { mcp.Tool.Result.error(E.message(error)) }
+pub fn shape.mcp.internal.unknown(name: str) -> mcp.Tool.Result { mcp.Tool.Result.error("unknown tool: $name") }
+
+/// MCP takes only objects as structured content. Anything else is sent as JSON text.
+pub fn shape.mcp.internal.json<T: std.Json>(value: T) -> mcp.Tool.Result {
+    match (try mcp.Tool.Result.structured(value)) {
+        .Ok(result) => result,
+        .Err(_) => mcp.Tool.Result.text(std.json.encode(value)),
+    }
+}
+
+// --- shape.mcp.Tools ---
+
+/// Makes every operation of a service an MCP tool. Its `///` comment is the description. One struct
+/// is the whole input of a tool, and other arguments go by their names. Every input is checked first.
+@deriver(
+    derive_tools,
+    outputs: ["struct {T}.Mcp", "layer {T}.Mcp.App"],
+    uses: [
+        tool, App, ToolError, mcp.Tool.Result, std.json.Value,
+        shape.mcp.internal.describe, shape.mcp.internal.describe_all, shape.mcp.internal.describe_empty,
+        shape.mcp.internal.argument_type, shape.mcp.internal.arguments, shape.mcp.internal.argument,
+        shape.mcp.internal.with_title, shape.mcp.internal.with_read_only, shape.mcp.internal.with_destructive,
+        shape.mcp.internal.input, shape.mcp.internal.done, shape.mcp.internal.text, shape.mcp.internal.json,
+        shape.mcp.internal.failed, shape.mcp.internal.unknown,
+    ],
+)
+pub trait Tools {}
+
+pub fn derive_tools(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { plan_tools(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn refusal(field: str, move reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason }
+}
+
+priv fn plan_tools(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let .Service { ops, mounts, .. } = info.shape else { fail refusal("", "@derive(shape.mcp.Tools) requires a service") }
+    if mounts.len() > 0 { fail refusal("", "@derive(shape.mcp.Tools) does not support mounted services") }
+    if ops.len() == 0 { fail refusal("", "a service needs at least one operation to be a tool") }
+
+    let b = std.meta.builder(s)
+    let tools: Vec<std.meta.ListItem> = []
+    let arms: Vec<std.meta.MatchArm> = []
+    for op in ops {
+        check_arguments(s, op)?
+        tools.push(.Value { expr: describe_tool(s, mut b, op)? })
+        let pat = std.meta.str_pat(mut b, op.sig.name)
+        let body = run_tool(s, mut b, op)?
+        arms.push(std.meta.arm(mut b, pat, body))
+    }
+    let name = std.meta.param(mut b, 0)
+    let unknown = helper(s, mut b, "unknown", [], [std.meta.read_arg(name)])?
+    let other = std.meta.wild_pat(mut b)
+    arms.push(std.meta.arm(mut b, other, unknown))
+
+    let list = std.meta.push_expr(mut b, .List { items: tools, clause: .None })
+    let call = std.meta.match_expr(mut b, name, arms)
+    let service = std.meta.named_ty(mut b, s.target)
+    std.meta.items(b, [
+        .Struct { name: "${info.name}.Mcp", fields: [] },
+        .Layer {
+            name: "${info.name}.Mcp.App",
+            params: [],
+            needs: [service],
+            ops: [
+                std.meta.ImplFn { name: "tools", overflow: .Default, body: list },
+                std.meta.ImplFn { name: "call", overflow: .Default, body: call },
+            ],
+            target: .Some(std.meta.declared_use(s, "shape.mcp.App")?),
+        },
+    ])
+}
+
+priv fn check_arguments(s: std.meta.Schema, op: std.meta.OpSig) fails { std.meta.Refused } {
+    for attr in op.attrs {
+        let path = s.defs[attr.by.id].path
+        if path == "http.headers" || path == "http.cookies" || path == "http.raw_body" {
+            fail refusal(op.sig.name, "a tool cannot take headers, cookies or a raw body, because an AI model writes its arguments")
+        }
+    }
+    for param in op.sig.params {
+        if std.meta.is_inout(param.convention) { fail refusal(param.name, "a tool cannot take a `mut` argument") }
+        if std.meta.instance_item(s, param.ty, "std.FieldPatch").is_some() {
+            fail refusal(param.name, "use `Option` for an optional argument. `std.FieldPatch` works only in a struct")
+        }
+    }
+}
+
+priv fn helper(
+    s: std.meta.Schema, mut b: std.meta.Builder, name: str, move types: Vec<std.meta.Ty>, move args: Vec<std.meta.CallArg>,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let callee = std.meta.declared_use(s, "shape.mcp.internal.$name")?
+    std.meta.push_expr(mut b, .Call { callee, type_args: types, has_member: false, member: "", args })
+}
+
+priv fn propagate(mut b: std.meta.Builder, value: std.meta.Expr) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .Propagate { value })
+}
+
+// `describe<T>(name, doc, argument)?` or `describe_all(name, doc, [argument, ..], [argument_type<T>(name)?, ..])?`,
+// then one call around it for each option.
+priv fn describe_tool(s: std.meta.Schema, mut b: std.meta.Builder, op: std.meta.OpSig) -> std.meta.Expr fails { std.meta.Refused } {
+    let name = std.meta.read_arg(std.meta.str_lit(mut b, op.sig.name))
+    let doc = std.meta.read_arg(std.meta.str_lit(mut b, op.doc))
+    let params = op.sig.params
+    let out = if params.len() == 0 {
+        helper(s, mut b, "describe_empty", [], [name, doc])?
+    } else if params.len() == 1 {
+        let argument = std.meta.read_arg(std.meta.str_lit(mut b, params[0].name))
+        let made = helper(s, mut b, "describe", [params[0].ty], [name, doc, argument])?
+        propagate(mut b, made)
+    } else {
+        let names: Vec<std.meta.ListItem> = []
+        let types: Vec<std.meta.ListItem> = []
+        for param in params {
+            names.push(.Value { expr: std.meta.str_lit(mut b, param.name) })
+            let described = helper(s, mut b, "argument_type", [param.ty], [name])?
+            types.push(.Value { expr: propagate(mut b, described) })
+        }
+        let names = std.meta.push_expr(mut b, .List { items: names, clause: .None })
+        let types = std.meta.push_expr(mut b, .List { items: types, clause: .None })
+        let made = helper(s, mut b, "describe_all", [], [name, doc, std.meta.read_arg(names), std.meta.read_arg(types)])?
+        propagate(mut b, made)
+    }
+    for option in tool_options(s, op)? {
+        let value = match option.value {
+            .Str { value } => if option.key == "title" && value != "" { std.meta.str_lit(mut b, value) } else { fail bad_option(option.key) },
+            .Bool { value } => if option.key == "read_only" || option.key == "destructive" { std.meta.bool_lit(mut b, value) } else { fail bad_option(option.key) },
+            _ => fail bad_option(option.key),
+        }
+        out = helper(s, mut b, "with_${option.key}", [], [std.meta.CallArg { convention: .Move, value: out }, std.meta.read_arg(value)])?
+    }
+    out
+}
+
+priv fn bad_option(key: str) -> std.meta.Refused {
+    refusal(key, "@shape.mcp.tool takes `title` with a text, and `read_only` and `destructive` with true or false")
+}
+
+priv fn tool_options(s: std.meta.Schema, op: std.meta.OpSig) -> Vec<std.meta.AttrArg> fails { std.meta.Refused } {
+    let own = std.meta.declared_use(s, "shape.mcp.tool")?
+    let found: Vec<std.meta.AttrArg> = []
+    for attr in op.attrs {
+        if attr.by.id != own.id { continue }
+        for arg in attr.args {
+            for earlier in found {
+                if earlier.key == arg.key { fail refusal(arg.key, "@shape.mcp.tool has this option twice") }
+            }
+            found.push(arg.clone())
+        }
+    }
+    found
+}
+
+// One argument:  `try { let tool_0 = input<A>(arguments, "a", false)?; answer(T.op(tool_0)?) } catch { .. }`
+// More of them:  `try { let tool_all = arguments(arguments)?; let tool_0 = argument<A>(tool_all, "a", false)?; .. } catch { .. }`
+priv fn run_tool(s: std.meta.Schema, mut b: std.meta.Builder, op: std.meta.OpSig) -> std.meta.Expr fails { std.meta.Refused } {
+    let params = op.sig.params
+    let args = [std.meta.CallArg { convention: params[i].convention, value: std.meta.local(mut b, "tool_$i") } for i in 0..params.len()]
+    let call = std.meta.push_expr(mut b, .Call { callee: s.target, type_args: [], has_member: true, member: op.sig.name.clone(), args })
+    if op.sig.fails.len() > 0 { call = propagate(mut b, call) }
+    let body = answer(s, mut b, op.sig.return_type, call)?
+
+    let raw = std.meta.param(mut b, 1)
+    let all = if params.len() > 1 { std.meta.local(mut b, "tool_all") } else { raw }
+    // From the last argument to the first, because each `let` holds the code after it.
+    for back in 0..params.len() {
+        let i = params.len() - 1 - back
+        let name = std.meta.str_lit(mut b, params[i].name)
+        let optional = std.meta.bool_lit(mut b, std.meta.instance_item(s, params[i].ty, "std.Option").is_some())
+        let reader = if params.len() > 1 { "argument" } else { "input" }
+        let read = helper(s, mut b, reader, [params[i].ty], [std.meta.read_arg(all), std.meta.read_arg(name), std.meta.read_arg(optional)])?
+        let value = propagate(mut b, read)
+        body = std.meta.let_expr(mut b, "tool_$i", params[i].ty, value, body)
+    }
+    if params.len() > 1 {
+        let parsed = helper(s, mut b, "arguments", [], [std.meta.read_arg(raw)])?
+        let value = propagate(mut b, parsed)
+        let ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "std.json.Value")?)
+        body = std.meta.let_expr(mut b, "tool_all", ty, value, body)
+    }
+    catch_errors(s, mut b, op, body)?
+}
+
+// One arm for each error. The last arm binds what is left, which has one type by then. The arms
+// before it name every variant, and build the error again from its fields.
+priv fn catch_errors(
+    s: std.meta.Schema, mut b: std.meta.Builder, op: std.meta.OpSig, body: std.meta.Expr,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let errors: Vec<std.meta.Def> = []
+    let own = std.meta.declared_use(s, "shape.mcp.ToolError")?
+    // An invalid input is a `ToolError` too.
+    if op.sig.params.len() > 0 { errors.push(own) }
+    for def in op.sig.fails {
+        if def.id != own.id || errors.len() == 0 || errors[0].id != own.id { errors.push(def) }
+    }
+    if errors.len() == 0 { return body }
+    let arms: Vec<std.meta.MatchArm> = []
+    for i in 0..errors.len() {
+        let def = errors[i]
+        let ty = std.meta.named_ty(mut b, def)
+        if i + 1 == errors.len() {
+            let pat = std.meta.bind_pat(mut b, "tool_error")
+            let error = std.meta.local(mut b, "tool_error")
+            let failed = helper(s, mut b, "failed", [ty], [std.meta.read_arg(error)])?
+            arms.push(std.meta.arm(mut b, pat, failed))
+            break
+        }
+        match std.meta.def_info(s, def).shape {
+            .Struct { fields, .. } => {
+                let (pats, inits) = bind_fields(mut b, fields)
+                let pat = std.meta.push_pat(mut b, .Struct { ty: def, fields: pats })
+                let error = std.meta.push_expr(mut b, .StructInit { ty: def, type_args: [], fields: inits })
+                let failed = helper(s, mut b, "failed", [ty], [std.meta.read_arg(error)])?
+                arms.push(std.meta.arm(mut b, pat, failed))
+            }
+            .Enum { variants, .. } => {
+                for v in variants {
+                    let (pats, inits) = bind_fields(mut b, v.fields)
+                    let pat = std.meta.push_pat(mut b, .Variant { ty: def, variant: v.name.clone(), fields: pats })
+                    let error = if std.meta.is_positional(v.fields) {
+                        std.meta.positional_variant(mut b, def, v.name, inits)
+                    } else {
+                        std.meta.push_expr(mut b, .EnumInit { ty: def, type_args: [], variant: v.name.clone(), fields: inits })
+                    }
+                    let failed = helper(s, mut b, "failed", [ty], [std.meta.read_arg(error)])?
+                    arms.push(std.meta.arm(mut b, pat, failed))
+                }
+            }
+            _ => fail refusal(op.sig.name, "a tool can fail only with structs and enums"),
+        }
+    }
+    std.meta.push_expr(mut b, .Try { body, arms, pass_on: false })
+}
+
+priv fn bind_fields(mut b: std.meta.Builder, fields: Vec<std.meta.Field>) -> (Vec<std.meta.PatField>, Vec<std.meta.FieldInit>) {
+    let pats: Vec<std.meta.PatField> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    for i in 0..fields.len() {
+        pats.push(std.meta.PatField { name: fields[i].name.clone(), pat: std.meta.bind_pat(mut b, "tool_field_$i") })
+        inits.push(std.meta.FieldInit { name: fields[i].name.clone(), value: std.meta.local(mut b, "tool_field_$i") })
+    }
+    (pats, inits)
+}
+
+// Turns what the operation returns into a result.
+priv fn answer(
+    s: std.meta.Schema, mut b: std.meta.Builder, ty: std.meta.Ty, call: std.meta.Expr,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    match std.meta.ty_node(s, ty) {
+        .Unit => {
+            let done = helper(s, mut b, "done", [], [])?
+            std.meta.block_tail(mut b, [call], done)
+        }
+        .Str => helper(s, mut b, "text", [], [std.meta.read_arg(call)])?,
+        .Named { def, .. } => if std.meta.def_info(s, def).path == "mcp.Tool.Result" { call } else { helper(s, mut b, "json", [ty], [std.meta.read_arg(call)])? },
+        _ => helper(s, mut b, "json", [ty], [std.meta.read_arg(call)])?,
+    }
+}
