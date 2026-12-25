@@ -188,7 +188,7 @@ pub fn shape.mcp.internal.json<T: std.Json>(value: T) -> mcp.Tool.Result {
 )
 pub trait Tools {}
 
-pub fn derive_tools(s: std.meta.Schema) -> std.meta.DerivePlan {
+priv fn derive_tools(s: std.meta.Schema) -> std.meta.DerivePlan {
     try { plan_tools(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
 }
 

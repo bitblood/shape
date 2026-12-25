@@ -188,7 +188,7 @@ test "every built-in format is known everywhere" {
         assert builtin_format_id(schema.id) == .Some(id)
         assert builtin_format_named(name) == .Some(id)
         assert !is_valid_custom_format(name)
-        assert is_builtin_format(name)
+        assert builtin_format_named(name).is_some()
         // Each has its own type, builder name, check, message and length.
         assert described[i].defs == [schema.clone()]
         assert built[i] == .Named { id: schema.id.clone() }
@@ -201,7 +201,7 @@ test "every built-in format is known everywhere" {
     let next = BUILTIN_FORMATS.len().to_u8()
     assert passes_builtin_format(next, "")
     assert format_length(next) == (0, .None)
-    assert !is_builtin_format("e164-phone")
+    assert builtin_format_named("e164-phone").is_none()
     assert builtin_format_id("app.Email").is_none()
     assert builtin_format_id("shape.Schema").is_none()
 }

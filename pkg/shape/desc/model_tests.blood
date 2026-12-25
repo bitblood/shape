@@ -1063,3 +1063,20 @@ test "a form field can have examples" {
         assert err.issues[0].message.contains("`examples` needs a JSON list")
     }
 }
+
+test "a model has the number rules and labels that a field has" {
+    let whole = Model.value("t.Whole", .Int { signed: true, bits: 64 }).gt(0).lt(10).multiple_of(3).build()?
+    for (raw, valid) in [("3", true), ("9", true), ("0", false), ("10", false), ("12", false), ("4", false)] {
+        assert whole.is_valid_json(raw) == valid
+    }
+    let exact = Model.value("t.Exact", .Float { bits: 64 }).gt_exact("0.5").lt_exact("1.5").build()?
+    for (raw, valid) in [("1", true), ("0.5", false), ("1.5", false)] { assert exact.is_valid_json(raw) == valid }
+
+    let labels = Model.value("t.Name", .Str).examples(r#"["Ada"]"#).read_only().build()?.render(.Draft2020_12)?
+    assert std.json.encode(labels.get("examples")?) == r#"["Ada"]"#
+    assert labels.get("readOnly")?.as_bool() == .Some(true)
+    let secret = Model.value("t.Secret", .Str).write_only().build()?.render(.Draft2020_12)?
+    assert secret.get("writeOnly")?.as_bool() == .Some(true)
+    let .Err(err) = try Model.value("t.Name", .Str).examples("Ada").build() else { assert(false); return }
+    assert err.issues[0].message.contains("`examples` needs a JSON list")
+}

@@ -737,8 +737,23 @@ pub fn Model.min(move m: Model, v: i64) -> Model {
     m
 }
 
+pub fn Model.gt(move m: Model, v: i64) -> Model {
+    m.constraints.gt = .Some(std.json.encode(v))
+    m
+}
+
 pub fn Model.max(move m: Model, v: i64) -> Model {
     m.constraints.max = .Some(std.json.encode(v))
+    m
+}
+
+pub fn Model.lt(move m: Model, v: i64) -> Model {
+    m.constraints.lt = .Some(std.json.encode(v))
+    m
+}
+
+pub fn Model.multiple_of(move m: Model, v: i64) -> Model {
+    m.constraints.multiple_of = .Some(std.json.encode(v))
     m
 }
 
@@ -747,8 +762,18 @@ pub fn Model.min_exact(move m: Model, v: str) -> Model {
     m
 }
 
+pub fn Model.gt_exact(move m: Model, v: str) -> Model {
+    m.constraints.gt = .Some(v.clone())
+    m
+}
+
 pub fn Model.max_exact(move m: Model, v: str) -> Model {
     m.constraints.max = .Some(v.clone())
+    m
+}
+
+pub fn Model.lt_exact(move m: Model, v: str) -> Model {
+    m.constraints.lt = .Some(v.clone())
     m
 }
 
@@ -810,6 +835,25 @@ pub fn Model.description(move m: Model, desc: str) -> Model {
 
 pub fn Model.deprecated(move m: Model) -> Model {
     m.metadata.deprecated = true
+    m
+}
+
+pub fn Model.read_only(move m: Model) -> Model {
+    m.metadata.read_only = true
+    m
+}
+
+pub fn Model.write_only(move m: Model) -> Model {
+    m.metadata.write_only = true
+    m
+}
+
+/// Sample values as a JSON list, such as `["Ada", "Grace"]`.
+pub fn Model.examples(move m: Model, json_list: str) -> Model {
+    match parse_examples(json_list) {
+        .Some(values) => m.metadata.examples = values,
+        .None => if m.mistake.is_none() { m.mistake = .Some("`examples` needs a JSON list with at least one value") },
+    }
     m
 }
 

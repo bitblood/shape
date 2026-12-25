@@ -37,15 +37,13 @@ priv fn builtin_format_id(path: str) -> Option<u8> {
     .None
 }
 
+// The formats that Shape checks. Any other JSON Schema `format` is a label.
 priv fn builtin_format_named(name: str) -> Option<u8> {
     for i in 0..BUILTIN_FORMATS.len() {
         if BUILTIN_FORMATS[i].name == name { return .Some(i.to_u8()) }
     }
     .None
 }
-
-/// Whether Shape checks this JSON Schema `format`, such as `email`. Any other format is a label.
-pub fn is_builtin_format(name: str) -> bool { builtin_format_named(name).is_some() }
 
 priv fn builtin_format_name(id: u8) -> str {
     if id.to_u64() < BUILTIN_FORMATS.len() { BUILTIN_FORMATS[id.to_u64()].name.clone() } else { "" }

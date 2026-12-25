@@ -72,7 +72,7 @@ namespace shape.http
 pub trait Api {}
 
 @budget(max_steps: 18000000)
-pub fn derive_http(s: std.meta.Schema) -> std.meta.DerivePlan {
+priv fn derive_http(s: std.meta.Schema) -> std.meta.DerivePlan {
     let native = http.derive_api(with_api_options(s))
     if native is .Refuse { .. } { return native }
     let .Items { types, pats, exprs, items } = move native else {
