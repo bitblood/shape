@@ -1,0 +1,12 @@
+.blood/
+.blood-db/
+/dist/
+# Downloaded by `mise run setup`
+/.agents/skills/blood/
+# Local specs and task lists
+/plans/*.md
+/mise.local.toml
+.env
+.env.*
+!.env.example
+.DS_Store

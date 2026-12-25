@@ -1,0 +1,56 @@
+# Working in this Blood project
+
+## Start
+
+Run `mise run setup` once. It downloads the dependencies and the official Blood skill, and installs a pre-commit hook with the fast checks. If `blood` is not on your PATH, use `mise exec -- blood`.
+
+| Command | Use |
+| --- | --- |
+| `mise run test -k NAME -x` | Run matching tests while you work |
+| `mise run dev ARGS` | Run a CLI from its current code |
+| `mise run gate` | Everything that must pass. CI runs the same |
+| `mise tasks` | List all commands, including this project's own |
+
+## Work in this order
+
+1. Check `git status` and look in `plans/` for an existing plan. Git ignores that folder.
+2. Plan anything unclear or larger than one step.
+3. Write a failing test, then make it pass.
+4. Run `mise run gate` until it passes.
+5. Review your own diff against the request and this file.
+6. Report what you ran, the result and anything you could not check.
+
+## Skills
+
+Read the file if your tool does not load skills by itself.
+
+| Task | Read |
+| --- | --- |
+| Write Blood | `.agents/skills/blood/SKILL.md` |
+| Brainstorm, write a spec, split work | `.agents/skills/bb-plan/SKILL.md` |
+| Build a feature or fix a known bug | `.agents/skills/bb-implement/SKILL.md` |
+| Find an unknown cause | `.agents/skills/bb-debug/SKILL.md` |
+| Review a change, write a PR | `.agents/skills/bb-review/SKILL.md` |
+
+## Code rules
+
+- Keep functions under 150 lines, files under 1,500 lines and cognitive complexity under 50. Split by responsibility.
+- Put source files beside `package.blood`. In a workspace, libraries live in `pkg/` and apps in `apps/`.
+- Name files in `snake_case`. Test `decoder.blood` in `decoder_tests.blood`, in the same folder and namespace.
+- Ask for the fewest permissions in `caps`. Run `blood pkg add` in the folder of the package that needs it.
+- Do not commit symlinks. Blood cannot install a package that contains one.
+- Blood is pre-alpha. Its crypto and TLS packages are not safe for production.
+
+## Never do this unless the user asks
+
+- Delete, skip or weaken a test to make it pass.
+- Loosen `bandage.toml` or `blood-lint.json`, silence a finding, or change the gate or workflows.
+- Change tool versions or add a dependency.
+- Skip the pre-commit hook with `--no-verify`.
+- Commit, push, label the release PR, tag or publish.
+- Put secrets in code, tests or logs.
+- Say something works when you did not run it.
+
+## Project notes
+
+Add this project's own terms, promises and rules here. Template updates keep them.
