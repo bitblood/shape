@@ -1,26 +1,699 @@
-# shape
+# Shape
 
-`shape.greeting(" Ada ")` returns `.Some("Hello, Ada!")`. A blank name returns `.None`.
+Check your data in Blood. Write your rules on a struct, and Shape tells you what is wrong with a value. If you know Pydantic, you know the idea.
+
+> Shape and Blood are at an early stage. Things can still change between versions.
+
+## Contents
+
+- [Common rules](#common-rules)
+- [Read and write JSON](#read-and-write-json)
+- [HTTP](#http)
+- [MCP](#mcp)
+- [Fields and types](#fields-and-types)
+- [Your own checks](#your-own-checks)
+- [Errors](#errors)
+- [JSON Schema](#json-schema)
+- [Advanced](#advanced)
+- [Coming from Pydantic](#coming-from-pydantic)
 
 ## Install
 
-Once a version is released, run this in your app's folder:
+Run this in your app's folder:
 
 ```sh
-blood pkg add https://github.com/bitblood/shape.git --tag v0.1.0 --name shape --path pkg/shape
+blood pkg add github:bitblood/shape@v0.1.0 --path pkg/shape
 ```
 
-## Develop
+## First example
 
-You need [mise](https://mise.jdx.dev/) and Clang 16+. mise installs the rest.
+```blood
+namespace example
+
+@derive(shape.Schema)
+pub struct User {
+    @shape.Str(min_len: 2)
+    pub name: str
+    @shape.Number(min: 18)
+    pub age: u8
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let user = User { name: "A", age: 16 }
+
+        match (try user.validate()) {
+            .Ok(_) => std.sys.Stdio.eprintln("Looks good"),
+            .Err(error) => {
+                for issue in error.issues {
+                    std.sys.Stdio.eprintln("${issue.path}: ${issue.message}")
+                }
+            }
+        }
+    }
+}
+```
+
+It prints every problem at once:
+
+```text
+/name: Must contain at least 2 characters
+/age: Must be greater than or equal to 18
+```
+
+Change the values to `"Ada"` and `36`, and it prints `Looks good`.
+
+**Remember to call `validate()`.** Creating a struct does not check it. If you only need yes or no, use `shape.is_valid(user)`.
+
+## Common rules
+
+| You want | Write this above the field |
+|---|---|
+| Text that is not empty | `@shape.Str(min_len: 1)` |
+| Text of 2 to 50 characters | `@shape.Str(min_len: 2, max_len: 50)` |
+| A number from 1 to 10 | `@shape.Number(min: 1, max: 10)` |
+| A number above 0 | `@shape.Number(gt: 0)` |
+| A price of at least 0.01 | `@shape.Decimal(min: "0.01")` |
+| A list of 1 to 5 items | `@shape.List(min_items: 1, max_items: 5)` |
+| A list without duplicates | `@shape.List(unique_items: true)` |
+
+For an email address, use the type `shape.Email`. There are also `Uuid`, `Uri`, `Date`, `DateTime`, `Ipv4`, `Ipv6` and `Hostname`.
+
+## Read and write JSON
+
+`shape.parse` reads JSON and checks it in one step:
+
+```blood
+let user = shape.parse<User>(r#"{"name":"Ada","age":36}"#)?
+assert user.name == "Ada"
+```
+
+It fails if the JSON is broken or a rule is not met. The error has the same `issues` as above.
+
+To write JSON, use Blood's own function:
+
+```blood
+let user = User { name: "Ada", age: 36 }
+assert std.json.encode(user) == r#"{"name":"Ada","age":36}"#
+```
+
+## HTTP
+
+`shape.http` checks requests before they reach your code. Bad requests get a `422` with the same issues as above.
+
+```blood
+@derive(shape.http.Api)
+pub service Users {
+    @http.post(path: "/users", status: 201)
+    fn create(body: User) -> str
+}
+
+pub layer Live: Users {
+    fn create(body: User) -> str { "Welcome, ${body.name}" }
+}
+```
+
+Try it without starting a server:
+
+```blood
+provide { Live, Users.Http.App } {
+    let good = http.call_req(http.TestReq.post("/users").body_json(r#"{"name":"Ada","age":36}"#))
+    assert good.status == 201
+    assert good.body_text()? == "Welcome, Ada"
+
+    let bad = http.call_req(http.TestReq.post("/users").body_json(r#"{"name":"A","age":36}"#))
+    assert bad.status == 422
+}
+```
+
+### Install for HTTP
+
+HTTP needs more permissions. Put this in `package.blood` and run `blood pkg lock`:
+
+```blood
+Package {
+    name: "example"
+    deps: [
+        Dep { name: "shape", source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.1.0", path: "pkg/shape" } }
+        Dep {
+            name: "shape.http"
+            source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.1.0", path: "pkg/shape/http" }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+```
+
+In a workspace, move `grants` to `workspace.blood`.
+
+### Paths, queries, forms and headers
+
+```blood
+@derive(http.ParamValue, shape.Schema)
+@shape.Schema(transparent)
+pub struct Username {
+    @shape.Str(min_len: 3)
+    pub value: str
+}
+
+@derive(http.Query, shape.Schema)
+pub struct Page {
+    @shape.Number(min: 1, max: 100)
+    pub limit: u64 = 20
+}
+
+@derive(http.Query, shape.Schema)
+pub struct Login {
+    pub user: Username
+    @shape.Str(min_len: 8)
+    pub password: str
+}
+
+@derive(shape.http.Api)
+@http.Api(prefix: "/v1")
+pub service Shop {
+    @http.get(path: "/users/{name}/orders")     // /v1/users/ada/orders?limit=5
+    @http.query_struct(page)
+    fn orders(name: Username, page: Page) -> str
+
+    @http.get(path: "/me")
+    @http.headers(tenant: "X-Tenant")
+    fn me(tenant: Username) -> str
+
+    @http.post(path: "/login")
+    @http.form(login)
+    fn login(login: Login) -> str
+}
+```
+
+To rename a field of a query or form, write both `@http.Query(name: "q")` and `@shape.Schema(rename: "q")`.
+
+### OpenAPI
+
+```blood
+let document = std.json.encode(Users.Http.openapi()?)
+```
+
+Tools such as Swagger UI can read this document. It includes your rules, [descriptions and examples](#descriptions-and-examples).
+
+### Skip the checks for one input
+
+```blood
+@derive(std.Json)
+pub struct Draft { pub text: str }
+
+@derive(shape.http.Api)
+pub service Drafts {
+    @http.post(path: "/drafts")
+    @shape.http.skip(draft)
+    fn save(draft: Draft) -> str
+}
+```
+
+## MCP
+
+`shape.mcp` turns a service into tools for AI models such as Claude. The model sees your rules and `///` comments, and Shape checks what it sends.
+
+```blood
+namespace example
+
+@derive(shape.Schema)
+pub struct NewUser {
+    /// The full name.
+    @shape.Str(min_len: 2)
+    pub name: str
+    @shape.Number(min: 18)
+    pub age: u8
+}
+
+@derive(shape.mcp.Tools)
+pub service Users {
+    /// Create a user.
+    fn create_user(user: NewUser) -> str
+}
+
+pub layer Live: Users {
+    fn create_user(user: NewUser) -> str { "Welcome, ${user.name}" }
+}
+
+pub fn main() fails { shape.mcp.ServeError } {
+    provide { std.sys.Host, Live, Users.Mcp.App } {
+        shape.mcp.serve("users", "1.0.0")?
+    }
+}
+```
+
+This program is the MCP server. You do not start it yourself: the AI app does, and talks to it over standard input and output. So use `eprintln` for your own messages, never `println`.
+
+Try a tool without an AI app:
+
+```blood
+provide { Live, Users.Mcp.App } {
+    let good = shape.mcp.App.call("create_user", r#"{"name":"Ada","age":36}"#)
+    assert !good.is_error()
+
+    let bad = shape.mcp.App.call("create_user", r#"{"name":"A","age":36}"#)
+    assert bad.is_error()       // the model gets the issues and can try again
+}
+```
+
+### Install for MCP
+
+Put this in `package.blood` and run `blood pkg lock`:
+
+```blood
+Package {
+    name: "example"
+    entry: "example.main"
+    deps: [
+        Dep { name: "shape", source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.1.0", path: "pkg/shape" } }
+        Dep {
+            name: "shape.mcp"
+            source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.1.0", path: "pkg/shape/mcp" }
+            caps: [.Stdio]
+        }
+    ]
+    grants: [Grant { via: ["shape.mcp", "mcp.stdio"], caps: [.Stdio] }]
+}
+```
+
+In a workspace, move `grants` to `workspace.blood`.
+
+### Add it to Claude Code
+
+```sh
+blood build . -o server
+claude mcp add users -- "$PWD/server"
+```
+
+### Arguments, hints and errors
+
+```blood
+pub enum SearchError { NotFound }
+
+impl shape.mcp.Message for SearchError {
+    fn message(_e: Self) -> str { "No user has this id" }
+}
+
+@derive(shape.mcp.Tools)
+pub service Search {
+    /// Find a user by id.
+    @shape.mcp.tool(title: "Find user", read_only: true)
+    fn find_user(id: u64, language: Option<str>) -> str fails { SearchError }
+}
+
+pub layer SearchLive: Search {
+    fn find_user(id: u64, _language: Option<str>) -> str fails { SearchError } {
+        if id != 1 { fail .NotFound }
+        "Ada"
+    }
+}
+```
+
+- **Arguments:** the model sends `{"id": 1}`. If a tool takes a single struct, the model sends its fields directly.
+- **Results:** return text, a struct or any other JSON value.
+- **Errors:** the model reads the `message`, so keep secrets out of it. For a quick error, use `shape.mcp.ToolError { message: "..." }`.
+- **Hints:** `read_only` and `destructive` only inform the AI app. They do not stop a tool from changing data.
+
+### One service for HTTP and MCP
+
+Do you have a web API already? Then an AI model can use the same functions. Add `shape.mcp.Tools`, and give your error a status for HTTP and a message for MCP:
+
+```blood
+pub enum AccountError { NotFound }
+
+impl http.Status for AccountError {
+    fn status(_e: Self) -> u16 { 404 }
+}
+
+impl shape.mcp.Message for AccountError {
+    fn message(_e: Self) -> str { "No account has this id" }
+}
+
+@derive(shape.http.Api, shape.mcp.Tools)
+pub service Accounts {
+    /// Change an account.
+    @http.post(path: "/accounts/{id}")
+    fn edit_account(id: u64, user: NewUser) -> str fails { AccountError }
+}
+```
+
+Now there are two ways to call `edit_account`, with the same checks:
+
+| Who | Sends |
+|---|---|
+| A website or app | `POST /accounts/7` with `{"name":"Ada","age":36}` |
+| An AI model | `{"id":7,"user":{"name":"Ada","age":36}}` to the tool `edit_account` |
+
+This does not start anything yet. Write two small programs: one that starts your HTTP server, and one that calls `shape.mcp.serve`.
+
+Tools cannot take headers or cookies.
+
+## Fields and types
+
+### Optional fields and defaults
+
+```blood
+@derive(shape.Schema)
+pub struct Profile {
+    pub name: str               // required
+    pub bio: Option<str>        // may be missing
+    pub language: str = "en"    // "en" if missing
+}
+```
+
+```blood
+let profile = shape.parse<Profile>(r#"{"name":"Ada"}"#)?
+assert profile.bio == .None
+assert profile.language == "en"
+```
+
+### Lists and nested structs
+
+```blood
+@derive(shape.Schema)
+pub struct Team {
+    @shape.List(min_items: 1, max_items: 10)
+    pub members: Vec<User>
+    @shape.List(unique_items: true)
+    @shape.Str(min_len: 2)      // for each tag
+    pub tags: Vec<str> = []
+}
+```
+
+The path shows where the problem is. Counting starts at 0:
+
+```blood
+let raw = r#"{"members":[{"name":"Ada","age":36},{"name":"Bo","age":3}]}"#
+let .Err(error) = try shape.parse<Team>(raw) else { return }
+assert error.issues[0].path == "/members/1/age"
+```
+
+You can also read a list directly:
+
+```blood
+let users = shape.parse<Vec<User>>(r#"[{"name":"Ada","age":36}]"#)?
+assert users.len() == 1
+```
+
+### Enums
+
+```blood
+@derive(shape.Schema)
+@shape.Schema(tag: "kind", rename_all: "snake_case")
+pub enum Contact {
+    Anonymous,
+    Email { pub address: shape.Email },
+}
+```
+
+```blood
+let contact = shape.parse<Contact>(r#"{"kind":"email","address":"ada@example.com"}"#)?
+assert contact is .Email { .. }
+```
+
+### Reusable types
+
+Write a rule once and use it in many structs. In JSON it is still plain text:
+
+```blood
+@derive(shape.Schema)
+@shape.Schema(transparent)
+pub struct Handle {
+    @shape.Str(min_len: 3, starts_with: "@")
+    pub value: str
+}
+
+@derive(shape.Schema)
+pub struct Post {
+    pub author: Handle
+    pub mentions: Vec<Handle> = []
+}
+```
+
+```blood
+let post = shape.parse<Post>(r#"{"author":"@ada"}"#)?
+assert post.author.value == "@ada"
+```
+
+### JSON names
+
+```blood
+@derive(shape.Schema)
+@shape.Schema(rename_all: "camelCase", deny_unknown_fields)
+pub struct Address {
+    pub postal_code: str        // "postalCode" in JSON
+    @shape.Schema(rename: "town", alias: "city")
+    pub city_name: str          // writes "town", also reads "city"
+}
+```
+
+```blood
+let address = shape.parse<Address>(r#"{"postalCode":"1000","city":"Ljubljana"}"#)?
+assert std.json.encode(address) == r#"{"postalCode":"1000","town":"Ljubljana"}"#
+```
+
+`deny_unknown_fields` refuses keys that are not in the struct. Without it, they are ignored.
+
+### Partial updates
+
+Use `std.FieldPatch` to tell "not sent" from "set to null":
+
+```blood
+@derive(shape.Schema)
+pub struct EditProfile {
+    pub bio: std.FieldPatch<str>
+}
+```
+
+```blood
+assert shape.parse<EditProfile>("{}")?.bio is .Unchanged
+assert shape.parse<EditProfile>(r#"{"bio":null}"#)?.bio is .Clear
+assert shape.parse<EditProfile>(r#"{"bio":"Hi"}"#)?.bio is .Set { .. }
+```
+
+## Your own checks
+
+Write a function that returns `true` if the value is fine. Use it for one field or for the whole struct:
+
+```blood
+@derive(shape.Schema)
+@shape.Schema(check: ends_after_start, message: "End must be after start")
+pub struct Booking {
+    @shape.Schema(check: is_open, message: "The studio is closed")
+    pub room: str
+    pub start: u8
+    pub end: u8
+}
+
+pub fn is_open(room: str) -> bool { room != "studio" }
+pub fn ends_after_start(booking: Booking) -> bool { booking.start < booking.end }
+```
+
+```blood
+assert shape.is_valid(Booking { room: "kitchen", start: 9, end: 10 })
+assert !shape.is_valid(Booking { room: "studio", start: 9, end: 10 })
+assert !shape.is_valid(Booking { room: "kitchen", start: 10, end: 9 })
+```
+
+## Errors
+
+```blood
+let .Err(error) = try shape.parse<User>(r#"{"name":"A","age":36}"#) else { return }
+let issue = error.issues[0]
+assert issue.path == "/name"
+assert issue.code == .MinLen
+assert issue.message == "Must contain at least 2 characters"
+```
+
+Show the `message` to people. Use the `code` in your program, because messages can change.
+
+An error is easy to send as JSON with `std.json.encode(error)`:
+
+```json
+{"issues":[{"path":"/name","code":"min_len","message":"Must contain at least 2 characters"}],"truncated":false}
+```
+
+## JSON Schema
+
+```blood
+let schema = shape.json_schema<User>()?
+let text = std.json.encode(schema)
+```
+
+### Descriptions and examples
+
+A `///` comment becomes the description of a field:
+
+```blood
+/// A person who can sign in.
+@derive(shape.Schema)
+@shape.Schema(title: "Account")
+pub struct Account {
+    /// The name on the profile page.
+    @shape.Schema(examples: r#"["Ada", "Grace"]"#)
+    pub name: str
+
+    /// Use `name` instead.
+    @shape.Schema(deprecated: true)
+    pub nickname: Option<str>
+}
+```
+
+The schema of `name` is now:
+
+```json
+{"type": "string", "description": "The name on the profile page.", "examples": ["Ada", "Grace"]}
+```
+
+Write `examples` as a JSON list. Shape does not check them against your rules.
+
+Your [OpenAPI](#openapi) document includes them too.
+
+### Schemas for AI models
+
+For structured output. It keeps descriptions, but leaves out examples:
+
+```blood
+let schema = shape.json_schema_with<User>(.LlmStrict)?
+```
+
+Always read the answer with `shape.parse`. A schema does not include your own checks.
+
+## Advanced
+
+### Limits
+
+Set a size limit when you read data from strangers:
+
+```blood
+let limits = shape.Limits { max_input_bytes: 4096 }
+let user = shape.parse_with<User>(r#"{"name":"Ada","age":36}"#, limits)?
+```
+
+The default is 8 MiB.
+
+### Models without a struct
+
+For fields you only know when the program runs, such as a form that a user builds:
+
+```blood
+let form = shape.Model.record("app.Newsletter")
+    .field(shape.Field.email("email"))
+    .field(shape.Field.list("topics", .Str).max_items(3).optional())
+    .build()?
+
+assert form.is_valid_json(r#"{"email":"ada@example.com"}"#)
+assert !form.is_valid_json(r#"{"email":"oops"}"#)
+```
+
+Or load a JSON Schema:
+
+```blood
+let positive = shape.Description.from_json_schema(r#"{"type":"integer","minimum":1}"#)?
+assert positive.is_valid_json("5")
+assert !positive.is_valid_json("0")
+```
+
+### Writing your own annotation
+
+You can publish your own rules as a package. This one adds `@custom.Password`:
+
+```blood
+namespace custom
+
+/// Options of `@custom.Password(..)`. A field without a default is a required option.
+@derive(Copy)
+pub struct PasswordOptions {
+    pub min_len: u64 = 8
+    pub require_number: bool = false
+}
+
+/// The annotation. `uses:` lists the options, then every type it checks.
+@deriver(shape.derive_options, attrs: PasswordOptions, uses: [PasswordOptions, PasswordStr])
+pub trait Password {
+    fn options(slot: u64) -> PasswordOptions
+}
+
+/// The field type. `value` is a `str` or a number.
+@derive(shape.CustomValue, Eq)
+pub struct PasswordStr {
+    pub value: str
+    pub link: shape.Link<PasswordRules<PasswordOptions>> = shape.Link {}
+}
+
+/// Connects the type to its rules. `M` is the model, which Shape puts in place of `PasswordOptions`.
+@derive(Copy)
+pub struct PasswordRules<M> {}
+
+impl<M: Password> shape.FieldRules<str> for PasswordRules<M> {
+    fn check(slot: u64, value: str, mut ctx: shape.Context) {
+        check_password(value, Password.options<M>(slot), mut ctx)
+    }
+    fn constraints(slot: u64) -> shape.Constraints {
+        shape.Constraints { min_len: .Some(Password.options<M>(slot).min_len) }
+    }
+}
+
+pub fn check_password(text: str, rules: PasswordOptions, mut ctx: shape.Context) {
+    let length: u64 = 0
+    let has_number = false
+    for c in text.chars() {
+        length += 1
+        if c >= '0' && c <= '9' { has_number = true }
+    }
+    if length < rules.min_len {
+        ctx.record(.MinLen, "Use at least ${rules.min_len} characters")
+    }
+    if rules.require_number && !has_number {
+        ctx.record(.Custom, "Add a number")
+    }
+}
+```
+
+Use it like this:
+
+```blood
+@derive(shape.Schema, custom.Password)
+pub struct Account {
+    @custom.Password(min_len: 12, require_number: true)
+    pub password: custom.PasswordStr
+}
+```
+
+Always use the package's type for the field. On a plain `str`, a forgotten `custom.Password` in the derive means the rule is silently ignored.
+
+## Coming from Pydantic
+
+| Pydantic | Shape |
+|---|---|
+| `class User(BaseModel)` | `@derive(shape.Schema)` on a struct |
+| `Field(min_length=2)`, `Field(ge=18)` | `@shape.Str(min_len: 2)`, `@shape.Number(min: 18)` |
+| `User.model_validate_json(raw)` | `shape.parse<User>(raw)?` |
+| `user.model_dump_json()` | `std.json.encode(user)` |
+| `@field_validator`, `@model_validator` | `@shape.Schema(check: my_function)` |
+| `Field(description="..")` | a `///` comment above the field |
+| `Field(examples=["Ada"])` | `@shape.Schema(examples: r#"["Ada"]"#)` |
+| `User.model_json_schema()` | `shape.json_schema<User>()?` |
+
+- Creating a struct does not check it. Call `validate()`.
+- Types are not converted: `"18"` is not a number.
+
+## Contribute
+
+You need [mise](https://mise.jdx.dev/) and Clang 16 or newer.
 
 ```sh
 mise trust
-mise run setup   # get dependencies, the official Blood skill and the pre-commit hook
-mise run gate    # check, lint, Bandage, tests
+mise run setup   # once
+mise run gate    # run all checks and tests
 ```
-
-Add your own commands to `mise.toml`. Coding agents start from [AGENTS.md](AGENTS.md).
 
 ## License
 
