@@ -302,3 +302,13 @@ test "an object with whitespace still has compact text and structured content" {
         assert text_of(result) == obj.as_str()
     }
 }
+
+test "tools without parameters require an object before dispatch" {
+    provide { Live, Users.Mcp.App } {
+        for raw in ["oops", "[]", "null", "{}{}"] {
+            let bad = shape.mcp.App.call("reset", raw)
+            assert bad.is_error() && text_of(bad).contains(r#""code":"decode""#)
+        }
+        assert !shape.mcp.App.call("reset", " {} ").is_error()
+    }
+}

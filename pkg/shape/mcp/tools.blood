@@ -347,7 +347,8 @@ priv fn run_tool(s: std.meta.Schema, mut b: std.meta.Builder, op: std.meta.OpSig
         let value = propagate(mut b, read)
         body = std.meta.let_expr(mut b, "tool_$i", params[i].ty, value, body)
     }
-    if params.len() > 1 {
+    // A parameterless tool still requires a valid arguments object.
+    if params.len() != 1 {
         let parsed = helper(s, mut b, "arguments", [], [std.meta.read_arg(raw)])?
         let value = propagate(mut b, parsed)
         let ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "std.json.Value")?)
@@ -356,19 +357,14 @@ priv fn run_tool(s: std.meta.Schema, mut b: std.meta.Builder, op: std.meta.OpSig
     catch_errors(s, mut b, op, body)?
 }
 
-// One arm for each error. The last arm binds what is left, which has one type by then. The arms
-// before it name every variant, and build the error again from its fields.
 priv fn catch_errors(
     s: std.meta.Schema, mut b: std.meta.Builder, op: std.meta.OpSig, body: std.meta.Expr,
 ) -> std.meta.Expr fails { std.meta.Refused } {
-    let errors: Vec<std.meta.Def> = []
     let own = std.meta.declared_use(s, "shape.mcp.ToolError")?
-    // An invalid input is a `ToolError` too.
-    if op.sig.params.len() > 0 { errors.push(own) }
+    let errors: Vec<std.meta.Def> = [own]
     for def in op.sig.fails {
-        if def.id != own.id || errors.len() == 0 || errors[0].id != own.id { errors.push(def) }
+        if def.id != own.id { errors.push(def) }
     }
-    if errors.len() == 0 { return body }
     let arms: Vec<std.meta.MatchArm> = []
     for i in 0..errors.len() {
         let def = errors[i]
