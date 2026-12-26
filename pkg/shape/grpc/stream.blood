@@ -1,0 +1,243 @@
+namespace shape.grpc
+
+// --- Streaming validation helpers for client, server, and bidi streams ---
+
+/// Stateful per-stream validator that prefixes every reported issue path with the
+/// 0-based message index (`/<index>/...`), so callers can identify which stream item failed.
+@derive(Copy)
+pub struct StreamValidator {
+    priv index: u64 = 0
+    priv limits: shape.Limits = shape.Limits.default()
+}
+
+pub fn StreamValidator.new() -> StreamValidator {
+    StreamValidator {}
+}
+
+pub fn StreamValidator.with_limits(limits: shape.Limits) -> StreamValidator {
+    StreamValidator { index: 0, limits: limits }
+}
+
+/// Number of messages validated so far on this stream.
+pub fn StreamValidator.count(v: StreamValidator) -> u64 {
+    v.index
+}
+
+/// Validate the next incoming stream item under `/<index>` (`InvalidArgument` on error).
+pub fn StreamValidator.check<T: shape.Validate>(mut v: StreamValidator, value: T) fails { grpc.Status } {
+    let idx = v.index
+    v.index += 1
+    validate_indexed(idx, v.limits, .InvalidArgument) { mut ctx =>
+        shape.Validate.validate_into(value, mut ctx)
+    }?
+}
+
+/// Normalize and validate the next incoming stream item under `/<index>`, returning the
+/// cleaned item or failing with `InvalidArgument` and structured details.
+pub fn StreamValidator.clean<T: shape.Validate>(mut v: StreamValidator, move value: T) -> T fails { grpc.Status } {
+    let idx = v.index
+    v.index += 1
+    shape.Validate.normalize(mut value)
+    validate_indexed(idx, v.limits, .InvalidArgument) { mut ctx =>
+        shape.Validate.validate_into(value, mut ctx)
+    }?
+    value
+}
+
+/// Validate the next incoming external/generated stream item using `rule` under `/<index>`.
+pub fn StreamValidator.check_with<T>(
+    mut v: StreamValidator,
+    value: T,
+    rule: (T, mut shape.Context) -> (),
+) fails { grpc.Status } {
+    let idx = v.index
+    v.index += 1
+    validate_indexed(idx, v.limits, .InvalidArgument) { mut ctx =>
+        rule(value, mut ctx)
+    }?
+}
+
+/// Validate the next outgoing response stream item under `/<index>` (`Internal` on error).
+pub fn StreamValidator.check_response<T: shape.Validate>(mut v: StreamValidator, value: T) fails { grpc.Status } {
+    let idx = v.index
+    v.index += 1
+    validate_indexed(idx, v.limits, .Internal) { mut ctx =>
+        shape.Validate.validate_into(value, mut ctx)
+    }?
+}
+
+/// Validate the next outgoing external/generated response stream item under `/<index>` (`Internal`).
+pub fn StreamValidator.check_response_with<T>(
+    mut v: StreamValidator,
+    value: T,
+    rule: (T, mut shape.Context) -> (),
+) fails { grpc.Status } {
+    let idx = v.index
+    v.index += 1
+    validate_indexed(idx, v.limits, .Internal) { mut ctx =>
+        rule(value, mut ctx)
+    }?
+}
+
+/// Decode, normalize, and validate the next incoming Protobuf stream item under `/<index>`.
+pub fn StreamValidator.decode_and_clean<T: shape.Validate>(
+    mut v: StreamValidator,
+    data: [u8],
+    max_bytes: u64,
+    decode: ([u8], proto.Options) -> Result<T, proto.Error>,
+) -> T fails { grpc.Status } {
+    let opts = proto.Options { max_message_bytes: max_bytes }
+    let decoded = match decode(data, opts) {
+        .Ok(val) => val,
+        .Err(err) => fail stream_decode_error(mut v, err),
+    }
+    v.clean(move decoded)?
+}
+
+/// Decode and validate the next incoming external/generated Protobuf stream item under `/<index>`.
+pub fn StreamValidator.decode_and_check_with<T>(
+    mut v: StreamValidator,
+    data: [u8],
+    max_bytes: u64,
+    decode: ([u8], proto.Options) -> Result<T, proto.Error>,
+    rule: (T, mut shape.Context) -> (),
+) -> T fails { grpc.Status } {
+    let opts = proto.Options { max_message_bytes: max_bytes }
+    let decoded = match decode(data, opts) {
+        .Ok(val) => val,
+        .Err(err) => fail stream_decode_error(mut v, err),
+    }
+    v.check_with(decoded, rule)?
+    decoded
+}
+
+priv fn stream_decode_error(mut v: StreamValidator, err: proto.Error) -> grpc.Status {
+    let path = "/${v.index}"
+    v.index += 1
+    if path.len() > v.limits.max_path_bytes {
+        return to_status(shape.Error.single("", .LimitExceeded, "Stream index exceeds the path limit"))
+    }
+    proto_error_at(err, move path)
+}
+
+priv fn validate_indexed(
+    index: u64,
+    limits: shape.Limits,
+    code: grpc.Code,
+    run: (mut shape.Context) -> (),
+) fails { grpc.Status } {
+    let ctx = shape.Context.new(limits) catch {
+        err => fail to_status_with_code(err, code),
+    }
+    if ctx.push_index(index) {
+        run(mut ctx)
+        ctx.pop_segment()
+    }
+    if ctx.issue_count() == 0 && !ctx.stopped() {
+        return
+    }
+    ctx.finish() catch {
+        err => fail to_status_with_code(err, code),
+    }
+}
+
+// --- Validated wrapper over grpc.ServerSink<T> ---
+
+/// Wraps `grpc.ServerSink<T>` so every outgoing server-stream or bidi response message is
+/// validated before being buffered. Invalid outgoing messages fail with `grpc.Code.Internal`
+/// (with `/<index>/...` path context) and are not enqueued.
+pub struct ValidatedSink<T> {
+    priv sink: grpc.ServerSink<T>
+    priv validator: StreamValidator
+}
+
+pub fn ValidatedSink.new<T>() -> ValidatedSink<T> {
+    ValidatedSink {
+        sink: grpc.ServerSink.new<T>(),
+        validator: StreamValidator.new(),
+    }
+}
+
+pub fn ValidatedSink.new_bounded<T>(max_messages: u64) -> ValidatedSink<T> {
+    ValidatedSink {
+        sink: grpc.ServerSink.new_bounded<T>(max_messages),
+        validator: StreamValidator.new(),
+    }
+}
+
+pub fn ValidatedSink.with_limits<T>(max_messages: u64, limits: shape.Limits) -> ValidatedSink<T> {
+    ValidatedSink {
+        sink: grpc.ServerSink.new_bounded<T>(max_messages),
+        validator: StreamValidator.with_limits(limits),
+    }
+}
+
+/// Number of validated messages sent into the sink.
+pub fn ValidatedSink.sent_count<T>(s: ValidatedSink<T>) -> u64 {
+    s.validator.count()
+}
+
+/// Validate `msg` (failing `Internal` on schema violation) and buffer it into the underlying sink.
+pub fn ValidatedSink.send<T: shape.Validate>(
+    mut s: ValidatedSink<T>,
+    ctx: grpc.ServerContext,
+    move msg: T,
+) fails { grpc.Status } {
+    let next = s.validator
+    next.check_response(msg)?
+    s.sink.send(ctx, move msg)?
+    s.validator = next
+}
+
+/// Validate `msg` with an external rule (failing `Internal` on violation) and buffer it.
+pub fn ValidatedSink.send_with<T>(
+    mut s: ValidatedSink<T>,
+    ctx: grpc.ServerContext,
+    move msg: T,
+    rule: (T, mut shape.Context) -> (),
+) fails { grpc.Status } {
+    let next = s.validator
+    next.check_response_with(msg, rule)?
+    s.sink.send(ctx, move msg)?
+    s.validator = next
+}
+
+/// Unwrap the underlying `grpc.ServerSink<T>` for flushing via `grpc`.
+pub fn ValidatedSink.into_sink<T>(move s: ValidatedSink<T>) -> grpc.ServerSink<T> {
+    let ValidatedSink { sink, .. } = move s
+    sink
+}
+
+/// Take all validated messages collected in the sink.
+pub fn ValidatedSink.take_messages<T>(move s: ValidatedSink<T>) -> Vec<T> {
+    let ValidatedSink { sink, .. } = move s
+    sink.take_messages()
+}
+
+// --- Client-side grpc.Decoder<T> adapter ---
+
+/// Wraps any `grpc.Decoder<T>` for `T: shape.Validate` so every decoded response message
+/// (e.g. through `grpc.Receiver`) is normalized and validated. Schema violations on server
+/// responses fail with `grpc.Code.Internal` and structured details.
+@derive(Copy)
+pub struct ValidatedDecoder<D> {
+    priv inner: D
+    priv limits: shape.Limits = shape.Limits.default()
+}
+
+pub fn ValidatedDecoder.new<D>(move inner: D) -> ValidatedDecoder<D> {
+    ValidatedDecoder { inner: inner, limits: shape.Limits.default() }
+}
+
+pub fn ValidatedDecoder.with_limits<D>(move inner: D, limits: shape.Limits) -> ValidatedDecoder<D> {
+    ValidatedDecoder { inner: inner, limits: limits }
+}
+
+impl<T: shape.Validate, D: grpc.Decoder<T>> grpc.Decoder<T> for ValidatedDecoder<D> {
+    fn decode_message(d: Self, data: [u8], max_bytes: u64) -> T fails { grpc.Status } {
+        let decoded = grpc.Decoder.decode_message(d.inner, data, max_bytes)?
+        shape.clean_with(move decoded, d.limits) catch {
+            err => fail to_internal_status(err),
+        }
+    }
+}

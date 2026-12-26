@@ -1,0 +1,242 @@
+namespace shape.grpc
+
+@derive(Eq, Show, shape.Schema)
+priv struct StreamEvent {
+    @shape.Str(trim: true, not_blank: true)
+    pub topic: str
+    @shape.Number(min: 1)
+    pub seq: i32
+}
+
+priv fn StreamEvent.encode(ev: StreamEvent) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, ev.topic)
+    w.int32(2, ev.seq)
+    w.finish()
+}
+
+priv fn StreamEvent.decode(data: [u8], opts: proto.Options) -> StreamEvent fails { proto.Error } {
+    let topic: str = ""
+    let seq: i32 = 0
+    let r = proto.Reader.new(data, opts)?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .LengthDelimited => topic = r.string(data, f)?,
+            2 if f.wire() is .Varint => seq = r.int32(data, f)?,
+            _ => {}
+        }
+    }
+    StreamEvent { topic, seq }
+}
+
+@derive(Copy)
+priv struct RawEventDecoder {}
+
+impl grpc.Decoder<StreamEvent> for RawEventDecoder {
+    fn decode_message(_d: Self, data: [u8], max_bytes: u64) -> StreamEvent fails { grpc.Status } {
+        let opts = proto.Options { max_message_bytes: max_bytes }
+        StreamEvent.decode(data, opts) catch {
+            err => fail proto_error_status(err),
+        }
+    }
+}
+
+test "StreamValidator validates incoming items and prefixes issues with item index" {
+    let sv = StreamValidator.new()
+    let e0 = sv.clean(StreamEvent { topic: "  metrics  ", seq: 1 })?
+    assert e0.topic == "metrics"
+    assert sv.count() == 1
+
+    let e1 = sv.decode_and_clean(
+        StreamEvent.encode(StreamEvent { topic: "logs", seq: 2 }).view_of(),
+        1024,
+    ) { data, opts => try StreamEvent.decode(data, opts) }?
+    assert e1.topic == "logs"
+    assert sv.count() == 2
+
+    // Third item (index 2) is invalid -> InvalidArgument with /2/topic and /2/seq.
+    let caught: Option<grpc.Status> = try {
+        sv.check(StreamEvent { topic: "   ", seq: 0 })?
+        .None
+    } catch {
+        st => .Some(st)
+    }
+    let .Some(st) = caught else { assert false; return }
+    assert st.code is .InvalidArgument
+    let issues = issues_from_status(st)
+    assert issues.len() == 2
+    assert issues[0].path == "/2/topic"
+    assert issues[0].code is .NotBlank
+    assert issues[1].path == "/2/seq"
+    assert issues[1].code is .Min
+}
+
+priv struct StreamProtoOrder {
+    pub order_id: str = ""
+    pub items: Vec<i32> = []
+}
+
+priv fn encode_stream_order(o: StreamProtoOrder) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, o.order_id)
+    w.packed_int32(2, o.items.view_of())
+    w.finish()
+}
+
+priv fn decode_stream_order(data: [u8], opts: proto.Options) -> StreamProtoOrder fails { proto.Error } {
+    let out = StreamProtoOrder {}
+    let r = proto.Reader.new(data, opts)?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .LengthDelimited => out.order_id = r.string(data, f)?,
+            2 if f.wire() is .Varint | .LengthDelimited => r.read_repeated_int32(data, f, mut out.items)?,
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn check_stream_order(o: StreamProtoOrder, mut ctx: shape.Context) {
+    field(mut ctx, "order_id") { mut c =>
+        if o.order_id.len() == 0 {
+            c.record(.NotBlank, "order_id must not be empty")
+        }
+    }
+    field(mut ctx, "items") { mut c =>
+        for i in 0..o.items.len() {
+            item(mut c, i) { mut ic =>
+                if o.items[i] <= 0 {
+                    ic.record(.Gt, "quantity must be positive")
+                }
+            }
+        }
+    }
+}
+
+test "StreamValidator validates external proto structs and response streams" {
+    let sv = StreamValidator.new()
+    let good = StreamProtoOrder { order_id: "ord-1", items: [3] }
+    sv.check_with(good, check_stream_order)?
+
+    let bad_wire = encode_stream_order(StreamProtoOrder { order_id: "", items: [-1] })
+    let caught: Option<grpc.Status> = try {
+        let _ = sv.decode_and_check_with(
+            bad_wire.view_of(),
+            1024,
+            { data, opts => try decode_stream_order(data, opts) },
+            check_stream_order,
+        )?
+        .None
+    } catch {
+        st => .Some(st)
+    }
+    let .Some(st) = caught else { assert false; return }
+    assert st.code is .InvalidArgument
+    let issues = issues_from_status(st)
+    assert issues.len() == 2
+    assert issues[0].path == "/1/order_id"
+    assert issues[1].path == "/1/items/0"
+
+    let rsv = StreamValidator.new()
+    rsv.check_response(StreamEvent { topic: "ok", seq: 1 })?
+    let resp_err: Option<grpc.Status> = try {
+        rsv.check_response(StreamEvent { topic: "", seq: 2 })?
+        .None
+    } catch {
+        st => .Some(st)
+    }
+    let .Some(rst) = resp_err else { assert false; return }
+    assert rst.code is .Internal
+    assert issues_from_status(rst)[0].path == "/1/topic"
+}
+
+test "ValidatedSink validates outgoing server-stream messages and rejects invalid ones" {
+    let call = grpc.ServerCall.new(
+        1u32,
+        "/events.v1.Events/Watch",
+        grpc.Metadata.new(),
+        .Identity,
+        .None,
+        grpc.EnvelopeLimits.default(),
+        .HalfClosed,
+    )
+    let ctx = grpc.internal.server_context_from_call(call)
+    let sink = ValidatedSink.new_bounded<StreamEvent>(2)
+    sink.send(ctx, StreamEvent { topic: "a", seq: 1 })?
+    assert sink.sent_count() == 1
+
+    // Invalid outgoing message -> Internal with /1/seq, NOT buffered in sink.
+    let bad: Option<grpc.Status> = try {
+        sink.send(ctx, StreamEvent { topic: "b", seq: 0 })?
+        .None
+    } catch {
+        st => .Some(st)
+    }
+    let .Some(st) = bad else { assert false; return }
+    assert st.code is .Internal
+    assert issues_from_status(st)[0].path == "/1/seq"
+
+    assert sink.sent_count() == 1
+
+    // Another valid message fits within the bound of 2 because the invalid one was rejected.
+    sink.send(ctx, StreamEvent { topic: "c", seq: 3 })?
+    assert sink.sent_count() == 2
+    let full = try sink.send(ctx, StreamEvent { topic: "d", seq: 4 })
+    let .Err(limit) = full else { assert false; return }
+    assert limit.code is .ResourceExhausted
+    assert sink.sent_count() == 2
+
+    let orders = ValidatedSink.new_bounded<StreamProtoOrder>(1)
+    let invalid = try orders.send_with(ctx, StreamProtoOrder {}, check_stream_order)
+    assert invalid.is_err()
+    assert orders.sent_count() == 0
+    orders.send_with(ctx, StreamProtoOrder { order_id: "ok" }, check_stream_order)?
+    assert orders.sent_count() == 1
+    let raw_sink = sink.into_sink()
+    let msgs = raw_sink.take_messages()
+    assert msgs.len() == 2
+    assert msgs[0].topic == "a"
+    assert msgs[1].topic == "c"
+}
+
+test "ValidatedDecoder validates and normalizes decoded client-side messages" {
+    let decoder = ValidatedDecoder.new(RawEventDecoder {})
+    let ok_wire = StreamEvent.encode(StreamEvent { topic: "  alerts  ", seq: 5 })
+    let decoded = grpc.Decoder.decode_message(decoder, ok_wire.view_of(), 1024)?
+    assert decoded.topic == "alerts"
+    assert decoded.seq == 5
+
+    let bad_wire = StreamEvent.encode(StreamEvent { topic: "   ", seq: 0 })
+    let caught: Option<grpc.Status> = try {
+        let _ = grpc.Decoder.decode_message(decoder, bad_wire.view_of(), 1024)?
+        .None
+    } catch {
+        st => .Some(st)
+    }
+    let .Some(st) = caught else { assert false; return }
+    assert st.code is .Internal
+    let issues = issues_from_status(st)
+    assert issues.len() == 2
+    assert issues[0].path == "/topic"
+    assert issues[1].path == "/seq"
+}
+
+test "StreamValidator consumes an index for each malformed protobuf item" {
+    let v = StreamValidator.new()
+    v.check(StreamEvent { topic: "ok", seq: 1 })?
+    let wire: [u8] = [0x10u8, 0x80u8]
+    let event = try v.decode_and_clean(wire, 1024) { data, opts => try StreamEvent.decode(data, opts) }
+    let .Err(first) = event else { assert false; return }
+    let issue = issues_from_status(first)[0]
+    assert issue.path == "/1"
+    assert issue.code is .Decode
+    assert issue.at.is_some()
+    assert v.count() == 2
+
+    let order = try v.decode_and_check_with(
+        wire, 1024, { data, opts => try decode_stream_order(data, opts) }, check_stream_order,
+    )
+    let .Err(second) = order else { assert false; return }
+    assert issues_from_status(second)[0].path == "/2"
+    assert v.count() == 3
+}

@@ -12,6 +12,17 @@ Lock {
       caps: [.Env, .Fs]
     }
     LockedDep {
+      name: "grpc"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:e83da9fc1cd50886d6c546993123a9a02a214b23007c77f90caee71014d60286"
+      path: "pkg/grpc"
+      deps: ["http", "proto"]
+      caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    }
+    LockedDep {
       name: "html"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -59,6 +70,15 @@ Lock {
       path: "pkg/mcp/stdio"
       deps: ["mcp"]
       caps: [.Stdio]
+    }
+    LockedDep {
+      name: "proto"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:75e353b4abdea7d07a6e31f3a68a5e200dc00ddc66ec3d79c2533a11a37a6069"
+      path: "pkg/proto"
     }
     LockedDep {
       name: "schedule"

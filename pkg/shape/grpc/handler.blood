@@ -1,0 +1,202 @@
+namespace shape.grpc
+
+// --- Unary handler wrappers and grpc.ServerHandler adapter ---
+
+/// Normalize and validate `req` before invoking `handler`. If `req` is invalid,
+/// `handler` is never called and `InvalidArgument` with structured details is raised.
+pub fn handle_unary<Req: shape.Validate, Resp>(
+    move req: Req,
+    handler: (move Req) -> Resp fails E,
+) -> Resp fails { grpc.Status, E } {
+    let cleaned = clean(move req)?
+    handler(move cleaned)?
+}
+
+/// Normalize and validate `req` (`InvalidArgument`), run `handler`, then validate `Resp`
+/// (`Internal` on response schema violation).
+pub fn handle_unary_checked<Req: shape.Validate, Resp: shape.Validate>(
+    move req: Req,
+    handler: (move Req) -> Resp fails E,
+) -> Resp fails { grpc.Status, E } {
+    let cleaned = clean(move req)?
+    let resp = handler(move cleaned)?
+    check_response(resp)?
+    resp
+}
+
+/// Validate an external/generated `Req` with `rule` (`InvalidArgument`) before invoking `handler`.
+pub fn handle_unary_with<Req, Resp>(
+    move req: Req,
+    rule: (Req, mut shape.Context) -> (),
+    handler: (move Req) -> Resp fails E,
+) -> Resp fails { grpc.Status, E } {
+    check_with(req, rule)?
+    handler(move req)?
+}
+
+/// Validate `Req` with `req_rule` (`InvalidArgument`), run `handler`, then validate `Resp`
+/// with `resp_rule` (`Internal`).
+pub fn handle_unary_with_checked<Req, Resp>(
+    move req: Req,
+    req_rule: (Req, mut shape.Context) -> (),
+    resp_rule: (Resp, mut shape.Context) -> (),
+    handler: (move Req) -> Resp fails E,
+) -> Resp fails { grpc.Status, E } {
+    check_with(req, req_rule)?
+    let resp = handler(move req)?
+    check_response_with(resp, resp_rule)?
+    resp
+}
+
+// --- Wire-level unary dispatch on grpc.ServerCall ---
+
+/// Decode one unary request payload from `call`, normalize and validate it, invoke `handler`,
+/// encode the response, queue the response message, and finish `call` with `Ok`.
+pub fn dispatch_unary<Req: shape.Validate, Resp>(
+    mut call: grpc.ServerCall, payload: [u8],
+    decode: ([u8], proto.Options) -> Result<Req, proto.Error>,
+    encode: (Resp) -> Vec<u8>,
+    handler: (move Req) -> Resp fails E,
+) fails { grpc.Status, E } {
+    let req = decode_and_clean(payload, call.max_recv_bytes(), decode)?
+    let resp = handler(move req)?
+    send_unary_response(mut call, encode(resp))?
+}
+
+/// Same as `dispatch_unary`, plus validates the outgoing response (`Internal` on violation).
+pub fn dispatch_unary_checked<Req: shape.Validate, Resp: shape.Validate>(
+    mut call: grpc.ServerCall, payload: [u8],
+    decode: ([u8], proto.Options) -> Result<Req, proto.Error>,
+    encode: (Resp) -> Vec<u8>,
+    handler: (move Req) -> Resp fails E,
+) fails { grpc.Status, E } {
+    dispatch_unary(mut call, payload, decode, encode) { move req =>
+        let resp = handler(move req)?
+        check_response(resp)?
+        resp
+    }?
+}
+
+/// Decode one unary request payload, validate with external `req_rule`, run `handler`,
+/// encode and send the response, and finish `call` with `Ok`.
+pub fn dispatch_unary_with<Req, Resp>(
+    mut call: grpc.ServerCall, payload: [u8],
+    decode: ([u8], proto.Options) -> Result<Req, proto.Error>,
+    req_rule: (Req, mut shape.Context) -> (),
+    encode: (Resp) -> Vec<u8>,
+    handler: (move Req) -> Resp fails E,
+) fails { grpc.Status, E } {
+    let req = decode_and_check_with(payload, call.max_recv_bytes(), decode, req_rule)?
+    let resp = handler(move req)?
+    send_unary_response(mut call, encode(resp))?
+}
+
+/// Same as `dispatch_unary_with`, plus validates the outgoing response with `resp_rule` (`Internal`).
+pub fn dispatch_unary_with_checked<Req, Resp>(
+    mut call: grpc.ServerCall, payload: [u8],
+    decode: ([u8], proto.Options) -> Result<Req, proto.Error>,
+    req_rule: (Req, mut shape.Context) -> (),
+    resp_rule: (Resp, mut shape.Context) -> (),
+    encode: (Resp) -> Vec<u8>,
+    handler: (move Req) -> Resp fails E,
+) fails { grpc.Status, E } {
+    dispatch_unary_with(mut call, payload, decode, req_rule, encode) { move req =>
+        let resp = handler(move req)?
+        check_response_with(resp, resp_rule)?
+        resp
+    }?
+}
+
+priv fn send_unary_response(mut call: grpc.ServerCall, move out: Vec<u8>) fails { grpc.Status } {
+    call.send_message(move out)?
+    call.finish(grpc.Status.ok())
+}
+
+// --- grpc.ServerHandler integration for unary RPCs ---
+
+/// Implement this trait to plug a validated unary RPC into `UnaryServer` and `grpc.ServerConnection`.
+/// Implement `validate_request` (e.g. calling `shape.normalize` then `shape.grpc.check`)
+/// and optionally `validate_response` (e.g. calling `shape.grpc.check_response`).
+pub trait UnaryMethod<Req, Resp> {
+    fn decode_request(h: Self, data: [u8], options: proto.Options) -> Req from {} fails { proto.Error };
+    fn encode_response(h: Self, resp: Resp) -> Vec<u8> from {};
+    fn validate_request(h: Self, mut req: Req) fails { grpc.Status };
+    fn validate_response(_h: Self, _resp: Resp) fails { grpc.Status } {}
+    fn handle(mut h: Self, mut call: grpc.ServerCall, move req: Req) -> Resp from {} fails { grpc.Status };
+}
+
+/// A `grpc.ServerHandler` adapter for a single unary RPC path. Enforces path matching,
+/// unary cardinality (exactly one request message), Protobuf decoding under the call's
+/// `max_recv_bytes`, request validation before `handle` runs, optional response validation,
+/// and per-call state cleanup on finish or cancellation.
+pub struct UnaryServer<H, Req, Resp> {
+    priv path: str
+    priv handler: H
+    priv pending: Map<u32, Option<Vec<u8>>> = Map.new()
+}
+
+pub fn UnaryServer.new<H, Req, Resp>(path: str, move handler: H) -> UnaryServer<H, Req, Resp> {
+    UnaryServer {
+        path: path.clone(),
+        handler: handler,
+        pending: Map.new(),
+    }
+}
+
+/// Number of currently tracked in-flight calls.
+pub fn UnaryServer.active_calls<H, Req, Resp>(s: UnaryServer<H, Req, Resp>) -> u64 {
+    s.pending.len()
+}
+
+/// Consume the server adapter and recover the inner handler.
+pub fn UnaryServer.into_handler<H, Req, Resp>(move s: UnaryServer<H, Req, Resp>) -> H {
+    let UnaryServer { handler, .. } = move s
+    handler
+}
+
+impl<H: UnaryMethod<Req, Resp>, Req, Resp> grpc.ServerHandler for UnaryServer<H, Req, Resp> {
+    fn start(mut s: Self, mut call: grpc.ServerCall) fails { grpc.Status } {
+        if !call.path_eq(s.path) {
+            fail grpc.Status.unimplemented("unknown method: ${call.path()}")
+        }
+        s.pending.insert(call.id(), .None)
+    }
+
+    fn message(mut s: Self, mut call: grpc.ServerCall, payload: Vec<u8>) fails { grpc.Status } {
+        let id = call.id()
+        let already = match s.pending.get_view(id) {
+            .Some(slot) => slot is .Some(_),
+            .None => false,
+        }
+        if already {
+            let _ = s.pending.remove(id)
+            fail grpc.Status.invalid_argument("unary RPC expects at most one request message")
+        }
+        s.pending.insert(id, .Some(payload.clone()))
+    }
+
+    fn half_close(mut s: Self, mut call: grpc.ServerCall) fails { grpc.Status } {
+        let id = call.id()
+        let entry = s.pending.remove(id)
+        let .Some(slot) = move entry else {
+            fail grpc.Status.invalid_argument("unary RPC received no request message")
+        }
+        let .Some(payload) = move slot else {
+            fail grpc.Status.invalid_argument("unary RPC received 0 request messages; expected 1")
+        }
+        let opts = proto.Options { max_message_bytes: call.max_recv_bytes() }
+        let decoded: Req = UnaryMethod.decode_request(s.handler, payload.view_of(), opts) catch {
+            err => fail proto_error_status(err),
+        }
+        UnaryMethod.validate_request(s.handler, mut decoded)?
+        let resp: Resp = UnaryMethod.handle(mut s.handler, mut call, move decoded)?
+        UnaryMethod.validate_response(s.handler, resp)?
+        let out = UnaryMethod.encode_response(s.handler, resp)
+        call.send_message(move out)?
+        call.finish(grpc.Status.ok())
+    }
+
+    fn cancel(mut s: Self, mut call: grpc.ServerCall, _cause: grpc.CancelCause) {
+        let _ = s.pending.remove(call.id())
+    }
+}

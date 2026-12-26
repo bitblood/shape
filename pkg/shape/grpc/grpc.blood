@@ -1,0 +1,299 @@
+namespace shape.grpc
+
+// --- Structured status mapping between shape.Error and grpc.Status ---
+
+/// `google.protobuf.Any.type_url` for `package shape; message Error { string json = 1; }`.
+/// The string contains the lossless JSON encoding of the Shape error.
+pub const SHAPE_ERROR_TYPE_URL: str = "type.blood.dev/shape.Error"
+
+/// Standard `google.protobuf.Any.type_url` for `google.rpc.BadRequest`.
+pub const BAD_REQUEST_TYPE_URL: str = "type.googleapis.com/google.rpc.BadRequest"
+
+/// Convert a validation error into `grpc.Code.InvalidArgument` with structured details
+/// in `grpc-status-details-bin` (`google.rpc.Status` carrying both `google.rpc.BadRequest`
+/// and a lossless `shape.Error` detail).
+pub fn to_status(err: shape.Error) -> grpc.Status {
+    to_status_with_code(err, .InvalidArgument)
+}
+
+/// Convert a response validation error into `grpc.Code.Internal` with structured details.
+pub fn to_internal_status(err: shape.Error) -> grpc.Status {
+    to_status_with_code(err, .Internal)
+}
+
+/// Convert `err` into a `grpc.Status` with `code`, a concise summary message, and a
+/// wire-valid `google.rpc.Status` payload in `details_bin`.
+pub fn to_status_with_code(err: shape.Error, code: grpc.Code) -> grpc.Status {
+    let message = summary_message(err)
+    let wire = encode_status_details(code, message, err)
+    let base = grpc.Status.new(code, message)
+    grpc.Status.with_details_bin(move base, wire.view_of()) catch {
+        grpc.Status { .. } => grpc.Status.new(code, message),
+    }
+}
+
+/// Convert a Protobuf wire decode error into `grpc.Code.InvalidArgument` with a structured
+/// `shape.Error` carrying `IssueCode.Decode` and the byte offset in `at`.
+pub fn proto_error_status(err: proto.Error) -> grpc.Status {
+    proto_error_at(err, "")
+}
+
+priv fn proto_error_at(err: proto.Error, move path: str) -> grpc.Status {
+    let message = proto_fault_message(err.fault)
+    let shape_err = shape.Error {
+        issues: [
+            shape.Issue {
+                path,
+                code: .Decode,
+                message: message,
+                at: .Some(err.at),
+                field: .None,
+            },
+        ],
+        truncated: false,
+    }
+    to_status(shape_err)
+}
+
+/// Extract a structured `shape.Error` from `status.details_wire()` when present.
+/// Prefers the lossless `SHAPE_ERROR_TYPE_URL` detail and falls back to decoding
+/// `google.rpc.BadRequest` field violations for interoperability with non-Shape servers.
+pub fn from_status(status: grpc.Status) -> Option<shape.Error> {
+    let .Some(raw) = status.details_wire() else { return .None }
+    decode_status_details(raw.view_of())
+}
+
+/// Extract the `shape.Issue` list from `status`, or an empty list if none are attached.
+pub fn issues_from_status(status: grpc.Status) -> Vec<shape.Issue> {
+    match from_status(status) {
+        .Some(err) => err.issues,
+        .None => [],
+    }
+}
+
+// --- Summary formatting ---
+
+priv fn summary_message(err: shape.Error) -> str {
+    let n = err.issues.len()
+    if n == 0 {
+        return "validation failed"
+    }
+    let first = issue_summary(err.issues[0])
+    if n == 1 {
+        return first
+    }
+    "validation failed ($n issues): $first"
+}
+
+priv fn issue_summary(issue: shape.Issue) -> str {
+    let target = issue_target(issue)
+    if target.len() == 0 {
+        return issue.message.clone()
+    }
+    "$target: ${issue.message}"
+}
+
+priv fn issue_target(issue: shape.Issue) -> str {
+    if issue.path.len() > 0 {
+        return issue.path.clone()
+    }
+    match issue.field {
+        .Some(f) => f.clone(),
+        .None => "",
+    }
+}
+
+priv fn proto_fault_message(fault: proto.Fault) -> str {
+    match fault {
+        .InvalidKey { .. } => "Invalid Protobuf field key",
+        .InvalidFieldNumber { .. } => "Invalid Protobuf field number",
+        .InvalidWireType { .. } => "Invalid Protobuf wire type",
+        .TruncatedVarint => "Truncated Protobuf varint",
+        .VarintOverflow => "Protobuf varint overflow",
+        .TruncatedFixed { .. } => "Truncated Protobuf fixed-width value",
+        .LengthOutOfBounds { .. } => "Protobuf length prefix exceeds message bounds",
+        .InvalidUtf8 => "Protobuf string field contains invalid UTF-8",
+        .UnexpectedEndGroup { .. } => "Unexpected Protobuf end-group tag",
+        .MismatchedEndGroup { .. } => "Mismatched Protobuf end-group tag",
+        .UnterminatedGroup { .. } => "Unterminated Protobuf group",
+        .DepthLimit { .. } => "Protobuf message nesting exceeds limit",
+        .FieldLimit { .. } => "Protobuf message field count exceeds limit",
+        .MessageTooLarge { .. } => "Protobuf message exceeds maximum size",
+        .UnknownLimit { .. } => "Protobuf unknown fields exceed size limit",
+        .UnexpectedWire { .. } => "Unexpected Protobuf wire type for field",
+        .BadPackedLength { .. } => "Invalid Protobuf packed field length",
+    }
+}
+
+// --- google.rpc.Status / google.rpc.BadRequest wire encoding ---
+
+priv fn encode_status_details(code: grpc.Code, message: str, err: shape.Error) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.int32(1, code.to_u8().to_i32())
+    w.string(2, message)
+    let bad_req = encode_bad_request(err)
+    if bad_req.len() > 0 {
+        let any_bad = encode_any(BAD_REQUEST_TYPE_URL, bad_req.view_of())
+        w.message(3, any_bad.view_of())
+    }
+    let detail = proto.Writer.new()
+    detail.string(1, std.json.encode(err))
+    let any_shape = encode_any(SHAPE_ERROR_TYPE_URL, detail.finish().view_of())
+    w.message(3, any_shape.view_of())
+    w.finish()
+}
+
+priv fn encode_any(type_url: str, value: [u8]) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, type_url)
+    w.bytes(2, value)
+    w.finish()
+}
+
+priv fn encode_bad_request(err: shape.Error) -> Vec<u8> {
+    let w = proto.Writer.new()
+    for issue in err.issues {
+        let fv = proto.Writer.new()
+        let target = issue_target(issue)
+        fv.string(1, target)
+        fv.string(2, issue.message)
+        fv.string(3, issue_code_reason(issue.code))
+        let fv_bytes = fv.finish()
+        w.message(1, fv_bytes.view_of())
+    }
+    w.finish()
+}
+
+priv fn issue_code_reason(code: shape.IssueCode) -> str {
+    let encoded = std.json.encode(code)
+    if encoded.len() >= 2 && encoded.byte(0) == '"' && encoded.byte(encoded.len() - 1) == '"' {
+        return std.text.ascii_upper_str(encoded[1..encoded.len() - 1].clone())
+    }
+    encoded
+}
+
+priv fn reason_to_issue_code(reason: str) -> shape.IssueCode {
+    if reason.len() == 0 {
+        return .Custom
+    }
+    let quoted = std.json.encode(std.text.ascii_lower_str(reason))
+    std.json.decode<shape.IssueCode>(quoted) catch {
+        std.json.Bad { .. } => .Custom,
+    }
+}
+
+// --- google.rpc.Status / google.rpc.BadRequest wire decoding ---
+
+priv fn decode_status_details(raw: [u8]) -> Option<shape.Error> {
+    let opts = proto.Options {
+        max_message_bytes: raw.len,
+        max_depth: 16,
+        max_fields: 4096,
+        discard_unknown: true,
+    }
+    let fallback: Option<shape.Error> = .None
+    let found: Option<shape.Error> = try {
+        let r = proto.Reader.new(raw, opts)?
+        let exact: Option<shape.Error> = .None
+        while r.next(raw)? is .Some(f) {
+            if f.number() == 3u32 && f.wire() is .LengthDelimited {
+                let any_reader = r.child(raw, f)?
+                let (type_url, value_bytes) = decode_any(mut any_reader, raw)?
+                if type_url == SHAPE_ERROR_TYPE_URL {
+                    if decode_shape_json(value_bytes) is .Some(err) {
+                        exact = .Some(err)
+                        break
+                    }
+                } else if type_url == BAD_REQUEST_TYPE_URL && fallback is .None {
+                    if decode_bad_request(value_bytes) is .Some(err) {
+                        fallback = .Some(err)
+                    }
+                }
+            }
+        }
+        exact
+    } catch {
+        proto.Error { .. } => .None,
+    }
+    match found {
+        .Some(err) => .Some(err),
+        .None => fallback,
+    }
+}
+
+priv fn decode_any(mut r: proto.Reader, data: [u8]) -> (str, Vec<u8>) fails { proto.Error } {
+    let type_url: str = ""
+    let value: Vec<u8> = []
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .LengthDelimited => type_url = r.string(data, f)?,
+            2 if f.wire() is .LengthDelimited => value = r.bytes(data, f)?,
+            _ => {}
+        }
+    }
+    (type_url, value)
+}
+
+priv fn decode_shape_json(bytes: Vec<u8>) -> Option<shape.Error> {
+    let raw = bytes.view_of()
+    let text = try {
+        let r = proto.Reader.new(raw, proto.Options { max_message_bytes: raw.len, max_fields: 4096 })?
+        let json = ""
+        while r.next(raw)? is .Some(f) {
+            if f.number() == 1u32 && f.wire() is .LengthDelimited { json = r.string(raw, f)? }
+        }
+        json
+    } catch {
+        proto.Error { .. } => return .None,
+    }
+    let decoded = std.json.decode<shape.Error>(text) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    .Some(decoded)
+}
+
+priv fn decode_bad_request(bytes: Vec<u8>) -> Option<shape.Error> {
+    let raw = bytes.view_of()
+    let opts = proto.Options {
+        max_message_bytes: raw.len,
+        max_depth: 8,
+        max_fields: 4096,
+        discard_unknown: true,
+    }
+    try {
+        let r = proto.Reader.new(raw, opts)?
+        let issues: Vec<shape.Issue> = []
+        while r.next(raw)? is .Some(f) {
+            if f.number() == 1u32 && f.wire() is .LengthDelimited {
+                let sub = r.child(raw, f)?
+                issues.push(decode_field_violation(mut sub, raw)?)
+            }
+        }
+        if issues.len() == 0 {
+            .None
+        } else {
+            .Some(shape.Error { issues: issues, truncated: false })
+        }
+    } catch {
+        proto.Error { .. } => .None,
+    }
+}
+
+priv fn decode_field_violation(mut r: proto.Reader, data: [u8]) -> shape.Issue fails { proto.Error } {
+    let field_name: str = ""
+    let description: str = ""
+    let reason: str = ""
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .LengthDelimited => field_name = r.string(data, f)?,
+            2 if f.wire() is .LengthDelimited => description = r.string(data, f)?,
+            3 if f.wire() is .LengthDelimited => reason = r.string(data, f)?,
+            _ => {}
+        }
+    }
+    shape.Issue {
+        path: field_name,
+        code: reason_to_issue_code(reason),
+        message: description,
+    }
+}

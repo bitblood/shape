@@ -1,0 +1,325 @@
+namespace shape.grpc
+
+@derive(Eq, Show, shape.Schema)
+priv struct GreetReq {
+    @shape.Str(trim: true, min_len: 2, max_len: 40)
+    pub name: str
+}
+
+@derive(Eq, Show, shape.Schema)
+priv struct GreetResp {
+    @shape.Str(not_blank: true)
+    pub greeting: str
+}
+
+priv fn GreetReq.encode(req: GreetReq) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, req.name)
+    w.finish()
+}
+
+priv fn GreetReq.decode(data: [u8], opts: proto.Options) -> GreetReq fails { proto.Error } {
+    let name: str = ""
+    let r = proto.Reader.new(data, opts)?
+    while r.next(data)? is .Some(f) {
+        if f.number() == 1u32 && f.wire() is .LengthDelimited {
+            name = r.string(data, f)?
+        }
+    }
+    GreetReq { name }
+}
+
+priv fn GreetResp.encode(resp: GreetResp) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, resp.greeting)
+    w.finish()
+}
+
+priv fn GreetResp.decode(data: [u8], opts: proto.Options) -> GreetResp fails { proto.Error } {
+    let greeting: str = ""
+    let r = proto.Reader.new(data, opts)?
+    while r.next(data)? is .Some(f) {
+        if f.number() == 1u32 && f.wire() is .LengthDelimited {
+            greeting = r.string(data, f)?
+        }
+    }
+    GreetResp { greeting }
+}
+
+@derive(Copy)
+priv struct GreetService {
+    pub calls: u64 = 0
+    pub return_blank: bool = false
+}
+
+impl UnaryMethod<GreetReq, GreetResp> for GreetService {
+    fn decode_request(_h: Self, data: [u8], options: proto.Options) -> GreetReq fails { proto.Error } {
+        GreetReq.decode(data, options)?
+    }
+    fn encode_response(_h: Self, resp: GreetResp) -> Vec<u8> {
+        GreetResp.encode(resp)
+    }
+    fn validate_request(_h: Self, mut req: GreetReq) fails { grpc.Status } {
+        shape.normalize(mut req)
+        check(req)?
+    }
+    fn validate_response(_h: Self, resp: GreetResp) fails { grpc.Status } {
+        check_response(resp)?
+    }
+    fn handle(mut h: Self, mut _call: grpc.ServerCall, move req: GreetReq) -> GreetResp fails { grpc.Status } {
+        h.calls += 1
+        if h.return_blank {
+            return GreetResp { greeting: "   " }
+        }
+        GreetResp { greeting: "Hello, ${req.name}!" }
+    }
+}
+
+priv fn make_test_call(stream: u32, path: str) -> grpc.ServerCall {
+    grpc.ServerCall.new(
+        stream,
+        path.clone(),
+        grpc.Metadata.new(),
+        .Identity,
+        .None,
+        grpc.EnvelopeLimits.default(),
+        .Open,
+    )
+}
+
+test "handle_unary normalizes valid request and skips handler on invalid request" {
+    let ran: u64 = 0
+    let ok_resp = handle_unary(GreetReq { name: "  Ada  " }) { move req =>
+        ran += 1
+        GreetResp { greeting: "Hi, ${req.name}" }
+    }?
+    assert ran == 1
+    assert ok_resp.greeting == "Hi, Ada"
+
+    let caught: Option<grpc.Status> = try {
+        let _ = handle_unary(GreetReq { name: " " }) { move req =>
+            ran += 1
+            GreetResp { greeting: req.name }
+        }?
+        .None
+    } catch {
+        st => .Some(st)
+    }
+    assert ran == 1
+    let .Some(st) = caught else { assert false; return }
+    assert st.code is .InvalidArgument
+    let issues = issues_from_status(st)
+    assert issues.len() == 1
+    assert issues[0].path == "/name"
+}
+
+test "handle_unary_checked rejects invalid response with Internal" {
+    let caught: Option<grpc.Status> = try {
+        let _ = handle_unary_checked(GreetReq { name: "Grace" }) { move _req =>
+            GreetResp { greeting: "   " }
+        }?
+        .None
+    } catch {
+        st => .Some(st)
+    }
+    let .Some(st) = caught else { assert false; return }
+    assert st.code is .Internal
+    let issues = issues_from_status(st)
+    assert issues.len() == 1
+    assert issues[0].path == "/greeting"
+    assert issues[0].code is .NotBlank
+}
+
+priv struct HandlerProtoOrder {
+    pub order_id: str = ""
+}
+
+priv fn check_handler_order(o: HandlerProtoOrder, mut ctx: shape.Context) {
+    field(mut ctx, "order_id") { mut c =>
+        if o.order_id.len() == 0 {
+            c.record(.NotBlank, "order_id is required")
+        }
+    }
+}
+
+priv fn check_handler_code(code: i32, mut ctx: shape.Context) {
+    if code <= 0 {
+        ctx.record(.Gt, "response code must be positive")
+    }
+}
+
+test "handle_unary_with and handle_unary_with_checked work on external structs" {
+    let ran: u64 = 0
+
+    let ok_code = handle_unary_with_checked(
+        HandlerProtoOrder { order_id: "ord-7" },
+        check_handler_order,
+        check_handler_code,
+    ) { move _o =>
+        ran += 1
+        200
+    }?
+    assert ran == 1
+    assert ok_code == 200
+
+    let bad_req: Option<grpc.Status> = try {
+        let _: i32 = handle_unary_with(HandlerProtoOrder {}, check_handler_order) { move _o =>
+            ran += 1
+            200i32
+        }?
+        .None
+    } catch {
+        st => .Some(st)
+    }
+    assert ran == 1
+    let .Some(st1) = bad_req else { assert false; return }
+    assert st1.code is .InvalidArgument
+    assert issues_from_status(st1)[0].path == "/order_id"
+
+    let bad_resp: Option<grpc.Status> = try {
+        let _ = handle_unary_with_checked(
+            HandlerProtoOrder { order_id: "ord-8" },
+            check_handler_order,
+            check_handler_code,
+        ) { move _o => 0 }?
+        .None
+    } catch {
+        st => .Some(st)
+    }
+    let .Some(st2) = bad_resp else { assert false; return }
+    assert st2.code is .Internal
+    assert issues_from_status(st2)[0].code is .Gt
+}
+
+test "dispatch_unary_checked decodes, validates, sends response, and finishes call" {
+    let call = make_test_call(1u32, "/greet.v1.Greeter/Greet")
+    let payload = GreetReq.encode(GreetReq { name: "  Linus  " })
+    dispatch_unary_checked(
+        mut call,
+        payload.view_of(),
+        { data, opts => try GreetReq.decode(data, opts) },
+        { resp => GreetResp.encode(resp) },
+    ) { move req =>
+        GreetResp { greeting: "Welcome, ${req.name}" }
+    }?
+    assert call.is_closed()
+    let actions = call.take_actions()
+    assert actions.len() == 2
+    match actions[0] {
+        .Message { payload: out } => {
+            let decoded = GreetResp.decode(out.view_of(), proto.Options.standard())?
+            assert decoded.greeting == "Welcome, Linus"
+        }
+        _ => assert false,
+    }
+    match actions[1] {
+        .Trailers { status, .. } => assert status.code is .Ok,
+        _ => assert false,
+    }
+}
+
+test "UnaryServer end-to-end through grpc.ServerHandler handles valid, invalid, response error, cardinality, and cancel" {
+    let server = UnaryServer.new<GreetService, GreetReq, GreetResp>(
+        "/greet.v1.Greeter/Greet",
+        GreetService {},
+    )
+
+    // 1. Valid request.
+    let call1 = make_test_call(1u32, "/greet.v1.Greeter/Greet")
+    grpc.ServerHandler.start(mut server, mut call1)?
+    assert server.active_calls() == 1
+    grpc.ServerHandler.message(mut server, mut call1, GreetReq.encode(GreetReq { name: "  Ada  " }))?
+    grpc.ServerHandler.half_close(mut server, mut call1)?
+    assert server.active_calls() == 0
+    assert call1.is_closed()
+    let actions1 = call1.take_actions()
+    assert actions1.len() == 2
+    match actions1[0] {
+        .Message { payload } => {
+            let resp = GreetResp.decode(payload.view_of(), proto.Options.standard())?
+            assert resp.greeting == "Hello, Ada!"
+        }
+        _ => assert false,
+    }
+
+    // 2. Invalid request -> InvalidArgument with structured details, handler NOT called.
+    let call2 = make_test_call(3u32, "/greet.v1.Greeter/Greet")
+    grpc.ServerHandler.start(mut server, mut call2)?
+    grpc.ServerHandler.message(mut server, mut call2, GreetReq.encode(GreetReq { name: "a" }))?
+    let err2: Option<grpc.Status> = try {
+        grpc.ServerHandler.half_close(mut server, mut call2)?
+        .None
+    } catch {
+        st => .Some(st)
+    }
+    let .Some(st2) = err2 else { assert false; return }
+    assert st2.code is .InvalidArgument
+    assert issues_from_status(st2)[0].path == "/name"
+    assert server.active_calls() == 0
+
+    // 3. Unknown method -> Unimplemented.
+    let call3 = make_test_call(5u32, "/greet.v1.Greeter/Other")
+    let err3: Option<grpc.Status> = try {
+        grpc.ServerHandler.start(mut server, mut call3)?
+        .None
+    } catch {
+        st => .Some(st)
+    }
+    let .Some(st3) = err3 else { assert false; return }
+    assert st3.code is .Unimplemented
+
+    // 4. Zero messages -> InvalidArgument.
+    let call4 = make_test_call(7u32, "/greet.v1.Greeter/Greet")
+    grpc.ServerHandler.start(mut server, mut call4)?
+    let err4: Option<grpc.Status> = try {
+        grpc.ServerHandler.half_close(mut server, mut call4)?
+        .None
+    } catch {
+        st => .Some(st)
+    }
+    let .Some(st4) = err4 else { assert false; return }
+    assert st4.code is .InvalidArgument
+
+    // 5. Two messages -> InvalidArgument.
+    let call5 = make_test_call(9u32, "/greet.v1.Greeter/Greet")
+    grpc.ServerHandler.start(mut server, mut call5)?
+    grpc.ServerHandler.message(mut server, mut call5, GreetReq.encode(GreetReq { name: "Ada" }))?
+    let err5: Option<grpc.Status> = try {
+        grpc.ServerHandler.message(mut server, mut call5, GreetReq.encode(GreetReq { name: "Grace" }))?
+        .None
+    } catch {
+        st => .Some(st)
+    }
+    let .Some(st5) = err5 else { assert false; return }
+    assert st5.code is .InvalidArgument
+    assert server.active_calls() == 0
+
+    // 6. Cancel cleans up pending state.
+    let call6 = make_test_call(11u32, "/greet.v1.Greeter/Greet")
+    grpc.ServerHandler.start(mut server, mut call6)?
+    assert server.active_calls() == 1
+    grpc.ServerHandler.cancel(mut server, mut call6, .DeadlineExceeded)
+    assert server.active_calls() == 0
+
+    // Verify handler ran only once (for call1).
+    let inner = server.into_handler()
+    assert inner.calls == 1
+
+    // 7. Invalid response -> Internal with structured details.
+    let bad_server = UnaryServer.new<GreetService, GreetReq, GreetResp>(
+        "/greet.v1.Greeter/Greet",
+        GreetService { return_blank: true },
+    )
+    let call7 = make_test_call(13u32, "/greet.v1.Greeter/Greet")
+    grpc.ServerHandler.start(mut bad_server, mut call7)?
+    grpc.ServerHandler.message(mut bad_server, mut call7, GreetReq.encode(GreetReq { name: "Grace" }))?
+    let err7: Option<grpc.Status> = try {
+        grpc.ServerHandler.half_close(mut bad_server, mut call7)?
+        .None
+    } catch {
+        st => .Some(st)
+    }
+    let .Some(st7) = err7 else { assert false; return }
+    assert st7.code is .Internal
+    assert issues_from_status(st7)[0].path == "/greeting"
+}

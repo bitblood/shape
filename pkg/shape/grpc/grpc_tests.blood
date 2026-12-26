@@ -1,0 +1,142 @@
+namespace shape.grpc
+
+test "to_status and from_status round-trip single and multiple issues losslessly" {
+    let single = shape.Error.single("/email", .Format, "Must be a valid email address")
+    let st = to_status(single)
+    assert st.code is .InvalidArgument
+    assert st.message == "/email: Must be a valid email address"
+    assert st.details_wire() is .Some(_)
+
+    let .Some(decoded) = from_status(st) else { assert false; return }
+    assert decoded == single
+
+    let multi = shape.Error {
+        issues: [
+            shape.Issue {
+                path: "/user/name",
+                code: .MinLen,
+                message: "Must contain at least 2 characters",
+                at: .None,
+                field: .Some("name"),
+            },
+            shape.Issue {
+                path: "/user/age",
+                code: .Min,
+                message: "Must be greater than or equal to 18",
+                at: .Some(42),
+                field: .None,
+            },
+        ],
+        truncated: true,
+    }
+    let mst = to_status(multi)
+    assert mst.code is .InvalidArgument
+    assert mst.message == "validation failed (2 issues): /user/name: Must contain at least 2 characters"
+    let .Some(mdec) = from_status(mst) else { assert false; return }
+    assert mdec == multi
+    let issues = issues_from_status(mst)
+    assert issues.len() == 2
+    assert issues[0].path == "/user/name"
+    assert issues[1].code is .Min
+}
+
+test "to_internal_status and to_status_with_code preserve status code and details" {
+    let err = shape.Error.single("/id", .NotBlank, "Must not be blank")
+    let internal = to_internal_status(err)
+    assert internal.code is .Internal
+    let .Some(dec_internal) = from_status(internal) else { assert false; return }
+    assert dec_internal == err
+
+    let precond = to_status_with_code(err, .FailedPrecondition)
+    assert precond.code is .FailedPrecondition
+    let .Some(dec_pre) = from_status(precond) else { assert false; return }
+    assert dec_pre == err
+}
+
+test "from_status returns None for status without details and decodes BadRequest fallback" {
+    let plain = grpc.Status.invalid_argument("plain error")
+    assert from_status(plain) is .None
+    assert issues_from_status(plain).len() == 0
+
+    // Simulate a non-Shape gRPC server sending only google.rpc.BadRequest.
+    let fv1 = proto.Writer.new()
+    fv1.string(1, "/items/0/qty")
+    fv1.string(2, "Must be greater than 0")
+    fv1.string(3, "gt")
+    let fv2 = proto.Writer.new()
+    fv2.string(1, "token")
+    fv2.string(2, "Expired token")
+    fv2.string(3, "UNKNOWN_REASON")
+    let br = proto.Writer.new()
+    br.message(1, fv1.finish().view_of())
+    br.message(1, fv2.finish().view_of())
+    let any = proto.Writer.new()
+    any.string(1, BAD_REQUEST_TYPE_URL)
+    any.bytes(2, br.finish().view_of())
+    let gs = proto.Writer.new()
+    gs.int32(1, grpc.Code.InvalidArgument.to_u8().to_i32())
+    gs.string(2, "bad request")
+    gs.message(3, any.finish().view_of())
+
+    let st = grpc.Status.invalid_argument("bad request").with_details_bin(gs.finish().view_of())?
+    let .Some(parsed) = from_status(st) else { assert false; return }
+    assert parsed.issues.len() == 2
+    assert parsed.issues[0].path == "/items/0/qty"
+    assert parsed.issues[0].code is .Gt
+    assert parsed.issues[0].message == "Must be greater than 0"
+    assert parsed.issues[1].path == "token"
+    assert parsed.issues[1].code is .Custom
+    assert parsed.issues[1].message == "Expired token"
+}
+
+test "to_status details survive grpc response_trailers wire encoding and parsing" {
+    let err = shape.Error.single("/account/email", .Format, "Must be a valid email address")
+    let st = to_status(err)
+    let fields = grpc.response_trailers(st, grpc.Metadata.new())
+    let trailers = grpc.parse_trailers(fields)?
+    let wire_status = trailers.status_or_fallback(200)
+    assert wire_status.code is .InvalidArgument
+    let .Some(decoded) = from_status(wire_status) else { assert false; return }
+    assert decoded == err
+}
+
+test "proto_error_status maps wire decode errors to InvalidArgument with Decode issue" {
+    let perr = proto.Error { at: 7, fault: .TruncatedVarint }
+    let st = proto_error_status(perr)
+    assert st.code is .InvalidArgument
+    let .Some(decoded) = from_status(st) else { assert false; return }
+    assert decoded.issues.len() == 1
+    assert decoded.issues[0].code is .Decode
+    assert decoded.issues[0].at == .Some(7)
+}
+
+test "status Any values contain protobuf messages for both detail types" {
+    let err = shape.Error.single("/name", .MinLen, "Too short")
+    let .Some(wire) = to_status(err).details_wire() else { assert false; return }
+    let raw = wire.view_of()
+    let status = proto.Reader.new(raw, proto.Options.standard())?
+    let saw_shape = false
+    let saw_reason = false
+    while status.next(raw)? is .Some(field) {
+        if field.number() != 3u32 { continue }
+        let any = status.child(raw, field)?
+        let (url, bytes) = decode_any(mut any, raw)?
+        let data = bytes.view_of()
+        let detail = proto.Reader.new(data, proto.Options.standard())?
+        let .Some(first) = detail.next(data)? else { assert false; return }
+        assert first.number() == 1u32 && first.wire() is .LengthDelimited
+        if url == SHAPE_ERROR_TYPE_URL {
+            assert std.json.decode<shape.Error>(detail.string(data, first)?)? == err
+            saw_shape = true
+        } else if url == BAD_REQUEST_TYPE_URL {
+            let violation = detail.child(data, first)?
+            while violation.next(data)? is .Some(f) {
+                if f.number() == 3u32 {
+                    saw_reason = violation.string(data, f)? == "MIN_LEN"
+                }
+            }
+        }
+    }
+    assert saw_shape && saw_reason
+    assert reason_to_issue_code("MIN_LEN") is .MinLen
+}
