@@ -216,10 +216,15 @@ pub fn Description.render(d: Description, profile: Profile) -> std.json.Value fa
 /// Escape a definition identity for use as a local JSON Pointer URI fragment
 /// per RFC 6901 §6 (`~` -> `~0`, `/` -> `~1`, plus URI percent-encoding).
 pub fn shape.internal.escape_ref_fragment(id: str) -> str {
-    let out = std.bytes.Bytes.new()
-    let n = id.len()
-    for i in 0..n {
-        let b = id.byte(i)
+    let bytes: [u8] = id
+    // Most type names are already safe. A tilde is URI-safe but needs JSON Pointer escaping.
+    let first = for i in 0..bytes.len() {
+        if bytes[i] == 0x7e || !is_uri_unreserved_byte(bytes[i]) { break i }
+    } else { return id.clone() }
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    out.push_bytes(bytes[..first])
+    for i in first..bytes.len() {
+        let b = bytes[i]
         if b == 0x7e {
             out.push_byte(0x7e)
             out.push_byte(0x30)
@@ -279,8 +284,9 @@ priv fn schema_decimal(text: str) -> DecimalValue fails { Error } {
     }
 }
 
+// Render only checked bounds and the implicit limits of integer types.
+// checked_description already parsed the numbers and verified multipleOf.
 priv fn json_num_val(text: str, mut b: RenderBudget) -> std.json.Value fails { Error } {
-    let _dec = schema_decimal(text)?
     budget_charge(mut b, text.len())?
     std.json.Value.Number { value: std.json.Number { text: text.clone() } }
 }
@@ -694,17 +700,17 @@ pub fn Model.tag(move m: Model, tag_name: str) -> Model {
 }
 
 pub fn Model.field(move m: Model, move f: Field) -> Model {
-    m.fields.push(m.take_field(f, .None))
+    m.fields.push(m.take_field(move f, .None))
     m
 }
 
 // Keep the schema of a field, and move the rest of it to the model.
-priv fn Model.take_field(mut m: Model, f: Field, variant: Option<view str>) -> FieldSchema {
+priv fn Model.take_field(mut m: Model, move f: Field, variant: Option<view str>) -> FieldSchema {
     if m.mistake.is_none() {
         if f.mistake is .Some(mistake) { m.mistake = .Some(field_message(f.schema, m.id, variant, mistake)) }
     }
-    for d in f.uses { m.included.push(d.clone()) }
-    f.schema.clone()
+    for d in move f.uses { m.included.push(move d) }
+    f.schema
 }
 
 pub fn Model.unit(move m: Model, wire_name: str) -> Model {
@@ -717,8 +723,8 @@ pub fn Model.unit(move m: Model, wire_name: str) -> Model {
 }
 
 pub fn Model.variant(move m: Model, wire_name: str, move fields: Vec<Field>) -> Model {
-    let fschemas: Vec<FieldSchema> = []
-    for f in fields { fschemas.push(m.take_field(f, .Some(wire_name))) }
+    let fschemas = Vec.with_capacity<FieldSchema>(fields.len())
+    for f in move fields { fschemas.push(m.take_field(move f, .Some(wire_name))) }
     m.variants.push(move VariantSchema {
         name: wire_name.clone(),
         wire_name: wire_name.clone(),
@@ -886,18 +892,26 @@ pub fn Model.build(move m: Model) -> Description fails { Error } {
         for other in move inner { waiting.push(move other) }
         models.push(move next)
     }
-    for model in models { model.add_to(mut g)? }
+    for model in mut models { model.add_to(mut g)? }
     for model in models { for d in model.included { add_all_definitions(mut g, d)? } }
     g.finish(move root)?
 }
 
 // Add the definition of the model itself and the built-in formats it uses.
-priv fn Model.add_to(m: Model, mut g: GraphBuilder) fails { Error } {
+priv fn Model.add_to(mut m: Model, mut g: GraphBuilder) fails { Error } {
     if m.mistake is .Some(mistake) { fail unsound(mistake) }
     if model_problem(m) is .Some(problem) { fail unsound(problem) }
+    // Reserve the model's position before its formats. The graph already
+    // has those formats if the same model was defined earlier.
+    let fresh = g.begin_type(m.id)
+    if fresh {
+        if m.kind is .Value { inner } { add_builtin(mut g, inner)? }
+        for f in m.fields { add_builtin(mut g, f.ty)? }
+        for v in m.variants { for f in v.fields { add_builtin(mut g, f.ty)? } }
+    }
     let kind: TypeKind = match m.kind {
-        .Record => .Record { fields: m.fields.clone(), deny_unknown_fields: m.deny_unknown },
-        .Enum => .Enum { variants: m.variants.clone(), tag: m.tag.clone(), deny_unknown_fields: m.deny_unknown },
+        .Record => .Record { fields: std.mem.take(mut m.fields), deny_unknown_fields: m.deny_unknown },
+        .Enum => .Enum { variants: std.mem.take(mut m.variants), tag: m.tag.clone(), deny_unknown_fields: m.deny_unknown },
         .Value { inner } => .Value {
             inner: inner.clone(),
             format: m.format.clone(),
@@ -905,10 +919,11 @@ priv fn Model.add_to(m: Model, mut g: GraphBuilder) fails { Error } {
         },
     }
     let ts = TypeSchema { id: m.id.clone(), name: m.short_name.clone(), kind, metadata: m.metadata.clone() }
-    if !add_definition(mut g, ts) { fail conflict_error(m.id, m.id) }
-    if m.kind is .Value { inner } { add_builtin(mut g, inner)? }
-    for f in m.fields { add_builtin(mut g, f.ty)? }
-    for v in m.variants { for f in v.fields { add_builtin(mut g, f.ty)? } }
+    if fresh {
+        g.add_type(move ts)
+    } else if !add_definition(mut g, ts) {
+        fail conflict_error(m.id, m.id)
+    }
 }
 
 // --- Combining descriptions ---
@@ -981,44 +996,51 @@ pub fn Description.scoped(d: Description, name: str) -> Description fails { Erro
         let shared = if builtin_format_id(ts.id) is .Some(format) { ts == builtin_format_schema(format) } else { false }
         names.push(if shared { ts.id.clone() } else if ts.id == root_id { name.clone() } else { "$name.${ts.id}" })
     }
-    let defs: Vec<TypeSchema> = []
+    let defs = Vec.with_capacity<TypeSchema>(d.defs.len())
     for i in 0..d.defs.len() {
-        let old = d.defs[i]
-        let ts = old.clone()
-        ts.id = names[i].clone()
-        ts.kind = match old.kind {
-            .Record { fields, deny_unknown_fields } => .Record { fields: renamed_fields(d, fields, names), deny_unknown_fields },
+        let copy = d.defs[i].clone()
+        copy.id = names[i].clone()
+        copy.kind = match move copy.kind {
+            .Record { fields, deny_unknown_fields } => {
+                rename_fields(d, mut fields, names)
+                .Record { fields, deny_unknown_fields }
+            }
             .Enum { variants, tag, deny_unknown_fields } => {
-                let copies = variants.clone()
-                for v in mut copies { v.fields = renamed_fields(d, v.fields, names) }
-                .Enum { variants: copies, tag: tag.clone(), deny_unknown_fields }
+                for v in mut variants { rename_fields(d, mut v.fields, names) }
+                .Enum { variants, tag, deny_unknown_fields }
             }
             .Value { inner, format, constraints } => .Value {
-                inner: renamed(d, inner, names), format: format.clone(), constraints: constraints.clone(),
+                inner: renamed(d, move inner, names), format, constraints,
             },
         }
-        defs.push(move ts)
+        defs.push(move copy)
     }
-    checked_description(renamed(d, d.root, names), move defs)?
+    checked_description(renamed(d, d.root.clone(), names), move defs)?
 }
 
-priv fn renamed_fields(d: Description, fields: [FieldSchema], names: [str]) -> Vec<FieldSchema> {
-    let out: Vec<FieldSchema> = []
-    for f in fields {
-        let copy = f.clone()
-        copy.ty = renamed(d, f.ty, names)
-        out.push(move copy)
+priv fn rename_fields(d: Description, mut fields: Vec<FieldSchema>, names: [str]) {
+    for f in mut fields {
+        let ty = std.mem.replace(mut f.ty, .Bool)
+        f.ty = renamed(d, move ty, names)
     }
-    out
 }
 
-priv fn renamed(d: Description, ty: TypeRef, names: [str]) -> TypeRef {
-    match ty {
-        .Vec { item } => .Vec { item: Box.new(renamed(d, item.view(), names)) },
-        .Map { value } => .Map { value: Box.new(renamed(d, value.view(), names)) },
-        .Nullable { inner } => .Nullable { inner: Box.new(renamed(d, inner.view(), names)) },
-        .Named { id } => .Named { id: if position_of(d, id) is .Some(at) { names[at].clone() } else { id.clone() } },
-        _ => ty.clone(),
+priv fn renamed(d: Description, move ty: TypeRef, names: [str]) -> TypeRef {
+    match move ty {
+        .Vec { item } => {
+            item.set(renamed(d, item.take(), names))
+            .Vec { item }
+        }
+        .Map { value } => {
+            value.set(renamed(d, value.take(), names))
+            .Map { value }
+        }
+        .Nullable { inner } => {
+            inner.set(renamed(d, inner.take(), names))
+            .Nullable { inner }
+        }
+        .Named { id } => .Named { id: if position_of(d, id) is .Some(at) { names[at].clone() } else { id } },
+        other => other,
     }
 }
 

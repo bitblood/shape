@@ -1080,3 +1080,56 @@ test "a model has the number rules and labels that a field has" {
     let .Err(err) = try Model.value("t.Name", .Str).examples("Ada").build() else { assert(false); return }
     assert err.issues[0].message.contains("`examples` needs a JSON list")
 }
+
+// One nullable wrapper per field, plus the graph and its index. Moving fields
+// into the builder must not make a fresh copy of the wrappers at every step.
+@budget(max_heap_allocs: 120)
+priv fn build_optional_record() -> Description fails { Error } {
+    let m = Model.record("app.Row")
+    for i in 0..32 { m = m.field(Field.i64("identifier_$i").optional()) }
+    m.build()?
+}
+
+test "building a record reuses its optional fields" {
+    let row = build_optional_record()?
+    assert row.is_valid_json(r#"{"identifier_31":5}"#)
+    assert !row.is_valid_json(r#"{"identifier_0":false}"#)
+}
+
+@budget(max_heap_allocs: 60)
+priv fn scope_record(d: Description) -> Description fails { Error } {
+    d.scoped("Copy")?
+}
+
+test "scoping a record makes only one copy of each optional field" {
+    let row = build_optional_record()?
+    let copy = scope_record(row)?
+    assert row.find_def("app.Row").is_some()
+    assert copy.find_def("Copy").is_some()
+    assert copy.is_valid_json(r#"{"identifier_31":null}"#)
+    assert !copy.is_valid_json(r#"{"identifier_31":false}"#)
+}
+
+// A long decimal needs a heap allocation for the JSON number itself. The
+// description already checked each multiple, so rendering can just copy it.
+@budget(max_heap_allocs: 130)
+priv fn render_decimal_fields(d: Description) -> std.json.Value fails { Error } {
+    d.render(.Draft2020_12)?
+}
+
+test "rendering keeps exact decimal limits without parsing them again" {
+    let step = "0.000000000000000000000001"
+    let m = Model.record("app.Row")
+    for i in 0..32 { m = m.field(Field.f64("rate_$i").multiple_of_exact("$step$i")) }
+    let doc = render_decimal_fields(m.build()?)?
+    let rate = doc.get("properties")?.get("rate_31")?
+    assert std.json.encode(rate.get("multipleOf")?) == "${step}31"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn short_fragment(id: str) -> str { shape.internal.escape_ref_fragment(id) }
+
+test "ordinary schema references need no temporary buffer" {
+    assert short_fragment("app.User_v1-2") == "app.User_v1-2"
+    assert shape.internal.escape_ref_fragment("app.User~/café %") == "app.User~0~1caf%C3%A9%20%25"
+}

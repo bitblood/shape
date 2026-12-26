@@ -39,19 +39,17 @@ priv fn integer_draft_constraints(c: Constraints, signed: bool, bits: u8) -> Con
     let result = c.clone()
     let lo = int_implicit_min(signed, bits)
     let hi = int_implicit_max(signed, bits)
-    let lower = schema_decimal(lo)?
-    let upper = schema_decimal(hi)?
     let need_min = if c.min is .Some(v) {
-        shape.internal.decimal_cmp(schema_decimal(v)?, lower) == .Less
+        shape.internal.decimal_cmp(schema_decimal(v)?, schema_decimal(lo)?) == .Less
     } else if c.gt is .Some(v) {
-        shape.internal.decimal_cmp(schema_decimal(v)?, lower) == .Less
+        shape.internal.decimal_cmp(schema_decimal(v)?, schema_decimal(lo)?) == .Less
     } else {
         true
     }
     let need_max = if c.max is .Some(v) {
-        shape.internal.decimal_cmp(schema_decimal(v)?, upper) == .Greater
+        shape.internal.decimal_cmp(schema_decimal(v)?, schema_decimal(hi)?) == .Greater
     } else if c.lt is .Some(v) {
-        shape.internal.decimal_cmp(schema_decimal(v)?, upper) == .Greater
+        shape.internal.decimal_cmp(schema_decimal(v)?, schema_decimal(hi)?) == .Greater
     } else {
         true
     }
@@ -103,9 +101,6 @@ priv fn push_constraints(mut o: std.json.ObjectBuilder, c: Constraints, is_map: 
         obj_push(mut o, "exclusiveMaximum", json_num_val(v, mut b)?, mut b)?
     }
     if c.multiple_of is .Some(v) {
-        if !decimal_is_positive(schema_decimal(v)?) {
-            fail Error.single("", .UnsupportedProfile, "multipleOf must be positive")
-        }
         obj_push(mut o, "multipleOf", json_num_val(v, mut b)?, mut b)?
     }
     if c.min_len is .Some(v) {
@@ -217,8 +212,11 @@ priv fn push_type_ref(
 priv fn render_field(f: FieldSchema, d: Description, ctx: RenderCtx, mut b: RenderBudget) -> std.json.Value fails { Error } {
     budget_enter(mut b)?
     let o = std.json.object()
-    let limits = if ctx.strict { Constraints {} } else { f.constraints.clone() }
-    push_type_ref(mut o, f.ty, limits, d, ctx, mut b)?
+    if ctx.strict {
+        push_type_ref(mut o, f.ty, Constraints {}, d, ctx, mut b)?
+    } else {
+        push_type_ref(mut o, f.ty, f.constraints, d, ctx, mut b)?
+    }
     if !ctx.strict && f.default_value is .Literal { value } {
         check_schema_tree(value, b.depth)?
         budget_charge(mut b, std.json.encode(value).len())?
