@@ -54,6 +54,57 @@ pub fn shape.internal.check_str_ends_with(s: str, suffix: str, mut ctx: Context)
     }
 }
 
+pub fn shape.internal.check_str_contains(s: str, needle: str, mut ctx: Context) {
+    if ctx.stopped() {
+        return
+    }
+    if !s.contains(needle) {
+        ctx.record(.Contains, contains_message(needle))
+    }
+}
+
+pub fn shape.internal.check_str_not_blank(s: str, mut ctx: Context) {
+    if ctx.stopped() {
+        return
+    }
+    for c in s.chars() {
+        if !std.text.is_whitespace(c) {
+            return
+        }
+    }
+    ctx.record(.NotBlank, "Must not be blank")
+}
+
+pub fn shape.internal.check_str_ascii(s: str, mut ctx: Context) {
+    if ctx.stopped() {
+        return
+    }
+    if !std.text.is_ascii(s) {
+        ctx.record(.Ascii, "Must contain only ASCII characters")
+    }
+}
+
+priv fn ascii_alphanumeric(s: str) -> bool {
+    for i in 0..s.len() {
+        if !std.text.is_ascii_alnum(s.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn shape.internal.check_str_alphanumeric(s: str, mut ctx: Context) {
+    if !ctx.stopped() && !ascii_alphanumeric(s) {
+        ctx.record(.Alphanumeric, "Must contain only letters and digits")
+    }
+}
+
+pub fn shape.internal.check_str_lowercase(s: str, mut ctx: Context) {
+    if !ctx.stopped() && has_ascii_upper(s) { ctx.record(.Lowercase, "Must be lowercase") }
+}
+
+pub fn shape.internal.check_str_uppercase(s: str, mut ctx: Context) {
+    if !ctx.stopped() && has_ascii_lower(s) { ctx.record(.Uppercase, "Must be uppercase") }
+}
+
 pub fn shape.internal.check_items_min(len: u64, min: u64, mut ctx: Context) {
     if ctx.stopped() {
         return
@@ -317,4 +368,21 @@ pub fn shape.internal.with_item_constraints(collection: Constraints, item: Const
         out.items = .Some(Box.new(item.clone()))
     }
     out
+}
+
+
+priv fn has_ascii_upper(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 0x41 && b <= 0x5a { return true }
+    }
+    false
+}
+
+priv fn has_ascii_lower(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 0x61 && b <= 0x7a { return true }
+    }
+    false
 }

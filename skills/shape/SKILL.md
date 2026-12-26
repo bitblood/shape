@@ -28,6 +28,11 @@ test "read a user" {
 - **Exact names:** `blood map --sig 'shape.*'` and `blood show --docs shape.parse`.
 - **Permissions:** `shape` needs none. `shape.http` and `shape.mcp` are separate packages that do. Copy their `package.blood` blocks from "Install for HTTP" and "Install for MCP" in the README.
 
+## String rules and built-in format types
+
+- **`@shape.Str` validation rules (10):** `min_len` (`.MinLen`), `max_len` (`.MaxLen`), `starts_with` (`.StartsWith`), `ends_with` (`.EndsWith`), `contains` (`.Contains`), `not_blank: true` (`.NotBlank`), `ascii: true` (`.Ascii`), `alphanumeric: true` (`.Alphanumeric`), `lowercase: true` (`.Lowercase`), `uppercase: true` (`.Uppercase`).
+- **Built-in format types in `shape.*` (20):** `Email` (`email`), `Uuid` (`uuid`), `Ulid` (`ulid`), `Uri` (`uri`), `Url` (`url`), `Slug` (`slug`), `Date` (`date`), `Time` (`time`), `DateTime` (`date-time`), `Duration` (`duration`), `Ipv4` (`ipv4`), `Ipv6` (`ipv6`), `Ip` (`ip`), `Cidr` (`cidr`), `Hostname` (`hostname`), `Phone` (`e164`), `Semver` (`semver`), `Hex` (`hex`), `Base64` (`base64`), `HexColor` (`hex-color`). Each has a `shape.is_valid_*` function and `shape.TypeRef.*` / `shape.Field.*` builders.
+
 ## Mistakes the compiler does not report
 
 - **Reading with `std.json.decode`** skips every rule. Use `shape.parse`. For writing, `std.json.encode` is right.

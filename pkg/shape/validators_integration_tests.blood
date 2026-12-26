@@ -1,0 +1,210 @@
+namespace shape_validators_tests
+
+@derive(shape.Schema)
+pub struct AllFormats {
+    pub time: shape.Time
+    pub duration: shape.Duration
+    pub url: shape.Url
+    pub ip: shape.Ip
+    pub cidr: shape.Cidr
+    pub ulid: shape.Ulid
+    pub slug: shape.Slug
+    pub phone: shape.Phone
+    pub semver: shape.Semver
+    pub hex: shape.Hex
+    pub base64: shape.Base64
+    pub hex_color: shape.HexColor
+}
+
+test "derived struct with all 12 new built-in format types parses and validates" {
+    let valid_json = r##"{
+        "time": "14:30:00Z",
+        "duration": "P1Y2M3DT4H5M6S",
+        "url": "https://example.com/api?v=1",
+        "ip": "2001:db8::1",
+        "cidr": "10.0.0.0/8",
+        "ulid": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "slug": "my-api-v2",
+        "phone": "+14155552671",
+        "semver": "1.2.3-beta.1+build.42",
+        "hex": "deadBEEF09",
+        "base64": "SGVsbG8=",
+        "hex_color": "#1a2B3c"
+    }"##
+
+    let parsed = shape.parse<AllFormats>(valid_json)?
+    assert shape.is_valid(parsed)
+    assert parsed.time.value == "14:30:00Z"
+    assert parsed.duration.value == "P1Y2M3DT4H5M6S"
+    assert parsed.url.value == "https://example.com/api?v=1"
+    assert parsed.ip.value == "2001:db8::1"
+    assert parsed.cidr.value == "10.0.0.0/8"
+    assert parsed.ulid.value == "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+    assert parsed.slug.value == "my-api-v2"
+    assert parsed.phone.value == "+14155552671"
+    assert parsed.semver.value == "1.2.3-beta.1+build.42"
+    assert parsed.hex.value == "deadBEEF09"
+    assert parsed.base64.value == "SGVsbG8="
+    assert parsed.hex_color.value == "#1a2B3c"
+}
+
+test "derived struct reports Format issues with exact paths and messages for all 12 new format types" {
+    let invalid_json = r#"{
+        "time": "25:00:00Z",
+        "duration": "P",
+        "url": "ftp://example.com",
+        "ip": "999.0.0.1",
+        "cidr": "10.0.0.0/33",
+        "ulid": "not-a-ulid",
+        "slug": "Bad_Slug!",
+        "phone": "4155552671",
+        "semver": "1.2",
+        "hex": "xyz",
+        "base64": "!!!",
+        "hex_color": "123456"
+    }"#
+
+    let .Err(err) = try shape.parse<AllFormats>(invalid_json) else {
+        assert false
+        return
+    }
+    let expected = [
+        ("/time", "Must be a valid time with a time zone"),
+        ("/duration", "Must be a valid ISO 8601 duration"),
+        ("/url", "Must be a valid HTTP or HTTPS URL"),
+        ("/ip", "Must be a valid IPv4 or IPv6 address"),
+        ("/cidr", "Must be a valid CIDR network range"),
+        ("/ulid", "Must be a valid ULID"),
+        ("/slug", "Must be a valid URL slug"),
+        ("/phone", "Must be a valid E.164 phone number"),
+        ("/semver", "Must be a valid semantic version"),
+        ("/hex", "Must contain only hexadecimal digits"),
+        ("/base64", "Must be valid Base64"),
+        ("/hex_color", "Must be a valid hex color"),
+    ]
+    assert err.issues.len() == expected.len()
+    for i in 0..expected.len() {
+        let (path, message) = expected[i]
+        assert err.issues[i].code == .Format
+        assert err.issues[i].path == path
+        assert err.issues[i].message == message
+    }
+}
+
+test "json_schema emits all 12 new format defs with their JSON Schema format names" {
+    let doc = shape.json_schema<AllFormats>()?
+    let defs = doc.get("$$defs")?
+    let expected = [
+        ("shape.Time", "time"),
+        ("shape.Duration", "duration"),
+        ("shape.Url", "url"),
+        ("shape.Ip", "ip"),
+        ("shape.Cidr", "cidr"),
+        ("shape.Ulid", "ulid"),
+        ("shape.Slug", "slug"),
+        ("shape.Phone", "e164"),
+        ("shape.Semver", "semver"),
+        ("shape.Hex", "hex"),
+        ("shape.Base64", "base64"),
+        ("shape.HexColor", "hex-color"),
+    ]
+    for (def_id, format_name) in expected {
+        let def = defs.get(def_id)?
+        assert def.get("type")?.as_str() == .Some("string")
+        assert def.get("format")?.as_str() == .Some(format_name.clone())
+    }
+}
+
+@derive(shape.Schema)
+pub struct TextRulesModel {
+    @shape.Str(contains: "core")
+    pub contains_field: str
+    @shape.Str(not_blank: true)
+    pub not_blank_field: str
+    @shape.Str(ascii: true)
+    pub ascii_field: str
+    @shape.Str(alphanumeric: true)
+    pub alnum_field: str
+    @shape.Str(lowercase: true)
+    pub lower_field: str
+    @shape.Str(uppercase: true)
+    pub upper_field: str
+    @shape.Str(not_blank: true, alphanumeric: true)
+    pub opt_code: Option<str>
+    @shape.Str(contains: "v", ascii: true, lowercase: true)
+    pub tags: Vec<str>
+    @shape.Str(contains: "api")
+    pub endpoint: shape.Slug
+}
+
+test "derived struct with all 6 new Str rules accepts valid values across str, Option, Vec, and format" {
+    let valid_json = r#"{
+        "contains_field": "my-core-service",
+        "not_blank_field": "hello",
+        "ascii_field": "plain-ascii-123!",
+        "alnum_field": "User42",
+        "lower_field": "all-lower_123",
+        "upper_field": "ALL-UPPER_123",
+        "opt_code": "Token99",
+        "tags": ["v1", "v2-beta"],
+        "endpoint": "public-api-v1"
+    }"#
+    let parsed = shape.parse<TextRulesModel>(valid_json)?
+    assert shape.is_valid(parsed)
+    assert parsed.opt_code == .Some("Token99")
+    assert parsed.tags == ["v1", "v2-beta"]
+    assert parsed.endpoint.value == "public-api-v1"
+
+    let with_null = r#"{
+        "contains_field": "core",
+        "not_blank_field": "x",
+        "ascii_field": "",
+        "alnum_field": "abc123",
+        "lower_field": "abc",
+        "upper_field": "ABC",
+        "opt_code": null,
+        "tags": [],
+        "endpoint": "api"
+    }"#
+    let parsed_null = shape.parse<TextRulesModel>(with_null)?
+    assert shape.is_valid(parsed_null)
+    assert parsed_null.opt_code.is_none()
+}
+
+test "derived struct with all 6 new Str rules reports exact codes and paths on invalid values" {
+    let invalid_json = r#"{
+        "contains_field": "other",
+        "not_blank_field": "   \t\n ",
+        "ascii_field": "café",
+        "alnum_field": "bad-id!",
+        "lower_field": "HasUpper",
+        "upper_field": "HasLower",
+        "opt_code": "   ",
+        "tags": ["v1", "BAD"],
+        "endpoint": "public-v1"
+    }"#
+    let .Err(err) = try shape.parse<TextRulesModel>(invalid_json) else {
+        assert false
+        return
+    }
+    let expected: Vec<(str, shape.IssueCode, str)> = [
+        ("/contains_field", .Contains, "Must contain \"core\""),
+        ("/not_blank_field", .NotBlank, "Must not be blank"),
+        ("/ascii_field", .Ascii, "Must contain only ASCII characters"),
+        ("/alnum_field", .Alphanumeric, "Must contain only letters and digits"),
+        ("/lower_field", .Lowercase, "Must be lowercase"),
+        ("/upper_field", .Uppercase, "Must be uppercase"),
+        ("/opt_code", .NotBlank, "Must not be blank"),
+        ("/opt_code", .Alphanumeric, "Must contain only letters and digits"),
+        ("/tags/1", .Contains, "Must contain \"v\""),
+        ("/tags/1", .Lowercase, "Must be lowercase"),
+        ("/endpoint", .Contains, "Must contain \"api\""),
+    ]
+    assert err.issues.len() == expected.len()
+    for i in 0..expected.len() {
+        let (path, code, message) = expected[i]
+        assert err.issues[i].path == path
+        assert err.issues[i].code == code
+        assert err.issues[i].message == message
+    }
+}

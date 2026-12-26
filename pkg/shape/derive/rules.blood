@@ -205,6 +205,12 @@ priv fn mk_slot_constraints(
             count_init(mut b, "max_len", c.text.max_len),
             text_init(mut b, "starts_with", c.text.starts_with),
             text_init(mut b, "ends_with", c.text.ends_with),
+            text_init(mut b, "contains", c.text.contains),
+            std.meta.FieldInit { name: "not_blank", value: std.meta.bool_lit(mut b, c.text.not_blank) },
+            std.meta.FieldInit { name: "ascii", value: std.meta.bool_lit(mut b, c.text.ascii) },
+            std.meta.FieldInit { name: "alphanumeric", value: std.meta.bool_lit(mut b, c.text.alphanumeric) },
+            std.meta.FieldInit { name: "lowercase", value: std.meta.bool_lit(mut b, c.text.lowercase) },
+            std.meta.FieldInit { name: "uppercase", value: std.meta.bool_lit(mut b, c.text.uppercase) },
         ],
         .Number | .Decimal => [
             decimal_init(mut b, "min", c.num.min),
@@ -998,16 +1004,41 @@ priv fn emit_number_checks(
 }
 
 // Definitions the generated text checks call.
-@derive(Copy)
 priv struct TextUses {
     min_fn: std.meta.Def
     max_fn: std.meta.Def
     starts_fn: std.meta.Def
     ends_fn: std.meta.Def
+    contains_fn: std.meta.Def
+    not_blank_fn: std.meta.Def
+    ascii_fn: std.meta.Def
+    alphanumeric_fn: std.meta.Def
+    lowercase_fn: std.meta.Def
+    uppercase_fn: std.meta.Def
 }
 
 priv fn text_uses(uses: Vec<std.meta.Def>, at: u64) -> TextUses {
-    TextUses { min_fn: uses[at], max_fn: uses[at + 1], starts_fn: uses[at + 2], ends_fn: uses[at + 3] }
+    TextUses {
+        min_fn: uses[at],
+        max_fn: uses[at + 1],
+        starts_fn: uses[at + 2],
+        ends_fn: uses[at + 3],
+        contains_fn: uses[at + 4],
+        not_blank_fn: uses[at + 5],
+        ascii_fn: uses[at + 6],
+        alphanumeric_fn: uses[at + 7],
+        lowercase_fn: uses[at + 8],
+        uppercase_fn: uses[at + 9],
+    }
+}
+
+priv fn mk_flag_check_call(
+    mut b: std.meta.Builder,
+    check: std.meta.Def,
+    value: std.meta.Expr,
+    ctx: std.meta.Expr,
+) -> std.meta.Expr {
+    std.meta.fn_call(mut b, check, [std.meta.read_arg(value), std.meta.inout_arg(ctx)])
 }
 
 priv fn mk_check_call(
@@ -1048,6 +1079,25 @@ priv fn emit_text_checks(
     if bounds.ends_with is .Some(suffix) {
         let affix = std.meta.str_lit(mut b, suffix)
         stmts.push(mk_check_call(mut b, u.ends_fn, text, affix, ctx_expr))
+    }
+    if bounds.contains is .Some(needle) {
+        let sub = std.meta.str_lit(mut b, needle)
+        stmts.push(mk_check_call(mut b, u.contains_fn, text, sub, ctx_expr))
+    }
+    if bounds.not_blank {
+        stmts.push(mk_flag_check_call(mut b, u.not_blank_fn, text, ctx_expr))
+    }
+    if bounds.ascii {
+        stmts.push(mk_flag_check_call(mut b, u.ascii_fn, text, ctx_expr))
+    }
+    if bounds.alphanumeric {
+        stmts.push(mk_flag_check_call(mut b, u.alphanumeric_fn, text, ctx_expr))
+    }
+    if bounds.lowercase {
+        stmts.push(mk_flag_check_call(mut b, u.lowercase_fn, text, ctx_expr))
+    }
+    if bounds.uppercase {
+        stmts.push(mk_flag_check_call(mut b, u.uppercase_fn, text, ctx_expr))
     }
 }
 
@@ -1117,6 +1167,18 @@ priv fn format_length(id: u8) -> (u64, Option<u64>) {
         "ipv6" => (2, .Some(45)),
         "hostname" => (1, .Some(253)),
         "uri" => (2, .None),
+        "time" => (9, .None),
+        "duration" => (3, .None),
+        "url" => (8, .None),
+        "ip" => (2, .Some(45)),
+        "cidr" => (4, .Some(49)),
+        "ulid" => (26, .Some(26)),
+        "slug" => (1, .None),
+        "e164" => (8, .Some(16)),
+        "semver" => (5, .None),
+        "hex" => (1, .None),
+        "base64" => (4, .None),
+        "hex-color" => (4, .Some(9)),
         _ => (0, .None),
     }
 }
@@ -1144,7 +1206,32 @@ priv fn affix_length(starts_with: str, ends_with: str) -> u64 {
     count_chars(head) + count_chars(tail) - count_chars(tail[0..shared])
 }
 
+// A required part of a string must itself meet every character restriction.
+priv fn required_text_problem(b: TextBounds) -> Option<str> {
+    if b.not_blank && b.max_len == .Some(0) { return crossed("not_blank", "max_len") }
+    if b.starts_with is .Some(prefix) {
+        if literal_problem(b, "starts_with", prefix) is .Some(problem) { return .Some(problem) }
+    }
+    if b.ends_with is .Some(suffix) {
+        if literal_problem(b, "ends_with", suffix) is .Some(problem) { return .Some(problem) }
+    }
+    if b.contains is .Some(needle) {
+        if b.max_len is .Some(n) && count_chars(needle) > n { return crossed("contains", "max_len") }
+        return literal_problem(b, "contains", needle)
+    }
+    .None
+}
+
+priv fn literal_problem(b: TextBounds, rule: str, text: str) -> Option<str> {
+    if b.ascii && !std.text.is_ascii(text) { return crossed(rule, "ascii") }
+    if b.alphanumeric && !ascii_alphanumeric(text) { return crossed(rule, "alphanumeric") }
+    if b.lowercase && has_ascii_upper(text) { return crossed(rule, "lowercase") }
+    if b.uppercase && has_ascii_lower(text) { return crossed(rule, "uppercase") }
+    .None
+}
+
 priv fn refuse_empty_text_rule(b: TextBounds, kind: TargetKind, loc: str) fails { std.meta.Refused } {
+    if required_text_problem(b) is .Some(reason) { fail std.meta.Refused { field: loc.clone(), reason } }
     let affixes = affix_length(b.starts_with ?? "", b.ends_with ?? "")
     if b.max_len is .Some(most) {
         if affixes > most {
@@ -1160,7 +1247,8 @@ priv fn refuse_empty_text_rule(b: TextBounds, kind: TargetKind, loc: str) fails 
         }
     }
     let .Some(limit) = longest else { return }
-    if affixes > limit || (b.min_len ?? 0) > limit {
+    let needle_len = if b.contains is .Some(n) { count_chars(n) } else { 0 }
+    if affixes > limit || needle_len > limit || (b.min_len ?? 0) > limit {
         fail std.meta.Refused { field: loc.clone(), reason: "the longest `${name}` has ${limit} characters, fewer than this rule needs" }
     }
 }

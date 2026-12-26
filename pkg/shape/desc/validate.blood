@@ -647,6 +647,24 @@ priv fn check_str_constraints_dyn(s: str, c: Constraints, mut ctx: Context) {
     if c.ends_with is .Some(suf) {
         shape.internal.check_str_ends_with(s, suf, mut ctx)
     }
+    if c.contains is .Some(needle) {
+        shape.internal.check_str_contains(s, needle, mut ctx)
+    }
+    if c.not_blank {
+        shape.internal.check_str_not_blank(s, mut ctx)
+    }
+    if c.ascii {
+        shape.internal.check_str_ascii(s, mut ctx)
+    }
+    if c.alphanumeric {
+        shape.internal.check_str_alphanumeric(s, mut ctx)
+    }
+    if c.lowercase {
+        shape.internal.check_str_lowercase(s, mut ctx)
+    }
+    if c.uppercase {
+        shape.internal.check_str_uppercase(s, mut ctx)
+    }
 }
 
 // Read one numeric limit of a description, or report that its text is not a number.

@@ -444,3 +444,21 @@ test "a value model over a built-in format brings the format" {
     assert d.is_valid_json(r#""a@b.co""#)
     assert !d.is_valid_json(r#""x""#) && !d.is_valid_json(r#""abc@def.co""#)
 }
+
+test "new text rules on non-text fields are refused by Model.build" {
+    assert_refused(try one_field(Field.bool("flag").contains("x")), "flag", "contains")
+    assert_refused(try one_field(Field.i64("count").not_blank()), "count", "not_blank")
+    assert_refused(try one_field(Field.bool("flag").ascii()), "flag", "ascii")
+    assert_refused(try one_field(Field.i64("count").alphanumeric()), "count", "alphanumeric")
+    assert_refused(try one_field(Field.bool("flag").lowercase()), "flag", "lowercase")
+    assert_refused(try one_field(Field.i64("count").uppercase()), "count", "uppercase")
+}
+
+test "required text cannot contradict character rules or builder limits" {
+    assert_refused(try one_field(Field.str("x").contains("é").ascii()), "x", "ascii")
+    assert_refused(try one_field(Field.str("x").starts_with("A").lowercase()), "x", "lowercase")
+    assert_refused(try Model.value("Code", .Str).ends_with("-").alphanumeric().build(), "Code", "alphanumeric")
+    assert_refused(try Model.value("Code", .Str).contains("éa").max_len(1).build(), "Code", "contains")
+    assert_refused(try one_field(Field.str("x").max_len(0).not_blank()), "x", "not_blank")
+    assert Model.value("Code", .Str).contains("é").max_len(1).build()?.is_valid_json(r#""é""#)
+}

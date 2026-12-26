@@ -488,3 +488,12 @@ test "a distinct list longer than its item type allows is refused" {
     assert accepts(.List, T_VEC_U8, [int_opt("min_items", 257)])
     assert accepts(.List, T_VEC, [unique.clone(), int_opt("min_items", 70000)])
 }
+
+test "required text cannot contradict character rules" {
+    refuses(.Str, T_STR, [text_opt("contains", "é"), bool_opt("ascii", true)], "ascii")
+    refuses(.Str, T_STR, [text_opt("starts_with", "A"), bool_opt("lowercase", true)], "lowercase")
+    refuses(.Str, T_VEC, [text_opt("ends_with", "z"), bool_opt("uppercase", true)], "uppercase")
+    refuses(.Str, T_STR, [text_opt("ends_with", "-"), bool_opt("alphanumeric", true)], "alphanumeric")
+    assert accepts(.Str, T_STR, [text_opt("contains", "1"), bool_opt("lowercase", true), bool_opt("uppercase", true)])
+    assert accepts(.Str, T_STR, [text_opt("contains", "é"), int_opt("max_len", 1)])
+}

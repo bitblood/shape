@@ -623,3 +623,110 @@ test "single-item lists skip uniqueness work but still validate the item" {
     assert validate_shallow_value(floats, std.json.Value.parse("[1.5]")?)
     assert !floats.is_valid_json("[false]")
 }
+
+test "dynamic record validates all 12 new format types and all 6 new string rules" {
+    let model = Model.record("dyn.Validators")
+        .field(Field.time("time"))
+        .field(Field.duration("duration"))
+        .field(Field.url("url"))
+        .field(Field.ip("ip"))
+        .field(Field.cidr("cidr"))
+        .field(Field.ulid("ulid"))
+        .field(Field.slug("slug"))
+        .field(Field.phone("phone"))
+        .field(Field.semver("semver"))
+        .field(Field.hex("hex"))
+        .field(Field.base64("base64"))
+        .field(Field.hex_color("hex_color"))
+        .field(Field.str("token").contains("ab").not_blank().ascii().alphanumeric().lowercase())
+        .field(Field.str("code").uppercase())
+        .build()?
+
+    let valid = r##"{
+        "time": "09:15:30+02:00",
+        "duration": "PT30M",
+        "url": "https://example.com/health",
+        "ip": "192.0.2.1",
+        "cidr": "2001:db8::/32",
+        "ulid": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "slug": "hello-world",
+        "phone": "+442071838750",
+        "semver": "2.0.0",
+        "hex": "0123abcd",
+        "base64": "YWJj",
+        "hex_color": "#fff",
+        "token": "ab12",
+        "code": "OK_200"
+    }"##
+    assert model.is_valid_json(valid)
+
+    let invalid = r##"{
+        "time": "12:00:00",
+        "duration": "30M",
+        "url": "example.com",
+        "ip": "not-an-ip",
+        "cidr": "192.0.2.1",
+        "ulid": "123",
+        "slug": "-bad-",
+        "phone": "+0123",
+        "semver": "v1.0.0",
+        "hex": "zz",
+        "base64": "a",
+        "hex_color": "#12345",
+        "token": "   ",
+        "code": "bad"
+    }"##
+    let .Err(err) = try model.validate_json(invalid) else {
+        assert false
+        return
+    }
+    let expected: Vec<(str, IssueCode)> = [
+        ("/time", .Format),
+        ("/duration", .Format),
+        ("/url", .Format),
+        ("/ip", .Format),
+        ("/cidr", .Format),
+        ("/ulid", .Format),
+        ("/slug", .Format),
+        ("/phone", .Format),
+        ("/semver", .Format),
+        ("/hex", .Format),
+        ("/base64", .Format),
+        ("/hex_color", .Format),
+        ("/token", .Contains),
+        ("/token", .NotBlank),
+        ("/token", .Alphanumeric),
+        ("/code", .Uppercase),
+    ]
+    assert err.issues.len() == expected.len()
+    for i in 0..expected.len() {
+        let (path, code) = expected[i]
+        assert err.issues[i].path == path
+        assert err.issues[i].code == code
+    }
+
+    let bad_token_chars = r##"{
+        "time": "09:15:30Z",
+        "duration": "PT30M",
+        "url": "https://example.com",
+        "ip": "192.0.2.1",
+        "cidr": "10.0.0.0/8",
+        "ulid": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "slug": "ok",
+        "phone": "+14155552671",
+        "semver": "1.0.0",
+        "hex": "ff",
+        "base64": "YWJj",
+        "hex_color": "#000",
+        "token": "abÉZ",
+        "code": "OK"
+    }"##
+    let .Err(err2) = try model.validate_json(bad_token_chars) else {
+        assert false
+        return
+    }
+    assert err2.issues.len() == 3
+    assert err2.issues[0].path == "/token" && err2.issues[0].code == .Ascii
+    assert err2.issues[1].path == "/token" && err2.issues[1].code == .Alphanumeric
+    assert err2.issues[2].path == "/token" && err2.issues[2].code == .Lowercase
+}

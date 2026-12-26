@@ -83,13 +83,43 @@ Change the values to `"Ada"` and `36`, and it prints `Looks good`.
 |---|---|
 | Text that is not empty | `@shape.Str(min_len: 1)` |
 | Text of 2 to 50 characters | `@shape.Str(min_len: 2, max_len: 50)` |
+| Text that is not just whitespace | `@shape.Str(not_blank: true)` |
+| Text with a prefix, suffix or substring | `@shape.Str(starts_with: "v", ends_with: ".txt", contains: "-")` |
+| Only ASCII characters | `@shape.Str(ascii: true)` |
+| Only ASCII letters and digits | `@shape.Str(alphanumeric: true)` |
+| Reject uppercase or lowercase ASCII letters | `@shape.Str(lowercase: true)` or `@shape.Str(uppercase: true)` |
 | A number from 1 to 10 | `@shape.Number(min: 1, max: 10)` |
 | A number above 0 | `@shape.Number(gt: 0)` |
 | A price of at least 0.01 | `@shape.Decimal(min: "0.01")` |
 | A list of 1 to 5 items | `@shape.List(min_items: 1, max_items: 5)` |
 | A list without duplicates | `@shape.List(unique_items: true)` |
 
-For an email address, use the type `shape.Email`. There are also `Uuid`, `Uri`, `Date`, `DateTime`, `Ipv4`, `Ipv6` and `Hostname`.
+### Built-in format types
+
+Use a `shape.*` type directly as a field. Each type also has a `shape.is_valid_*` helper (for example, `shape.is_valid_email` or `shape.is_valid_hex_color`) and matching `shape.Field.*` / `shape.TypeRef.*` builders for dynamic models.
+
+| Type | JSON Schema `format` | Checks |
+|---|---|---|
+| `shape.Email` | `email` | Email address |
+| `shape.Uuid` | `uuid` | UUID |
+| `shape.Ulid` | `ulid` | 26-character Crockford Base32 ULID |
+| `shape.Uri` | `uri` | URI |
+| `shape.Url` | `url` | HTTP or HTTPS URL |
+| `shape.Slug` | `slug` | Lowercase ASCII alphanumeric URL slug separated by hyphens |
+| `shape.Date` | `date` | Date (`YYYY-MM-DD`) |
+| `shape.Time` | `time` | RFC 3339 time with time zone |
+| `shape.DateTime` | `date-time` | RFC 3339 date and time with time zone |
+| `shape.Duration` | `duration` | ISO 8601 / RFC 3339 duration (e.g. `P1D`, `PT30S`) |
+| `shape.Ipv4` | `ipv4` | IPv4 address |
+| `shape.Ipv6` | `ipv6` | IPv6 address |
+| `shape.Ip` | `ip` | IPv4 or IPv6 address |
+| `shape.Cidr` | `cidr` | IPv4 or IPv6 CIDR network range |
+| `shape.Hostname` | `hostname` | Hostname |
+| `shape.Phone` | `e164` | E.164 international phone number (e.g. `+14155552671`) |
+| `shape.Semver` | `semver` | Semantic Version 2.0.0 |
+| `shape.Hex` | `hex` | Hexadecimal digits |
+| `shape.Base64` | `base64` | RFC 4648 standard Base64 |
+| `shape.HexColor` | `hex-color` | CSS hex color (`#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`) |
 
 ## Read and write JSON
 

@@ -1,0 +1,642 @@
+namespace shape
+
+// --- Additional built-in format validators ---
+
+/// RFC 3339 full-time validator (`HH:MM:SS[.frac](Z|z|±HH:MM)`),
+/// including UTC-adjusted `23:59:60` leap-second validation.
+pub fn is_valid_time(s: str) -> bool {
+    is_valid_time_at(s, 0)
+}
+
+priv fn duration_date_stage(unit: u8) -> u8 {
+    if unit == 0x59 { // 'Y'
+        1
+    } else if unit == 0x4d { // 'M'
+        2
+    } else if unit == 0x44 { // 'D'
+        3
+    } else {
+        0
+    }
+}
+
+priv fn duration_time_stage(unit: u8) -> u8 {
+    if unit == 0x48 { // 'H'
+        1
+    } else if unit == 0x4d { // 'M'
+        2
+    } else if unit == 0x53 { // 'S'
+        3
+    } else {
+        0
+    }
+}
+
+/// RFC 3339 / ISO 8601 duration validator (`P<n>W` or `P[nY][nM][nD][T[nH][nM][nS]]`).
+pub fn is_valid_duration(s: str) -> bool {
+    let n = s.len()
+    if n < 3 || s.byte(0) != 0x50 { // 'P'
+        return false
+    }
+    let i: u64 = 1
+    let has_any = false
+    let in_time = false
+    let has_time_part = false
+    let stage: u8 = 0
+
+    while i < n {
+        if s.byte(i) == 0x54 { // 'T'
+            if in_time {
+                return false
+            }
+            in_time = true
+            stage = 0
+            i += 1
+            if i == n {
+                return false
+            }
+            continue
+        }
+
+        let d_start = i
+        while i < n && std.text.is_ascii_digit(s.byte(i)) {
+            i += 1
+        }
+        if i == d_start || i >= n {
+            return false
+        }
+
+        let unit = s.byte(i)
+        i += 1
+
+        if !in_time {
+            if unit == 0x57 { // 'W'
+                return !has_any && i == n
+            }
+            let next_stage = duration_date_stage(unit)
+            if next_stage == 0 || next_stage <= stage {
+                return false
+            }
+            stage = next_stage
+            has_any = true
+        } else {
+            let next_stage = duration_time_stage(unit)
+            if next_stage == 0 || next_stage <= stage {
+                return false
+            }
+            stage = next_stage
+            has_any = true
+            has_time_part = true
+        }
+    }
+    has_any && (!in_time || has_time_part)
+}
+
+priv fn eq_ascii_lower(b: u8, lower: u8) -> bool {
+    (b | 0x20) == lower
+}
+
+/// HTTP or HTTPS URL validator (case-insensitive `http://` or `https://`, non-empty host, valid RFC 3986 URI).
+pub fn is_valid_url(s: str) -> bool {
+    let n = s.len()
+    if n < 8 {
+        return false
+    }
+    if !eq_ascii_lower(s.byte(0), 0x68) || // 'h'
+        !eq_ascii_lower(s.byte(1), 0x74) || // 't'
+        !eq_ascii_lower(s.byte(2), 0x74) || // 't'
+        !eq_ascii_lower(s.byte(3), 0x70) {  // 'p'
+        return false
+    }
+    let auth_start: u64 = 0
+    if s.byte(4) == 0x3a && s.byte(5) == 0x2f && s.byte(6) == 0x2f { // "://"
+        auth_start = 7
+    } else if n >= 9 &&
+        eq_ascii_lower(s.byte(4), 0x73) && // 's'
+        s.byte(5) == 0x3a && s.byte(6) == 0x2f && s.byte(7) == 0x2f {
+        auth_start = 8
+    } else {
+        return false
+    }
+
+    let frag = std.bytes.find_byte(s, auth_start, n, 0x23) // '#'
+    let query = std.bytes.find_byte(s, auth_start, frag, 0x3f) // '?'
+    let auth_end = std.bytes.find_byte(s, auth_start, query, 0x2f) // '/'
+    if auth_start >= auth_end {
+        return false
+    }
+
+    let at_sign = std.bytes.find_byte(s, auth_start, auth_end, 0x40) // '@'
+    let host_start = if at_sign < auth_end { at_sign + 1 } else { auth_start }
+    if host_start >= auth_end {
+        return false
+    }
+    if s.byte(host_start) != 0x5b { // '['
+        let colon = std.bytes.find_byte(s, host_start, auth_end, 0x3a) // ':'
+        if colon == host_start {
+            return false
+        }
+    }
+    is_valid_uri(s)
+}
+
+/// IPv4 or IPv6 address validator.
+pub fn is_valid_ip(s: str) -> bool {
+    is_valid_ipv4(s) || is_valid_ipv6(s)
+}
+
+/// IPv4 or IPv6 CIDR notation validator (`<addr>/<prefix>`, 0..=32 for IPv4, 0..=128 for IPv6).
+pub fn is_valid_cidr(s: str) -> bool {
+    let n = s.len()
+    if n < 4 || n > 49 {
+        return false
+    }
+    let slash = std.bytes.find_byte(s, 0, n, 0x2f) // '/'
+    if slash == 0 || slash + 1 >= n {
+        return false
+    }
+    let p_start = slash + 1
+    let p_len = n - p_start
+    if p_len > 3 {
+        return false
+    }
+    if p_len > 1 && s.byte(p_start) == 0x30 { // leading zero
+        return false
+    }
+    let prefix: u64 = 0
+    for i in p_start..n {
+        let b = s.byte(i)
+        if !std.text.is_ascii_digit(b) {
+            return false
+        }
+        prefix = prefix * 10 + (b - 0x30).to_u64()
+    }
+    if is_valid_ipv4_range(s, 0, slash) {
+        return prefix <= 32
+    }
+    if is_valid_ipv6_range(s, 0, slash) {
+        return prefix <= 128
+    }
+    false
+}
+
+priv fn is_crockford_base32(b: u8) -> bool {
+    if b >= 0x30 && b <= 0x39 {
+        return true
+    }
+    let lo = b | 0x20
+    lo >= 0x61 && lo <= 0x7a && lo != 0x69 && lo != 0x6c && lo != 0x6f && lo != 0x75
+}
+
+/// ULID validator (26 Crockford Base32 characters, first character `'0'..'7'`).
+pub fn is_valid_ulid(s: str) -> bool {
+    if s.len() != 26 {
+        return false
+    }
+    let first = s.byte(0)
+    if first < 0x30 || first > 0x37 {
+        return false
+    }
+    for i in 1..26 {
+        if !is_crockford_base32(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_ascii_lower_alnum(b: u8) -> bool {
+    (b >= 0x61 && b <= 0x7a) || (b >= 0x30 && b <= 0x39)
+}
+
+/// URL slug validator (lowercase ASCII alphanumeric segments separated by single `'-'`).
+pub fn is_valid_slug(s: str) -> bool {
+    let n = s.len()
+    if n == 0 || s.byte(0) == 0x2d || s.byte(n - 1) == 0x2d {
+        return false
+    }
+    let prev_dash = false
+    for i in 0..n {
+        let b = s.byte(i)
+        if b == 0x2d {
+            if prev_dash {
+                return false
+            }
+            prev_dash = true
+        } else if is_ascii_lower_alnum(b) {
+            prev_dash = false
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// E.164 international phone number validator (`+` followed by 7..=15 ASCII digits, first digit `'1'..'9'`).
+pub fn is_valid_phone(s: str) -> bool {
+    let n = s.len()
+    if n < 8 || n > 16 || s.byte(0) != 0x2b { // '+'
+        return false
+    }
+    let first = s.byte(1)
+    if first < 0x31 || first > 0x39 {
+        return false
+    }
+    for i in 2..n {
+        if !std.text.is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn scan_semver_numeric(s: str, start: u64, end: u64) -> Option<u64> {
+    if start >= end || !std.text.is_ascii_digit(s.byte(start)) {
+        return .None
+    }
+    let i = start
+    while i < end && std.text.is_ascii_digit(s.byte(i)) {
+        i += 1
+    }
+    if i - start > 1 && s.byte(start) == 0x30 {
+        return .None
+    }
+    .Some(i)
+}
+
+priv fn is_semver_ident_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 0x2d
+}
+
+priv fn is_valid_semver_idents(s: str, start: u64, end: u64, reject_leading_zero_numeric: bool) -> bool {
+    if start >= end {
+        return false
+    }
+    let i = start
+    while i < end {
+        let seg_start = i
+        let all_digits = true
+        while i < end && s.byte(i) != 0x2e { // '.'
+            let b = s.byte(i)
+            if !is_semver_ident_byte(b) {
+                return false
+            }
+            if !std.text.is_ascii_digit(b) {
+                all_digits = false
+            }
+            i += 1
+        }
+        let seg_len = i - seg_start
+        if seg_len == 0 {
+            return false
+        }
+        if reject_leading_zero_numeric && all_digits && seg_len > 1 && s.byte(seg_start) == 0x30 {
+            return false
+        }
+        if i < end {
+            i += 1
+            if i == end {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Strict SemVer 2.0.0 validator (`<major>.<minor>.<patch>[-<prerelease>][+<build>]`).
+pub fn is_valid_semver(s: str) -> bool {
+    let n = s.len()
+    if n < 5 {
+        return false
+    }
+    let .Some(i1) = scan_semver_numeric(s, 0, n) else {
+        return false
+    }
+    if i1 >= n || s.byte(i1) != 0x2e {
+        return false
+    }
+    let .Some(i2) = scan_semver_numeric(s, i1 + 1, n) else {
+        return false
+    }
+    if i2 >= n || s.byte(i2) != 0x2e {
+        return false
+    }
+    let .Some(i3) = scan_semver_numeric(s, i2 + 1, n) else {
+        return false
+    }
+    if i3 == n {
+        return true
+    }
+
+    let pos = i3
+    if s.byte(pos) == 0x2d { // '-'
+        let plus = std.bytes.find_byte(s, pos + 1, n, 0x2b) // '+'
+        if !is_valid_semver_idents(s, pos + 1, plus, true) {
+            return false
+        }
+        pos = plus
+    }
+    if pos < n {
+        if s.byte(pos) != 0x2b { // '+'
+            return false
+        }
+        return is_valid_semver_idents(s, pos + 1, n, false)
+    }
+    true
+}
+
+/// Non-empty ASCII hexadecimal string validator (`[0-9a-fA-F]+`).
+pub fn is_valid_hex(s: str) -> bool {
+    let n = s.len()
+    if n == 0 {
+        return false
+    }
+    for i in 0..n {
+        if !is_ascii_hex(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_base64_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 0x2b || b == 0x2f // '+' or '/'
+}
+
+/// Standard RFC 4648 Base64 validator (multiple of 4, `A-Za-z0-9+/`, optional trailing `=` or `==`).
+pub fn is_valid_base64(s: str) -> bool {
+    let n = s.len()
+    if n < 4 || n % 4 != 0 {
+        return false
+    }
+    let data_end = n
+    if s.byte(n - 1) == 0x3d { // '='
+        data_end = n - 1
+        if s.byte(n - 2) == 0x3d {
+            data_end = n - 2
+        }
+    }
+    for i in 0..data_end {
+        if !is_base64_byte(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// CSS hex color validator (`#RGB`, `#RGBA`, `#RRGGBB`, or `#RRGGBBAA`).
+pub fn is_valid_hex_color(s: str) -> bool {
+    let n = s.len()
+    if (n != 4 && n != 5 && n != 7 && n != 9) || s.byte(0) != 0x23 { // '#'
+        return false
+    }
+    for i in 1..n {
+        if !is_ascii_hex(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+
+// --- Additional built-in format types ---
+
+@derive(Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct Time {
+    pub value: str
+}
+
+impl Validate for Time {
+    fn validate_into(x: Time, mut ctx: Context) {
+        if !is_valid_time(x.value) {
+            ctx.record(.Format, format_message("time"))
+        }
+    }
+}
+
+impl Describe for Time {
+    fn describe_ref(mut g: GraphBuilder) -> TypeRef {
+        describe_builtin_format(mut g, "shape.Time")
+    }
+}
+
+@derive(Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct Duration {
+    pub value: str
+}
+
+impl Validate for Duration {
+    fn validate_into(x: Duration, mut ctx: Context) {
+        if !is_valid_duration(x.value) {
+            ctx.record(.Format, format_message("duration"))
+        }
+    }
+}
+
+impl Describe for Duration {
+    fn describe_ref(mut g: GraphBuilder) -> TypeRef {
+        describe_builtin_format(mut g, "shape.Duration")
+    }
+}
+
+@derive(Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct Url {
+    pub value: str
+}
+
+impl Validate for Url {
+    fn validate_into(x: Url, mut ctx: Context) {
+        if !is_valid_url(x.value) {
+            ctx.record(.Format, format_message("url"))
+        }
+    }
+}
+
+impl Describe for Url {
+    fn describe_ref(mut g: GraphBuilder) -> TypeRef {
+        describe_builtin_format(mut g, "shape.Url")
+    }
+}
+
+@derive(Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct Ip {
+    pub value: str
+}
+
+impl Validate for Ip {
+    fn validate_into(x: Ip, mut ctx: Context) {
+        if !is_valid_ip(x.value) {
+            ctx.record(.Format, format_message("ip"))
+        }
+    }
+}
+
+impl Describe for Ip {
+    fn describe_ref(mut g: GraphBuilder) -> TypeRef {
+        describe_builtin_format(mut g, "shape.Ip")
+    }
+}
+
+@derive(Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct Cidr {
+    pub value: str
+}
+
+impl Validate for Cidr {
+    fn validate_into(x: Cidr, mut ctx: Context) {
+        if !is_valid_cidr(x.value) {
+            ctx.record(.Format, format_message("cidr"))
+        }
+    }
+}
+
+impl Describe for Cidr {
+    fn describe_ref(mut g: GraphBuilder) -> TypeRef {
+        describe_builtin_format(mut g, "shape.Cidr")
+    }
+}
+
+@derive(Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct Ulid {
+    pub value: str
+}
+
+impl Validate for Ulid {
+    fn validate_into(x: Ulid, mut ctx: Context) {
+        if !is_valid_ulid(x.value) {
+            ctx.record(.Format, format_message("ulid"))
+        }
+    }
+}
+
+impl Describe for Ulid {
+    fn describe_ref(mut g: GraphBuilder) -> TypeRef {
+        describe_builtin_format(mut g, "shape.Ulid")
+    }
+}
+
+@derive(Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct Slug {
+    pub value: str
+}
+
+impl Validate for Slug {
+    fn validate_into(x: Slug, mut ctx: Context) {
+        if !is_valid_slug(x.value) {
+            ctx.record(.Format, format_message("slug"))
+        }
+    }
+}
+
+impl Describe for Slug {
+    fn describe_ref(mut g: GraphBuilder) -> TypeRef {
+        describe_builtin_format(mut g, "shape.Slug")
+    }
+}
+
+@derive(Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct Phone {
+    pub value: str
+}
+
+impl Validate for Phone {
+    fn validate_into(x: Phone, mut ctx: Context) {
+        if !is_valid_phone(x.value) {
+            ctx.record(.Format, format_message("e164"))
+        }
+    }
+}
+
+impl Describe for Phone {
+    fn describe_ref(mut g: GraphBuilder) -> TypeRef {
+        describe_builtin_format(mut g, "shape.Phone")
+    }
+}
+
+@derive(Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct Semver {
+    pub value: str
+}
+
+impl Validate for Semver {
+    fn validate_into(x: Semver, mut ctx: Context) {
+        if !is_valid_semver(x.value) {
+            ctx.record(.Format, format_message("semver"))
+        }
+    }
+}
+
+impl Describe for Semver {
+    fn describe_ref(mut g: GraphBuilder) -> TypeRef {
+        describe_builtin_format(mut g, "shape.Semver")
+    }
+}
+
+@derive(Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct Hex {
+    pub value: str
+}
+
+impl Validate for Hex {
+    fn validate_into(x: Hex, mut ctx: Context) {
+        if !is_valid_hex(x.value) {
+            ctx.record(.Format, format_message("hex"))
+        }
+    }
+}
+
+impl Describe for Hex {
+    fn describe_ref(mut g: GraphBuilder) -> TypeRef {
+        describe_builtin_format(mut g, "shape.Hex")
+    }
+}
+
+@derive(Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct Base64 {
+    pub value: str
+}
+
+impl Validate for Base64 {
+    fn validate_into(x: Base64, mut ctx: Context) {
+        if !is_valid_base64(x.value) {
+            ctx.record(.Format, format_message("base64"))
+        }
+    }
+}
+
+impl Describe for Base64 {
+    fn describe_ref(mut g: GraphBuilder) -> TypeRef {
+        describe_builtin_format(mut g, "shape.Base64")
+    }
+}
+
+@derive(Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct HexColor {
+    pub value: str
+}
+
+impl Validate for HexColor {
+    fn validate_into(x: HexColor, mut ctx: Context) {
+        if !is_valid_hex_color(x.value) {
+            ctx.record(.Format, format_message("hex-color"))
+        }
+    }
+}
+
+impl Describe for HexColor {
+    fn describe_ref(mut g: GraphBuilder) -> TypeRef {
+        describe_builtin_format(mut g, "shape.HexColor")
+    }
+}

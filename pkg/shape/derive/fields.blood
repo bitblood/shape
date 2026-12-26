@@ -754,6 +754,12 @@ priv struct TextBounds {
     max_len: Option<u64> = .None
     starts_with: Option<str> = .None
     ends_with: Option<str> = .None
+    contains: Option<str> = .None
+    not_blank: bool = false
+    ascii: bool = false
+    alphanumeric: bool = false
+    lowercase: bool = false
+    uppercase: bool = false
 }
 
 @derive(Copy)
@@ -800,7 +806,9 @@ priv fn rule_fits(rule: RuleKind, kind: TargetKind) -> bool {
 
 priv fn is_rule_option(rule: RuleKind, key: str) -> bool {
     match rule {
-        .Str => key == "min_len" || key == "max_len" || key == "starts_with" || key == "ends_with",
+        .Str => key == "min_len" || key == "max_len" || key == "starts_with" || key == "ends_with"
+            || key == "contains" || key == "not_blank" || key == "ascii"
+            || key == "alphanumeric" || key == "lowercase" || key == "uppercase",
         .Number | .Decimal => key == "min" || key == "gt" || key == "max" || key == "lt" || key == "multiple_of",
         .List => key == "min_items" || key == "max_items" || key == "unique_items",
     }
@@ -910,6 +918,12 @@ priv fn parse_text_rule(attrs: Vec<std.meta.AttrArg>, kind: TargetKind, loc: str
         max_len,
         starts_with: parse_affix(attrs, "starts_with", loc)?,
         ends_with: parse_affix(attrs, "ends_with", loc)?,
+        contains: parse_affix(attrs, "contains", loc)?,
+        not_blank: (attr_bool(attrs, "not_blank", loc)?) ?? false,
+        ascii: (attr_bool(attrs, "ascii", loc)?) ?? false,
+        alphanumeric: (attr_bool(attrs, "alphanumeric", loc)?) ?? false,
+        lowercase: (attr_bool(attrs, "lowercase", loc)?) ?? false,
+        uppercase: (attr_bool(attrs, "uppercase", loc)?) ?? false,
     }
     refuse_empty_text_rule(text, kind, loc)?
     ParsedBounds { text }

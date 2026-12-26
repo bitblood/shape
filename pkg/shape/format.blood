@@ -15,7 +15,7 @@ priv struct BuiltinFormat {
     message: str
 }
 
-priv const BUILTIN_FORMATS: [BuiltinFormat; 8] = [
+priv const BUILTIN_FORMATS: [BuiltinFormat; 20] = [
     BuiltinFormat { type_name: "Email", name: "email", message: "Must be a valid email address" },
     BuiltinFormat { type_name: "Uuid", name: "uuid", message: "Must be a valid UUID" },
     BuiltinFormat { type_name: "Uri", name: "uri", message: "Must be a valid URI" },
@@ -24,6 +24,18 @@ priv const BUILTIN_FORMATS: [BuiltinFormat; 8] = [
     BuiltinFormat { type_name: "Ipv4", name: "ipv4", message: "Must be a valid IPv4 address" },
     BuiltinFormat { type_name: "Ipv6", name: "ipv6", message: "Must be a valid IPv6 address" },
     BuiltinFormat { type_name: "Hostname", name: "hostname", message: "Must be a valid hostname" },
+    BuiltinFormat { type_name: "Time", name: "time", message: "Must be a valid time with a time zone" },
+    BuiltinFormat { type_name: "Duration", name: "duration", message: "Must be a valid ISO 8601 duration" },
+    BuiltinFormat { type_name: "Url", name: "url", message: "Must be a valid HTTP or HTTPS URL" },
+    BuiltinFormat { type_name: "Ip", name: "ip", message: "Must be a valid IPv4 or IPv6 address" },
+    BuiltinFormat { type_name: "Cidr", name: "cidr", message: "Must be a valid CIDR network range" },
+    BuiltinFormat { type_name: "Ulid", name: "ulid", message: "Must be a valid ULID" },
+    BuiltinFormat { type_name: "Slug", name: "slug", message: "Must be a valid URL slug" },
+    BuiltinFormat { type_name: "Phone", name: "e164", message: "Must be a valid E.164 phone number" },
+    BuiltinFormat { type_name: "Semver", name: "semver", message: "Must be a valid semantic version" },
+    BuiltinFormat { type_name: "Hex", name: "hex", message: "Must contain only hexadecimal digits" },
+    BuiltinFormat { type_name: "Base64", name: "base64", message: "Must be valid Base64" },
+    BuiltinFormat { type_name: "HexColor", name: "hex-color", message: "Must be a valid hex color" },
 ]
 
 /// The id of the built-in format whose Blood type has this full path.
@@ -59,6 +71,18 @@ priv fn passes_builtin_format(id: u8, s: str) -> bool {
         5 => is_valid_ipv4(s),
         6 => is_valid_ipv6(s),
         7 => is_valid_hostname(s),
+        8 => is_valid_time(s),
+        9 => is_valid_duration(s),
+        10 => is_valid_url(s),
+        11 => is_valid_ip(s),
+        12 => is_valid_cidr(s),
+        13 => is_valid_ulid(s),
+        14 => is_valid_slug(s),
+        15 => is_valid_phone(s),
+        16 => is_valid_semver(s),
+        17 => is_valid_hex(s),
+        18 => is_valid_base64(s),
+        19 => is_valid_hex_color(s),
         _ => true,
     }
 }
@@ -606,37 +630,30 @@ pub fn is_valid_date(s: str) -> bool {
     s.len() == 10 && is_valid_date_prefix(s, 0)
 }
 
-/// RFC 3339 date-time validator (`YYYY-MM-DD[T|t]HH:MM:SS[.frac](Z|z|±HH:MM)`),
+/// RFC 3339 full-time validator at byte offset `at` (`HH:MM:SS[.frac](Z|z|±HH:MM)`),
 /// including UTC-adjusted `23:59:60` leap-second validation.
-pub fn is_valid_date_time(s: str) -> bool {
+priv fn is_valid_time_at(s: str, at: u64) -> bool {
     let n = s.len()
-    if n < 20 {
+    if n < at + 9 {
         return false
     }
-    if !is_valid_date_prefix(s, 0) {
+    if s.byte(at + 2) != 0x3a || s.byte(at + 5) != 0x3a { // ':'
         return false
     }
-    let sep = s.byte(10)
-    if sep != 0x54 && sep != 0x74 { // 'T' or 't'
+    let .Some(hour) = parse_2_digits(s, at) else {
         return false
     }
-    if s.byte(13) != 0x3a || s.byte(16) != 0x3a { // ':'
+    let .Some(minute) = parse_2_digits(s, at + 3) else {
         return false
     }
-    let .Some(hour) = parse_2_digits(s, 11) else {
-        return false
-    }
-    let .Some(minute) = parse_2_digits(s, 14) else {
-        return false
-    }
-    let .Some(second) = parse_2_digits(s, 17) else {
+    let .Some(second) = parse_2_digits(s, at + 6) else {
         return false
     }
     if hour > 23 || minute > 59 || second > 60 {
         return false
     }
 
-    let i: u64 = 19
+    let i: u64 = at + 8
     if i < n && s.byte(i) == 0x2e { // '.'
         i += 1
         let frac_digits: u64 = 0
@@ -684,4 +701,17 @@ pub fn is_valid_date_time(s: str) -> bool {
         return utc_min == 1439
     }
     true
+}
+
+/// RFC 3339 date-time validator (`YYYY-MM-DD[T|t]HH:MM:SS[.frac](Z|z|±HH:MM)`),
+/// including UTC-adjusted `23:59:60` leap-second validation.
+pub fn is_valid_date_time(s: str) -> bool {
+    if s.len() < 20 || !is_valid_date_prefix(s, 0) {
+        return false
+    }
+    let sep = s.byte(10)
+    if sep != 0x54 && sep != 0x74 { // 'T' or 't'
+        return false
+    }
+    is_valid_time_at(s, 11)
 }

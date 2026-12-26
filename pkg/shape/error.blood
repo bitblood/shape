@@ -18,6 +18,12 @@ pub enum IssueCode {
     MaxLen,
     StartsWith,
     EndsWith,
+    Contains,
+    NotBlank,
+    Ascii,
+    Alphanumeric,
+    Lowercase,
+    Uppercase,
     MinItems,
     MaxItems,
     UniqueItems,
@@ -501,6 +507,14 @@ priv fn affix_message(start: bool, text: str) -> str {
     }
     let quoted = std.json.encode(text)
     if start { "Must start with $quoted" } else { "Must end with $quoted" }
+}
+
+priv fn contains_message(needle: str) -> str {
+    if needle.len() > 80 {
+        return "Must contain the required substring"
+    }
+    let quoted = std.json.encode(needle)
+    "Must contain $quoted"
 }
 
 priv fn format_message(fmt: str) -> str {

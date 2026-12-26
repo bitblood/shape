@@ -167,15 +167,21 @@ test "uri_accepts_future_ip_versions_and_refuses_malformed_ones" {
 test "every built-in format is known everywhere" {
     let samples = [
         "a@b.co", "123e4567-e89b-12d3-a456-426614174000", "a:b", "2028-02-29", "2028-02-29T10:00:00Z",
-        "1.1.1.1", "::1", "example.com",
+        "1.1.1.1", "::1", "example.com", "10:00:00Z", "P1D", "https://example.com", "1.1.1.1",
+        "10.0.0.0/8", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "hello-world", "+14155552671",
+        "1.2.3", "deadbeef", "SGVsbG8=", "#ff00aa",
     ]
     let described = [
         describe<Email>()?, describe<Uuid>()?, describe<Uri>()?, describe<Date>()?, describe<DateTime>()?,
-        describe<Ipv4>()?, describe<Ipv6>()?, describe<Hostname>()?,
+        describe<Ipv4>()?, describe<Ipv6>()?, describe<Hostname>()?, describe<Time>()?, describe<Duration>()?,
+        describe<Url>()?, describe<Ip>()?, describe<Cidr>()?, describe<Ulid>()?, describe<Slug>()?,
+        describe<Phone>()?, describe<Semver>()?, describe<Hex>()?, describe<Base64>()?, describe<HexColor>()?,
     ]
     let built = [
         TypeRef.email(), TypeRef.uuid(), TypeRef.uri(), TypeRef.date(), TypeRef.date_time(),
-        TypeRef.ipv4(), TypeRef.ipv6(), TypeRef.hostname(),
+        TypeRef.ipv4(), TypeRef.ipv6(), TypeRef.hostname(), TypeRef.time(), TypeRef.duration(),
+        TypeRef.url(), TypeRef.ip(), TypeRef.cidr(), TypeRef.ulid(), TypeRef.slug(),
+        TypeRef.phone(), TypeRef.semver(), TypeRef.hex(), TypeRef.base64(), TypeRef.hex_color(),
     ]
     assert samples.len() == BUILTIN_FORMATS.len()
     assert described.len() == BUILTIN_FORMATS.len()

@@ -9,6 +9,7 @@ priv enum HeldKind { None, Text, Number, List, Map }
 
 priv fn has_rules(c: Constraints) -> bool {
     c.min_len.is_some() || c.max_len.is_some() || c.starts_with.is_some() || c.ends_with.is_some()
+        || c.contains.is_some() || c.not_blank || c.ascii || c.alphanumeric || c.lowercase || c.uppercase
         || c.min.is_some() || c.gt.is_some() || c.max.is_some() || c.lt.is_some() || c.multiple_of.is_some()
         || c.min_items.is_some() || c.max_items.is_some() || c.unique_items || c.items.is_some()
 }
@@ -20,6 +21,12 @@ priv fn first_misfit(c: Constraints, format: bool, kind: HeldKind, held: str) ->
     else if kind != .Text && c.max_len.is_some() { ("max_len", "text") }
     else if kind != .Text && c.starts_with.is_some() { ("starts_with", "text") }
     else if kind != .Text && c.ends_with.is_some() { ("ends_with", "text") }
+    else if kind != .Text && c.contains.is_some() { ("contains", "text") }
+    else if kind != .Text && c.not_blank { ("not_blank", "text") }
+    else if kind != .Text && c.ascii { ("ascii", "text") }
+    else if kind != .Text && c.alphanumeric { ("alphanumeric", "text") }
+    else if kind != .Text && c.lowercase { ("lowercase", "text") }
+    else if kind != .Text && c.uppercase { ("uppercase", "text") }
     else if kind != .Number && c.min.is_some() { ("min", "numbers") }
     else if kind != .Number && c.gt.is_some() { ("gt", "numbers") }
     else if kind != .Number && c.max.is_some() { ("max", "numbers") }
@@ -206,6 +213,12 @@ priv fn limit_problem(c: Constraints) -> Option<str> {
     }
     if c.min_items is .Some(low) {
         if c.max_items is .Some(high) { if low > high { return crossed("min_items", "max_items") } }
+    }
+    if c.not_blank || c.contains.is_some() || c.starts_with.is_some() || c.ends_with.is_some() {
+        return required_text_problem(TextBounds {
+            max_len: c.max_len, starts_with: c.starts_with.clone(), ends_with: c.ends_with.clone(), contains: c.contains.clone(),
+            not_blank: c.not_blank, ascii: c.ascii, alphanumeric: c.alphanumeric, lowercase: c.lowercase, uppercase: c.uppercase,
+        })
     }
     .None
 }

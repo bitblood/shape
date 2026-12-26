@@ -390,6 +390,12 @@ pub struct StrOptions {
     pub max_len: i64 = -1
     pub starts_with: str = ""
     pub ends_with: str = ""
+    pub contains: str = ""
+    pub not_blank: bool = false
+    pub ascii: bool = false
+    pub alphanumeric: bool = false
+    pub lowercase: bool = false
+    pub uppercase: bool = false
 }
 
 /// Options of `@shape.Number`: integer limits for any number field.
@@ -440,6 +446,12 @@ pub struct ListOptions {
         shape.internal.check_str_max_len,
         shape.internal.check_str_starts_with,
         shape.internal.check_str_ends_with,
+        shape.internal.check_str_contains,
+        shape.internal.check_str_not_blank,
+        shape.internal.check_str_ascii,
+        shape.internal.check_str_alphanumeric,
+        shape.internal.check_str_lowercase,
+        shape.internal.check_str_uppercase,
     ]
 )
 pub trait Str {
@@ -563,6 +575,12 @@ pub fn shape.internal.text_constraints(o: StrOptions) -> Constraints {
         max_len: when_counted(o.max_len),
         starts_with: when_written(o.starts_with),
         ends_with: when_written(o.ends_with),
+        contains: when_written(o.contains),
+        not_blank: o.not_blank,
+        ascii: o.ascii,
+        alphanumeric: o.alphanumeric,
+        lowercase: o.lowercase,
+        uppercase: o.uppercase,
     }
 }
 

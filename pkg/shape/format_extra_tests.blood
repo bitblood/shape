@@ -1,0 +1,471 @@
+namespace shape
+
+// --- Extra format validator tests ---
+
+test "is_valid_time_vectors_and_leap_seconds" {
+    for good in [
+        "00:00:00Z",
+        "00:00:00z",
+        "23:59:59Z",
+        "12:34:56.7Z",
+        "12:34:56.123456789+00:00",
+        "12:34:56-00:00",
+        "08:30:00+05:30",
+        "23:59:59-23:59",
+        "23:59:60Z",
+        "23:59:60.5z",
+        "15:59:60-08:00",
+        "00:59:60+01:00",
+    ] {
+        assert(is_valid_time(good))
+    }
+
+    for bad in [
+        "",
+        "00:00:00",
+        "0:00:00Z",
+        "00:0:00Z",
+        "00:00:0Z",
+        "24:00:00Z",
+        "00:60:00Z",
+        "00:00:61Z",
+        "12:00:60Z",
+        "23:58:60Z",
+        "23:59:60+01:00",
+        "00:00:00.Z",
+        "00:00:00.12aZ",
+        "00:00:00+24:00",
+        "00:00:00-00:60",
+        "00:00:00+0100",
+        "00:00:00+01:0",
+        "00:00:00+01:000",
+        "00:00:00Z0",
+        "00-00-00Z",
+        "00:00:00 Z",
+        "00:00:00\u{0000}",
+        "00:00:00é",
+    ] {
+        assert(!is_valid_time(bad))
+    }
+}
+
+test "is_valid_duration_vectors" {
+    for good in [
+        "P1Y",
+        "P1M",
+        "P1D",
+        "P4W",
+        "P0D",
+        "PT0S",
+        "PT1H",
+        "PT1M",
+        "PT1S",
+        "P1Y2M3D",
+        "P1Y2D",
+        "P3Y6M4DT12H30M5S",
+        "PT1H30S",
+        "P12345678901234567890Y",
+    ] {
+        assert(is_valid_duration(good))
+    }
+
+    for bad in [
+        "",
+        "P",
+        "PT",
+        "P1DT",
+        "P1YT",
+        "P1W2D",
+        "P1Y1W",
+        "P1WT1H",
+        "PT1W",
+        "P2M1Y",
+        "P1D1M",
+        "P1D1D",
+        "PT1H1H",
+        "PT1S1M",
+        "PT1M1H",
+        "P1YT1HT2M",
+        "P1.5D",
+        "PT0.5S",
+        "-P1D",
+        "P-1D",
+        "p1d",
+        "P1d",
+        "Pt1H",
+        "P1",
+        "PT1",
+        "1D",
+        "P1D ",
+        "P1D\u{0000}",
+        "P1Dé",
+    ] {
+        assert(!is_valid_duration(bad))
+    }
+}
+
+test "is_valid_url_vectors" {
+    for good in [
+        "http://a",
+        "https://a",
+        "http://example.com",
+        "https://example.com:8443/a?b=1#c",
+        "http://127.0.0.1:8080",
+        "https://[::1]/x",
+        "http://[2001:db8::1]:8080/path",
+        "http://user:pass@example.com/p",
+        "HTTP://EXAMPLE.COM/Path",
+        "Https://example.com/a%20b?x=1#f",
+    ] {
+        assert(is_valid_url(good))
+    }
+
+    for bad in [
+        "",
+        "http://",
+        "https://",
+        "http:///path",
+        "https:///path",
+        "http://?q=1",
+        "http://#frag",
+        "http://:80",
+        "http://user@",
+        "http://user@:80",
+        "http://[]",
+        "ftp://example.com",
+        "file:///etc/hosts",
+        "mailto:a@b.co",
+        "http:example.com",
+        "http:/example.com",
+        "http://exa mple.com",
+        "http://example.com/has space",
+        "http://example.com/%ZZ",
+        "http://example.com/\u{0000}",
+        "http://example.com/é",
+    ] {
+        assert(!is_valid_url(bad))
+    }
+}
+
+test "is_valid_ip_vectors" {
+    for good in [
+        "0.0.0.0",
+        "192.168.1.1",
+        "255.255.255.255",
+        "::",
+        "::1",
+        "2001:db8::1",
+        "::ffff:192.0.2.128",
+    ] {
+        assert(is_valid_ip(good))
+    }
+
+    for bad in [
+        "",
+        "256.0.0.1",
+        "01.2.3.4",
+        "1.2.3",
+        "[::1]",
+        "fe80::1%eth0",
+        "example.com",
+        "192.168.1.1/24",
+        "127.0.0.1\u{0000}",
+        "é",
+    ] {
+        assert(!is_valid_ip(bad))
+    }
+}
+
+test "is_valid_cidr_vectors" {
+    for good in [
+        "0.0.0.0/0",
+        "192.168.1.0/24",
+        "255.255.255.255/32",
+        "::/0",
+        "::1/128",
+        "2001:db8::/32",
+        "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255/128",
+    ] {
+        assert(is_valid_cidr(good))
+    }
+
+    for bad in [
+        "",
+        "/0",
+        "192.168.1.0",
+        "192.168.1.0/",
+        "192.168.1.0/33",
+        "192.168.1.0/00",
+        "192.168.1.0/08",
+        "192.168.1.0/-1",
+        "192.168.1.0/24/1",
+        "192.168.1.0/24 ",
+        "::1/129",
+        "::1/00",
+        "::1/064",
+        "::1/1000",
+        "example.com/24",
+        "256.0.0.1/24",
+        "::/0\u{0000}",
+        "é/0",
+    ] {
+        assert(!is_valid_cidr(bad))
+    }
+}
+
+test "is_valid_ulid_vectors" {
+    for good in [
+        "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "00000000000000000000000000",
+        "7ZZZZZZZZZZZZZZZZZZZZZZZZZ",
+        "01arz3ndektsv4rrffq69g5fav",
+        "01ARz3NdEkTsV4rRfFq69g5FaV",
+    ] {
+        assert(is_valid_ulid(good))
+    }
+
+    for bad in [
+        "",
+        "01ARZ3NDEKTSV4RRFFQ69G5FA",   // 25 chars
+        "01ARZ3NDEKTSV4RRFFQ69G5FAVV", // 27 chars
+        "80000000000000000000000000",  // first char > '7'
+        "Z0000000000000000000000000",
+        "01ARZ3NDEKTSV4RRFFQ69G5FAI",  // 'I' forbidden
+        "01ARZ3NDEKTSV4RRFFQ69G5FAL",  // 'L' forbidden
+        "01ARZ3NDEKTSV4RRFFQ69G5FAO",  // 'O' forbidden
+        "01ARZ3NDEKTSV4RRFFQ69G5FAU",  // 'U' forbidden
+        "01ARZ3NDEKTSV4RRFFQ69G5FAi",  // 'i' forbidden
+        "01ARZ3NDEKTSV4RRFFQ69G5FAl",  // 'l' forbidden
+        "01ARZ3NDEKTSV4RRFFQ69G5FAo",  // 'o' forbidden
+        "01ARZ3NDEKTSV4RRFFQ69G5FAu",  // 'u' forbidden
+        "01ARZ3NDEKTSV4RRFFQ69G5FA-",
+        "01ARZ3NDEKTSV4RRFFQ69G5F\u{0000}A",
+        "01ARZ3NDEKTSV4RRFFQ69G5Fé",
+    ] {
+        assert(!is_valid_ulid(bad))
+    }
+}
+
+test "is_valid_slug_vectors" {
+    for good in [
+        "a",
+        "0",
+        "hello",
+        "hello-world",
+        "v2-api-endpoint-42",
+        "123-456",
+    ] {
+        assert(is_valid_slug(good))
+    }
+
+    for bad in [
+        "",
+        "-",
+        "-a",
+        "a-",
+        "a--b",
+        "Hello",
+        "hello-World",
+        "hello_world",
+        "hello world",
+        "hello.world",
+        "hello/world",
+        "café",
+        "a\u{0000}b",
+    ] {
+        assert(!is_valid_slug(bad))
+    }
+}
+
+test "is_valid_phone_vectors" {
+    for good in [
+        "+1234567",
+        "+14155552671",
+        "+442071838750",
+        "+123456789012345",
+        "+999999999999999",
+    ] {
+        assert(is_valid_phone(good))
+    }
+
+    for bad in [
+        "",
+        "+",
+        "+123456",           // 6 digits (too short)
+        "+1234567890123456", // 16 digits (too long)
+        "+01234567",         // leading zero
+        "14155552671",       // missing '+'
+        "+1-415-555-2671",
+        "+1 4155552671",
+        "+1415555267a",
+        "++1234567",
+        "+1234567\u{0000}",
+        "+123456é",
+    ] {
+        assert(!is_valid_phone(bad))
+    }
+}
+
+test "is_valid_semver_vectors" {
+    for good in [
+        "0.0.0",
+        "0.0.4",
+        "1.2.3",
+        "10.20.30",
+        "1.0.0-alpha",
+        "1.0.0-alpha.1",
+        "1.0.0-0.3.7",
+        "1.0.0-x.7.z.92",
+        "1.0.0-x-y-z.--",
+        "1.0.0-0a",
+        "1.0.0-0-1",
+        "1.0.0+001",
+        "1.0.0+20130313144700",
+        "1.0.0-beta+exp.sha.5114f85",
+        "1.0.0+21AF26D3----117B344092BD",
+        "1.0.0-alpha.0+001.build-1",
+    ] {
+        assert(is_valid_semver(good))
+    }
+
+    for bad in [
+        "",
+        "1",
+        "1.2",
+        "1.2.3.4",
+        "v1.2.3",
+        "01.2.3",
+        "1.02.3",
+        "1.2.03",
+        "1.2.3-",
+        "1.2.3+",
+        "1.2.3-+build",
+        "1.2.3-01",
+        "1.2.3-alpha.01",
+        "1.2.3-alpha..1",
+        "1.2.3-alpha.",
+        "1.2.3-.alpha",
+        "1.2.3+build.",
+        "1.2.3+.build",
+        "1.2.3+a..b",
+        "1.2.3+a+b",
+        "1.2.3-a_b",
+        "1.2.3+a_b",
+        "1.2.3 ",
+        "1.2.3\u{0000}",
+        "1.2.3-é",
+    ] {
+        assert(!is_valid_semver(bad))
+    }
+}
+
+test "is_valid_hex_vectors" {
+    for good in [
+        "0",
+        "f",
+        "F",
+        "deadbeef",
+        "DEADBEEF",
+        "0123456789abcdefABCDEF",
+    ] {
+        assert(is_valid_hex(good))
+    }
+
+    for bad in [
+        "",
+        "0xdeadbeef",
+        "g",
+        "G",
+        "dead beef",
+        "deadbeef\n",
+        "deadbeef\u{0000}",
+        "é",
+    ] {
+        assert(!is_valid_hex(bad))
+    }
+}
+
+test "is_valid_base64_vectors" {
+    for good in [
+        "AAAA",
+        "AA==",
+        "AAA=",
+        "SGVsbG8sIFdvcmxkIQ==",
+        "YWJjZA==",
+        "ab+/",
+        "0123456789+/AZaz",
+    ] {
+        assert(is_valid_base64(good))
+    }
+
+    for bad in [
+        "",
+        "A",
+        "AA",
+        "AAA",
+        "AAAAA",
+        "====",
+        "A===",
+        "AA=A",
+        "=AAA",
+        "AAAA====",
+        "ab-_", // URL-safe alphabet rejected
+        "SGVs bG8=",
+        "SGVsbG8=\n",
+        "AAA\u{0000}",
+        "AAé",
+    ] {
+        assert(!is_valid_base64(bad))
+    }
+}
+
+test "is_valid_hex_color_vectors" {
+    for good in [
+        "#fff",
+        "#FFF",
+        "#09aF",
+        "#ff00aa",
+        "#FF00AA80",
+        "#01234567",
+    ] {
+        assert(is_valid_hex_color(good))
+    }
+
+    for bad in [
+        "",
+        "#",
+        "#f",
+        "#ff",
+        "#fffff",
+        "#fffffff",
+        "#fffffffff",
+        "ffffff",
+        "#ggg",
+        "#ff00ag",
+        "#fff ",
+        "#ff\u{0000}",
+        "#fég",
+    ] {
+        assert(!is_valid_hex_color(bad))
+    }
+}
+
+@budget(max_steps: 50000, max_heap_allocs: 0)
+priv fn run_zero_alloc_all_12_extra_format_validators() -> bool {
+    is_valid_time("23:59:60.123Z") &&
+    is_valid_duration("P3Y6M4DT12H30M5S") &&
+    is_valid_url("https://example.com:8443/a?b=1#c") &&
+    is_valid_ip("2001:db8::1") &&
+    is_valid_cidr("192.168.1.0/24") &&
+    is_valid_ulid("01ARZ3NDEKTSV4RRFFQ69G5FAV") &&
+    is_valid_slug("hello-world-42") &&
+    is_valid_phone("+14155552671") &&
+    is_valid_semver("1.2.3-beta.1+build.001") &&
+    is_valid_hex("deadBEEF0123") &&
+    is_valid_base64("SGVsbG8sIFdvcmxkIQ==") &&
+    is_valid_hex_color("#ff00aa80")
+}
+
+test "all_12_extra_format_validators_allocate_zero_heap" {
+    assert(run_zero_alloc_all_12_extra_format_validators())
+}

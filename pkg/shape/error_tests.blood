@@ -16,6 +16,12 @@ test "issue_code_json_round_trip" {
         .MaxLen,
         .StartsWith,
         .EndsWith,
+        .Contains,
+        .NotBlank,
+        .Ascii,
+        .Alphanumeric,
+        .Lowercase,
+        .Uppercase,
         .MinItems,
         .MaxItems,
         .UniqueItems,
@@ -38,6 +44,12 @@ test "issue_code_json_round_trip" {
         "\"max_len\"",
         "\"starts_with\"",
         "\"ends_with\"",
+        "\"contains\"",
+        "\"not_blank\"",
+        "\"ascii\"",
+        "\"alphanumeric\"",
+        "\"lowercase\"",
+        "\"uppercase\"",
         "\"min_items\"",
         "\"max_items\"",
         "\"unique_items\"",
@@ -47,7 +59,7 @@ test "issue_code_json_round_trip" {
         "\"limit_exceeded\"",
         "\"unsupported_profile\"",
     ]
-    assert(codes.len() == 20)
+    assert(codes.len() == 26)
     for i in 0..codes.len() {
         let encoded = std.json.encode(codes[i])
         assert(encoded == expected[i])

@@ -64,6 +64,12 @@ priv fn run_zero_alloc_string_and_items() -> bool {
     shape.internal.check_str_max_len("alice", 32, mut ctx)
     shape.internal.check_str_starts_with("alice", "al", mut ctx)
     shape.internal.check_str_ends_with("alice", "ce", mut ctx)
+    shape.internal.check_str_contains("alice", "lic", mut ctx)
+    shape.internal.check_str_not_blank("alice", mut ctx)
+    shape.internal.check_str_ascii("alice", mut ctx)
+    shape.internal.check_str_alphanumeric("alice123", mut ctx)
+    shape.internal.check_str_lowercase("alice", mut ctx)
+    shape.internal.check_str_uppercase("ALICE", mut ctx)
     shape.internal.check_items_min(4, 1, mut ctx)
     shape.internal.check_items_max(4, 8, mut ctx)
     (try ctx.finish()).is_ok()
@@ -263,4 +269,160 @@ test "unique lists use inline indices and allocate only once past capacity" {
     assert err.issues.len() == 2
     assert err.issues[0].path == "/ids/33"
     assert err.issues[1].path == "/ids/34"
+}
+
+test "check_str_contains_passes_fails_quotes_and_stops" {
+    let ok = Context.new(Limits.default())?
+    shape.internal.check_str_contains("hello world", "world", mut ok)
+    shape.internal.check_str_contains("hello", "", mut ok)
+    shape.internal.check_str_contains("", "", mut ok)
+    assert (try ok.finish()).is_ok()
+
+    let bad = Context.new(Limits.default())?
+    shape.internal.check_str_contains("hello", "WORLD", mut bad)
+    shape.internal.check_str_contains("", "a", mut bad)
+    shape.internal.check_str_contains("abc", "a\"b\nc", mut bad)
+    let long_needle = std.text.repeat("x", 81)
+    shape.internal.check_str_contains("abc", long_needle, mut bad)
+    let .Err(err) = try bad.finish() else { assert false; return }
+    assert err.issues.len() == 4
+    assert err.issues[0].code == .Contains
+    assert err.issues[0].message == r#"Must contain "WORLD""#
+    assert err.issues[1].code == .Contains
+    assert err.issues[1].message == r#"Must contain "a""#
+    assert err.issues[2].code == .Contains
+    assert err.issues[2].message == r#"Must contain "a\"b\nc""#
+    assert err.issues[3].code == .Contains
+    assert err.issues[3].message == "Must contain the required substring"
+
+    let stopped = Context.new(Limits { max_issues: 1 })?
+    stopped.record(.Custom, "first")
+    stopped.record(.Custom, "trigger stop")
+    assert stopped.stopped()
+    shape.internal.check_str_contains("abc", "xyz", mut stopped)
+    let .Err(serr) = try stopped.finish() else { assert false; return }
+    assert serr.issues.len() == 1
+    assert serr.issues[0].code == .Custom
+}
+
+test "check_str_not_blank_ascii_and_unicode_whitespace" {
+    let ok = Context.new(Limits.default())?
+    shape.internal.check_str_not_blank("a", mut ok)
+    shape.internal.check_str_not_blank("  a  ", mut ok)
+    shape.internal.check_str_not_blank("\t\n\r x", mut ok)
+    shape.internal.check_str_not_blank("\u{00a0}é\u{3000}", mut ok)
+    assert (try ok.finish()).is_ok()
+
+    let bad = Context.new(Limits.default())?
+    shape.internal.check_str_not_blank("", mut bad)
+    shape.internal.check_str_not_blank("   ", mut bad)
+    shape.internal.check_str_not_blank("\t\r\n\u{000b}\u{000c}", mut bad)
+    shape.internal.check_str_not_blank("\u{00a0}\u{2003}\u{3000}", mut bad)
+    let .Err(err) = try bad.finish() else { assert false; return }
+    assert err.issues.len() == 4
+    for i in 0..4 {
+        assert err.issues[i].code == .NotBlank
+        assert err.issues[i].message == "Must not be blank"
+    }
+
+    let stopped = Context.new(Limits { max_issues: 1 })?
+    stopped.record(.Custom, "first")
+    stopped.record(.Custom, "trigger stop")
+    assert stopped.stopped()
+    shape.internal.check_str_not_blank("", mut stopped)
+    let .Err(serr) = try stopped.finish() else { assert false; return }
+    assert serr.issues.len() == 1
+    assert serr.issues[0].code == .Custom
+}
+
+test "check_str_ascii_boundaries_and_non_ascii" {
+    let ok = Context.new(Limits.default())?
+    shape.internal.check_str_ascii("", mut ok)
+    shape.internal.check_str_ascii("abcXYZ0129!@# \t\n\u{007f}", mut ok)
+    assert (try ok.finish()).is_ok()
+
+    let bad = Context.new(Limits.default())?
+    shape.internal.check_str_ascii("café", mut bad)
+    shape.internal.check_str_ascii("€", mut bad)
+    shape.internal.check_str_ascii("a\u{0080}b", mut bad)
+    let .Err(err) = try bad.finish() else { assert false; return }
+    assert err.issues.len() == 3
+    for i in 0..3 {
+        assert err.issues[i].code == .Ascii
+        assert err.issues[i].message == "Must contain only ASCII characters"
+    }
+
+    let stopped = Context.new(Limits { max_issues: 1 })?
+    stopped.record(.Custom, "first")
+    stopped.record(.Custom, "trigger stop")
+    assert stopped.stopped()
+    shape.internal.check_str_ascii("café", mut stopped)
+    let .Err(serr) = try stopped.finish() else { assert false; return }
+    assert serr.issues.len() == 1
+    assert serr.issues[0].code == .Custom
+}
+
+test "check_str_alphanumeric_boundaries_and_rejections" {
+    let ok = Context.new(Limits.default())?
+    shape.internal.check_str_alphanumeric("", mut ok)
+    shape.internal.check_str_alphanumeric("09AZaz", mut ok)
+    shape.internal.check_str_alphanumeric("User42Name", mut ok)
+    assert (try ok.finish()).is_ok()
+
+    let bad = Context.new(Limits.default())?
+    for sample in ["abc-123", "abc 123", "abc_123", "café", "/", ":", "@", "[", "`", "{"] {
+        shape.internal.check_str_alphanumeric(sample, mut bad)
+    }
+    let .Err(err) = try bad.finish() else { assert false; return }
+    assert err.issues.len() == 10
+    for i in 0..10 {
+        assert err.issues[i].code == .Alphanumeric
+        assert err.issues[i].message == "Must contain only letters and digits"
+    }
+
+    let stopped = Context.new(Limits { max_issues: 1 })?
+    stopped.record(.Custom, "first")
+    stopped.record(.Custom, "trigger stop")
+    assert stopped.stopped()
+    shape.internal.check_str_alphanumeric("bad!", mut stopped)
+    let .Err(serr) = try stopped.finish() else { assert false; return }
+    assert serr.issues.len() == 1
+    assert serr.issues[0].code == .Custom
+}
+
+test "check_str_lowercase_and_uppercase_rules" {
+    let ok = Context.new(Limits.default())?
+    shape.internal.check_str_lowercase("", mut ok)
+    shape.internal.check_str_lowercase("abc123-_!@#", mut ok)
+    shape.internal.check_str_lowercase("café", mut ok)
+    shape.internal.check_str_uppercase("", mut ok)
+    shape.internal.check_str_uppercase("ABC123-_!@#", mut ok)
+    shape.internal.check_str_uppercase("CAFÉ", mut ok)
+    assert (try ok.finish()).is_ok()
+
+    let bad = Context.new(Limits.default())?
+    shape.internal.check_str_lowercase("Abc", mut bad)
+    shape.internal.check_str_lowercase("abZ", mut bad)
+    shape.internal.check_str_uppercase("aBC", mut bad)
+    shape.internal.check_str_uppercase("ABz", mut bad)
+    let .Err(err) = try bad.finish() else { assert false; return }
+    assert err.issues.len() == 4
+    assert err.issues[0].code == .Lowercase
+    assert err.issues[0].message == "Must be lowercase"
+    assert err.issues[1].code == .Lowercase
+    assert err.issues[1].message == "Must be lowercase"
+    assert err.issues[2].code == .Uppercase
+    assert err.issues[2].message == "Must be uppercase"
+    assert err.issues[3].code == .Uppercase
+    assert err.issues[3].message == "Must be uppercase"
+
+    let stopped = Context.new(Limits { max_issues: 1 })?
+    stopped.record(.Custom, "first")
+    stopped.record(.Custom, "trigger stop")
+    assert stopped.stopped()
+    shape.internal.check_str_lowercase("ABC", mut stopped)
+    shape.internal.check_str_uppercase("abc", mut stopped)
+    let .Err(serr) = try stopped.finish() else { assert false; return }
+    assert serr.issues.len() == 1
+    assert serr.issues[0].code == .Custom
 }

@@ -30,6 +30,12 @@ pub struct Constraints {
     pub max_len: Option<u64> = .None
     pub starts_with: Option<str> = .None
     pub ends_with: Option<str> = .None
+    pub contains: Option<str> = .None
+    pub not_blank: bool = false
+    pub ascii: bool = false
+    pub alphanumeric: bool = false
+    pub lowercase: bool = false
+    pub uppercase: bool = false
     pub min_items: Option<u64> = .None
     pub max_items: Option<u64> = .None
     pub unique_items: bool = false
@@ -356,6 +362,18 @@ pub fn TypeRef.date_time() -> TypeRef { .Named { id: "shape.DateTime" } }
 pub fn TypeRef.ipv4() -> TypeRef { .Named { id: "shape.Ipv4" } }
 pub fn TypeRef.ipv6() -> TypeRef { .Named { id: "shape.Ipv6" } }
 pub fn TypeRef.hostname() -> TypeRef { .Named { id: "shape.Hostname" } }
+pub fn TypeRef.time() -> TypeRef { .Named { id: "shape.Time" } }
+pub fn TypeRef.duration() -> TypeRef { .Named { id: "shape.Duration" } }
+pub fn TypeRef.url() -> TypeRef { .Named { id: "shape.Url" } }
+pub fn TypeRef.ip() -> TypeRef { .Named { id: "shape.Ip" } }
+pub fn TypeRef.cidr() -> TypeRef { .Named { id: "shape.Cidr" } }
+pub fn TypeRef.ulid() -> TypeRef { .Named { id: "shape.Ulid" } }
+pub fn TypeRef.slug() -> TypeRef { .Named { id: "shape.Slug" } }
+pub fn TypeRef.phone() -> TypeRef { .Named { id: "shape.Phone" } }
+pub fn TypeRef.semver() -> TypeRef { .Named { id: "shape.Semver" } }
+pub fn TypeRef.hex() -> TypeRef { .Named { id: "shape.Hex" } }
+pub fn TypeRef.base64() -> TypeRef { .Named { id: "shape.Base64" } }
+pub fn TypeRef.hex_color() -> TypeRef { .Named { id: "shape.HexColor" } }
 
 // --- Fluent Field builder ---
 
@@ -398,6 +416,18 @@ pub fn Field.date_time(name: str) -> Field { Field.new(name, move TypeRef.date_t
 pub fn Field.ipv4(name: str) -> Field { Field.new(name, move TypeRef.ipv4()) }
 pub fn Field.ipv6(name: str) -> Field { Field.new(name, move TypeRef.ipv6()) }
 pub fn Field.hostname(name: str) -> Field { Field.new(name, move TypeRef.hostname()) }
+pub fn Field.time(name: str) -> Field { Field.new(name, move TypeRef.time()) }
+pub fn Field.duration(name: str) -> Field { Field.new(name, move TypeRef.duration()) }
+pub fn Field.url(name: str) -> Field { Field.new(name, move TypeRef.url()) }
+pub fn Field.ip(name: str) -> Field { Field.new(name, move TypeRef.ip()) }
+pub fn Field.cidr(name: str) -> Field { Field.new(name, move TypeRef.cidr()) }
+pub fn Field.ulid(name: str) -> Field { Field.new(name, move TypeRef.ulid()) }
+pub fn Field.slug(name: str) -> Field { Field.new(name, move TypeRef.slug()) }
+pub fn Field.phone(name: str) -> Field { Field.new(name, move TypeRef.phone()) }
+pub fn Field.semver(name: str) -> Field { Field.new(name, move TypeRef.semver()) }
+pub fn Field.hex(name: str) -> Field { Field.new(name, move TypeRef.hex()) }
+pub fn Field.base64(name: str) -> Field { Field.new(name, move TypeRef.base64()) }
+pub fn Field.hex_color(name: str) -> Field { Field.new(name, move TypeRef.hex_color()) }
 pub fn Field.list(name: str, move item: TypeRef) -> Field { Field.new(name, move TypeRef.list(move item)) }
 pub fn Field.map(name: str, move value: TypeRef) -> Field { Field.new(name, move TypeRef.map(move value)) }
 pub fn Field.model(name: str, id: str) -> Field { Field.new(name, move TypeRef.named(id)) }
@@ -568,6 +598,36 @@ pub fn Field.starts_with(move f: Field, prefix: str) -> Field {
 
 pub fn Field.ends_with(move f: Field, suffix: str) -> Field {
     f.schema.constraints.ends_with = .Some(suffix.clone())
+    f
+}
+
+pub fn Field.contains(move f: Field, needle: str) -> Field {
+    f.schema.constraints.contains = .Some(needle.clone())
+    f
+}
+
+pub fn Field.not_blank(move f: Field) -> Field {
+    f.schema.constraints.not_blank = true
+    f
+}
+
+pub fn Field.ascii(move f: Field) -> Field {
+    f.schema.constraints.ascii = true
+    f
+}
+
+pub fn Field.alphanumeric(move f: Field) -> Field {
+    f.schema.constraints.alphanumeric = true
+    f
+}
+
+pub fn Field.lowercase(move f: Field) -> Field {
+    f.schema.constraints.lowercase = true
+    f
+}
+
+pub fn Field.uppercase(move f: Field) -> Field {
+    f.schema.constraints.uppercase = true
     f
 }
 
@@ -810,6 +870,36 @@ pub fn Model.starts_with(move m: Model, prefix: str) -> Model {
 
 pub fn Model.ends_with(move m: Model, suffix: str) -> Model {
     m.constraints.ends_with = .Some(suffix.clone())
+    m
+}
+
+pub fn Model.contains(move m: Model, needle: str) -> Model {
+    m.constraints.contains = .Some(needle.clone())
+    m
+}
+
+pub fn Model.not_blank(move m: Model) -> Model {
+    m.constraints.not_blank = true
+    m
+}
+
+pub fn Model.ascii(move m: Model) -> Model {
+    m.constraints.ascii = true
+    m
+}
+
+pub fn Model.alphanumeric(move m: Model) -> Model {
+    m.constraints.alphanumeric = true
+    m
+}
+
+pub fn Model.lowercase(move m: Model) -> Model {
+    m.constraints.lowercase = true
+    m
+}
+
+pub fn Model.uppercase(move m: Model) -> Model {
+    m.constraints.uppercase = true
     m
 }
 
