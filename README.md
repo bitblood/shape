@@ -23,10 +23,10 @@ Check your data in Blood. Write your rules on a struct, and Shape tells you what
 
 ## Install
 
-Run this in your app's folder to install the released core validation library. To try the new formats, normalization and [command-line example](#command-line), use the local workspace instructions in that section.
+Run this in your app's folder to install Shape. The core library needs no permissions. The [command line](#command-line), [HTTP](#install-for-http) and [MCP](#install-for-mcp) adapters are separate packages.
 
 ```sh
-blood pkg add github:bitblood/shape@v0.1.0 --path pkg/shape
+blood pkg add github:bitblood/shape@v0.2.0 --path pkg/shape
 ```
 
 ### Use it with a coding agent
@@ -181,10 +181,10 @@ HTTP needs more permissions. Put this in `package.blood` and run `blood pkg lock
 Package {
     name: "example"
     deps: [
-        Dep { name: "shape", source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.1.0", path: "pkg/shape" } }
+        Dep { name: "shape", source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.2.0", path: "pkg/shape" } }
         Dep {
             name: "shape.http"
-            source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.1.0", path: "pkg/shape/http" }
+            source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.2.0", path: "pkg/shape/http" }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
         }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -321,10 +321,10 @@ Package {
     name: "example"
     entry: "example.main"
     deps: [
-        Dep { name: "shape", source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.1.0", path: "pkg/shape" } }
+        Dep { name: "shape", source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.2.0", path: "pkg/shape" } }
         Dep {
             name: "shape.mcp"
-            source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.1.0", path: "pkg/shape/mcp" }
+            source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.2.0", path: "pkg/shape/mcp" }
             caps: [.Stdio]
         }
     ]
@@ -406,17 +406,18 @@ Tools cannot take headers or cookies.
 
 ## Command line
 
-`shape.cli` turns each function of a service into a command. It checks the arguments before calling your code and shows the rules in `--help`.
+`shape.cli` turns each function of a service into a command. It checks the arguments before calling your code and shows the rules in `--help`. It needs `.Env` to read arguments and environment variables and `.Stdio` to print results and errors.
 
-To try it with the code in this checkout, run these commands from the Shape repository root.
+To try it in a new project, run these commands from an empty folder. If you already installed the core library, run just the last command in your app's folder.
 
 ```sh
-blood new pkg/example
-cd pkg/example
-blood pkg add ../shape
+blood new example
+cd example
+blood pkg add github:bitblood/shape@v0.2.0 --path pkg/shape
+blood pkg add github:bitblood/shape@v0.2.0 --name shape.cli --path pkg/shape/cli --caps Env,Stdio
 ```
 
-Replace `main.blood` in `pkg/example` with this program.
+Replace `main.blood` in `example` with this program.
 
 ```blood
 namespace example
@@ -454,7 +455,7 @@ pub fn main() -> u8 {
 }
 ```
 
-Build and run it in `pkg/example`.
+Build and run it in `example`.
 
 ```sh
 blood build . -o users

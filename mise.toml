@@ -6,3 +6,21 @@
 
 [tasks]
 # Add project tasks here. Shared defaults live in .mise/config.toml.
+
+[tasks.test-install]
+description = "Check core and CLI permissions as a Git consumer of the current commit"
+run = '''
+set -eu
+source_url="file://$(git rev-parse --show-toplevel)"
+rev=$(git rev-parse HEAD)
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+cd "$scratch"
+blood new --lib consumer
+cd consumer
+blood pkg add "$source_url" --rev "$rev" --name shape --path pkg/shape
+blood check --all-errors
+# The CLI resolves its sibling shape package from the same local repository.
+BLOOD_PKG_ALLOW_LOCAL=1 blood pkg add "$source_url" --rev "$rev" --name shape.cli --path pkg/shape/cli --caps Env,Stdio
+blood check --all-errors
+'''

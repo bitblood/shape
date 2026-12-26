@@ -24,9 +24,9 @@ test "read a user" {
 
 ## Look it up, do not guess
 
-- **How to do something:** the README for the version in `package.blood`. With tag `v0.1.0`, read `https://raw.githubusercontent.com/bitblood/shape/v0.1.0/README.md`. It has a working example for every task.
+- **How to do something:** the README for the version in `package.blood`. With tag `v0.2.0`, read `https://raw.githubusercontent.com/bitblood/shape/v0.2.0/README.md`. It has a working example for every task.
 - **Exact names:** `blood map --sig 'shape.*'` and `blood show --docs shape.parse`.
-- **Permissions:** `shape` needs none, also with `shape.cli`. `shape.http` and `shape.mcp` are separate packages that do. Copy their `package.blood` blocks from "Install for HTTP" and "Install for MCP" in the README.
+- **Permissions.** `shape` needs none. Install `shape.cli` separately from `pkg/shape/cli` with `--name shape.cli --caps Env,Stdio`. For `shape.http` and `shape.mcp`, copy the `package.blood` blocks from "Install for HTTP" and "Install for MCP" in the README.
 
 ## String rules and built-in format types
 
