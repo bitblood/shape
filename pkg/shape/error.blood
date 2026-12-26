@@ -226,6 +226,8 @@ pub struct Context {
     priv issues: Vec<Issue> = []
     priv truncated: bool = false
     priv is_stopped: bool = false
+    // Description.is_valid_* needs only the first failure, without a list of issues.
+    priv verdict_only: bool = false
     // Record only what stops a typed model from reading the value, not broken rules.
     priv reading_only: bool = false
 }
@@ -330,7 +332,7 @@ priv fn Context.format_pointer(ctx: Context) -> str {
 }
 
 priv fn Context.stop_limit(mut ctx: Context, message: str) {
-    if ctx.issues.len() < ctx.lim.max_issues {
+    if !ctx.verdict_only && ctx.issues.len() < ctx.lim.max_issues {
         let ptr = Context.format_pointer(ctx)
         ctx.issues.push(move Issue {
             path: ptr,
@@ -431,7 +433,7 @@ pub fn Context.record(mut ctx: Context, code: IssueCode, message: str) {
     if ctx.is_stopped || (ctx.reading_only && code != .Decode && code != .Missing) {
         return
     }
-    if ctx.issues.len() >= ctx.lim.max_issues {
+    if ctx.verdict_only || ctx.issues.len() >= ctx.lim.max_issues {
         ctx.truncated = true
         ctx.is_stopped = true
         return

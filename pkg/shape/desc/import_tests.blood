@@ -571,3 +571,18 @@ test "an imported integer range must fit an i64 or a u64" {
         assert (try Description.from_json_schema(schema)).is_ok() == ok
     }
 }
+
+@budget(max_heap_allocs: 28)
+priv fn import_record_schema(doc: std.json.Value) -> Description fails { Error } {
+    Description.from_json_schema_value(doc)?
+}
+
+test "importing small keyword objects avoids an index for each property" {
+    let m = Model.record("app.Row")
+    for i in 0..32 { m = m.field(Field.str("code_$i").min_len(2)) }
+    let doc = m.build()?.render(.Draft2020_12)?
+    let row = import_record_schema(doc)?
+    assert row.defs().len() == 1
+    let .Record { fields, .. } = row.defs()[0].kind else { assert(false); return }
+    assert fields.len() == 32 && fields[31].constraints.min_len == .Some(2)
+}

@@ -541,3 +541,85 @@ test "item rules on an alias are enforced after its target and never lost when r
     let .Err(refused) = try desc.render(.Draft2020_12) else { assert(false); return }
     assert refused.issues[0].code == .UnsupportedProfile
 }
+
+@budget(max_heap_allocs: 0)
+priv fn validate_shallow_value(d: Description, value: std.json.Value) -> bool {
+    d.is_valid_value(value)
+}
+
+test "small strict records validate reordered keys and aliases without allocating" {
+    let d = Model.record("User").deny_unknown_fields()
+        .field(Field.str("username").alias("user").min_len(2))
+        .field(Field.u8("age").min(18).max(120))
+        .field(Field.email("email"))
+        .field(Field.bool("active"))
+        .build()?
+    let v = std.json.Value.parse(r#"{"age":32,"email":"ada@example.com","user":"Ada","active":true}"#)?
+    assert validate_shallow_value(d, v)
+}
+
+test "wide records in wire order validate without an index and still check each field" {
+    let model = Model.record("Wide").deny_unknown_fields()
+    let v = std.json.object()
+    for i in 0..32 {
+        model = model.field(Field.str("f$i").non_empty())
+        v.push("f$i", .Str { value: "text" })
+    }
+    let d = model.build()?
+    let value = v.finish()
+    assert validate_shallow_value(d, value)
+    let raw = std.json.encode(value).replace(r#""f31":"text""#, r#""f31":"""#)
+    let .Err(err) = try d.validate_json(raw) else { assert(false); return }
+    assert err.issues.len() == 1
+    assert err.issues[0].code == .MinLen && err.issues[0].path == "/f31"
+}
+
+test "small maps with distinct keys validate without allocating a replacement index" {
+    let d = Model.value("Data", TypeRef.map(.Str)).min_items(2).build()?
+    let v = std.json.Value.parse(r#"{"k":"1","l":"2","n":"3","m":"4"}"#)?
+    assert validate_shallow_value(d, v)
+    assert !d.is_valid_json(r#"{"k":"1","k":"2"}"#)
+    assert d.is_valid_json(r#"{"k":"1","k":"2","m":"3"}"#)
+}
+
+test "boolean checks stop at the first invalid item while validation reports all issues" {
+    let d = describe<Vec<bool>>()?
+    let raw = "[null,true,false,null]"
+    let v = std.json.Value.parse(raw)?
+    assert !validate_shallow_value(d, v)
+    assert !d.is_valid_json(raw)
+    assert !d.is_valid_json("[")
+    let .Err(err) = try d.validate_value(v) else { assert(false); return }
+    assert err.issues.len() == 2 && !err.truncated
+    assert err.issues[0].path == "/0" && err.issues[1].path == "/3"
+}
+
+priv fn unique_maps() -> Description fails { Error } {
+    let g = GraphBuilder.new()
+    g.add_type(TypeSchema { id: "Rows", name: "Rows", kind: .Value {
+        inner: TypeRef.list(TypeRef.map(.Str)), format: .None,
+        constraints: Constraints { unique_items: true },
+    } })
+    g.finish(TypeRef.named("Rows"))?
+}
+
+test "typed unique maps reject mismatched member buffers" {
+    let d = unique_maps()?
+    let keys: Vec<str> = ["x"]
+    let empty: Vec<std.json.Value> = []
+    let malformed = std.json.Value.Object { keys: keys.items, values: empty.items }
+    let items: Vec<std.json.Value> = [malformed, std.json.object().finish()]
+    let v = std.json.Value.List { items: items.items }
+    assert !d.is_valid_value(v)
+    let .Err(err) = try d.validate_value(v) else { assert(false); return }
+    assert err.issues[0].code == .Decode && err.issues[0].path == "/0"
+}
+
+test "single-item lists skip uniqueness work but still validate the item" {
+    let d = unique_maps()?
+    assert validate_shallow_value(d, std.json.Value.parse(r#"[{"first":"one","second":"two"}]"#)?)
+    assert !d.is_valid_json(r#"[{"first":false}]"#)
+    let floats = Description.from_json_schema(r#"{"type":"array","items":{"type":"number"},"uniqueItems":true}"#)?
+    assert validate_shallow_value(floats, std.json.Value.parse("[1.5]")?)
+    assert !floats.is_valid_json("[false]")
+}

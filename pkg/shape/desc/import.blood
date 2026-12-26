@@ -358,7 +358,7 @@ priv fn check_schema_tree(node: std.json.Value, depth: u64) fails { Error } {
                 fail Error.single("", .Decode, "invalid schema object members")
             }
             let names = keys.slice(0, keys.len())
-            if has_duplicate_keys(names, sorted_key_positions(names)) {
+            if !small_distinct_keys(names) && has_duplicate_keys(names, sorted_key_positions(names)) {
                 fail Error.single("", .Decode, "duplicate schema object member")
             }
             for i in 0..values.len() {
@@ -761,7 +761,7 @@ priv fn check_variant_names(variants: [VariantSchema]) fails { Error } {
     for v in variants {
         names.push(v.wire_name.clone())
     }
-    if has_duplicate_keys(names, sorted_key_positions(names)) {
+    if !small_distinct_keys(names) && has_duplicate_keys(names, sorted_key_positions(names)) {
         fail Error.single("", .UnsupportedProfile, "enum variants must have distinct names")
     }
 }

@@ -32,7 +32,7 @@ priv fn validate_type_schema_dyn(
                         mut ctx,
                     )
                 }
-                _ => ctx.record(.Decode, value_type_message("an object", val)),
+                _ => ctx.wrong_type("an object", val),
             }
         }
         .Enum { variants, tag, deny_unknown_fields } => {
@@ -49,6 +49,14 @@ priv fn validate_type_schema_dyn(
                 check_value_format(format, val, mut ctx)
             }
         }
+    }
+}
+
+priv fn Context.wrong_type(mut ctx: Context, expected: str, val: std.json.Value) {
+    if ctx.verdict_only {
+        ctx.record(.Decode, "")
+    } else {
+        ctx.record(.Decode, value_type_message(expected, val))
     }
 }
 
@@ -71,7 +79,7 @@ priv fn validate_tagged_dyn(
     mut ctx: Context,
 ) {
     let .Object { keys, values } = val else {
-        ctx.record(.Decode, value_type_message("an object", val))
+        ctx.wrong_type("an object", val)
         return
     }
     let names = keys.slice(0, keys.len())
@@ -135,7 +143,7 @@ priv fn validate_variant_dyn(
                             names.slice(0, names.len()), payload.slice(0, payload.len()), mut ctx,
                         )
                     } else {
-                        ctx.record(.Decode, value_type_message("an object", values[0]))
+                        ctx.wrong_type("an object", values[0])
                     }
                     ctx.pop_segment()
                 }
@@ -144,7 +152,7 @@ priv fn validate_variant_dyn(
             }
             ctx.record(.Decode, "Use a valid variant name for this object")
         }
-        _ => ctx.record(.Decode, value_type_message("a string or an object", val)),
+        _ => ctx.wrong_type("a string or an object", val),
     }
 }
 
@@ -194,8 +202,10 @@ priv fn validate_named_dyn(
     }
 }
 
-// Map values that a later value of the same key replaces.
+// Map values that a later value of the same key replaces. An empty mask
+// means that every value survives.
 priv fn replaced_values(keys: [str]) -> Vec<bool> {
+    if small_distinct_keys(keys) { return [] }
     repeated_later(keys, sorted_key_positions(keys))
 }
 
@@ -242,11 +252,11 @@ priv fn check_ref_siblings(c: Constraints, target: ReferenceTarget, val: std.jso
         .Object { keys, values } => {
             if target.is_map {
                 let replaced = replaced_values(keys.slice(0, keys.len()))
-                let count = replaced.count { gone => !gone }
+                let count = keys.len() - replaced.count { gone => gone }
                 check_items_dyn(count, c, mut ctx)
                 if c.items is .Some(each) {
                     for i in 0..keys.len() {
-                        if replaced[i] { continue }
+                        if !replaced.is_empty() && replaced[i] { continue }
                         if ctx.stopped() || !ctx.push_key(keys[i]) { break }
                         check_ref_siblings(each.view(), ReferenceTarget { float_bits: target.item_float_bits }, values[i], mut ctx)
                         ctx.pop_segment()
@@ -306,7 +316,7 @@ priv fn validate_map_dyn(
 ) {
     let each = item_constraints(c)
     let replaced = replaced_values(keys)
-    let count = replaced.count { gone => !gone }
+    let count = keys.len() - replaced.count { gone => gone }
     check_items_dyn(count, c, mut ctx)
     if !ctx.enter_container() {
         return
@@ -320,7 +330,7 @@ priv fn validate_map_dyn(
         }
         // A typed model reads a replaced value too, but checks no rules on it.
         let outer = ctx.reading_only
-        ctx.reading_only = outer || replaced[i]
+        ctx.reading_only = outer || (!replaced.is_empty() && replaced[i])
         validate_type_ref_dyn(d, imported, value, each, values[i], mut ctx)
         ctx.reading_only = outer
         ctx.pop_segment()
@@ -348,19 +358,19 @@ priv fn validate_type_ref_dyn(
     match ty {
         .Bool => {
             if !(val is .Bool { .. }) {
-                ctx.record(.Decode, value_type_message("a boolean", val))
+                ctx.wrong_type("a boolean", val)
             }
         }
         .Str => {
             match val {
                 .Str { value: s } => check_str_constraints_dyn(s, c, mut ctx),
-                _ => ctx.record(.Decode, value_type_message("a string", val)),
+                _ => ctx.wrong_type("a string", val),
             }
         }
         .Int { signed, bits } => {
             match val {
                 .Number { value: num } => check_int_dyn(num.text, imported, signed, bits, c, mut ctx),
-                _ => ctx.record(.Decode, value_type_message("an integer", val)),
+                _ => ctx.wrong_type("an integer", val),
             }
         }
         .Float { bits } => {
@@ -372,13 +382,13 @@ priv fn validate_type_ref_dyn(
                     }
                     check_num_constraints_dyn(dec, c, mut ctx)
                 }
-                _ => ctx.record(.Decode, value_type_message("a number", val)),
+                _ => ctx.wrong_type("a number", val),
             }
         }
         .Vec { item } => {
             match val {
                 .List { items } => validate_list_dyn(d, imported, item.view(), c, items.slice(0, items.len()), mut ctx),
-                _ => ctx.record(.Decode, value_type_message("an array", val)),
+                _ => ctx.wrong_type("an array", val),
             }
         }
         .Map { value } => {
@@ -386,7 +396,7 @@ priv fn validate_type_ref_dyn(
                 .Object { keys, values } => validate_map_dyn(
                     d, imported, value.view(), c, keys.slice(0, keys.len()), values.slice(0, values.len()), mut ctx,
                 ),
-                _ => ctx.record(.Decode, value_type_message("an object", val)),
+                _ => ctx.wrong_type("an object", val),
             }
         }
         .Nullable { inner } => {
@@ -410,7 +420,6 @@ priv fn validate_type_ref_dyn(
 
 /// Validate an already-parsed `std.json.Value` against this `Description` under explicit limits.
 pub fn Description.validate_value_with(d: Description, val: std.json.Value, limits: Limits) fails { Error } {
-    Limits.validate(limits)?
     let ctx = Context.new(limits)?
     validate_type_ref_dyn(d, false, d.root, Constraints {}, val, mut ctx)
     ctx.finish()?
@@ -439,17 +448,41 @@ pub fn Description.validate_json(d: Description, raw: str) -> std.json.Value fai
 
 /// Return `true` iff `raw` parses and validates against this `Description` under default limits.
 pub fn Description.is_valid_json(d: Description, raw: str) -> bool {
-    (try d.validate_json(raw)).is_ok()
+    if raw.len() > Limits.default().max_input_bytes { return false }
+    let val = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return false }
+    d.is_valid_value(val)
 }
 
 /// Return `true` iff `val` validates against this `Description` under default limits.
 pub fn Description.is_valid_value(d: Description, val: std.json.Value) -> bool {
-    (try d.validate_value(val)).is_ok()
+    let ctx = Context { lim: Limits.default(), verdict_only: true }
+    validate_type_ref_dyn(d, false, d.root, Constraints {}, val, mut ctx)
+    !ctx.stopped()
 }
 
 // --- Records ---
 
 // The keys of one JSON object against the fields of a record or an enum variant.
+
+// A checked description has distinct field names. An exact match in declaration
+// order therefore rules out duplicates, aliases, missing fields and extra keys.
+priv fn in_wire_order(fields: [FieldSchema], keys: [str]) -> bool {
+    if fields.len() != keys.len() { return false }
+    for i in 0..keys.len() {
+        if fields[i].wire_name != keys[i] { return false }
+    }
+    true
+}
+
+// A short list of distinct keys is cheaper to scan directly. Fall back to the sorted
+// index for larger objects and for duplicates, where only repeated known keys fail.
+priv fn small_distinct_keys(keys: [str]) -> bool {
+    if keys.len() > 8 { return false }
+    for i in 1..keys.len() {
+        if obj_find_key(keys[..i], keys[i]).is_some() { return false }
+    }
+    true
+}
 
 // Whether a key that this record reads was sent twice. Unknown keys are ignored, so they may repeat.
 priv fn has_repeated_field(fields: [FieldSchema], extra_tag: Option<str>, keys: [str], order: [u64]) -> bool {
@@ -489,22 +522,31 @@ priv fn check_record_keys(
     order: [u64],
     mut ctx: Context,
 ) {
+    if order.is_empty() {
+        for key in keys {
+            if ctx.stopped() { break }
+            if extra_tag is .Some(tag) && tag == key { continue }
+            let known = fields.any { f => f.wire_name == key || (f.alias is .Some(alias) && alias == key) }
+            if !known { record_at(mut ctx, key, .Decode, "This field is not allowed") }
+        }
+        return
+    }
     let known = Vec.with_capacity<bool>(keys.len())
     for _i in 0..keys.len() {
         known.push(false)
     }
     for f in fields {
-        if find_sorted_key(keys, order, f.wire_name) is .Some(i) {
+        if find_record_key(keys, order, f.wire_name) is .Some(i) {
             known[i] = true
         }
         if f.alias is .Some(alias) {
-            if find_sorted_key(keys, order, alias) is .Some(i) {
+            if find_record_key(keys, order, alias) is .Some(i) {
                 known[i] = true
             }
         }
     }
     if extra_tag is .Some(tag) {
-        if find_sorted_key(keys, order, tag) is .Some(i) {
+        if find_record_key(keys, order, tag) is .Some(i) {
             known[i] = true
         }
     }
@@ -529,13 +571,14 @@ priv fn validate_record_fields_dyn(
     if !ctx.enter_container() {
         return
     }
-    let order = sorted_key_positions(keys)
+    let ordered = in_wire_order(fields, keys)
+    let order = if ordered || small_distinct_keys(keys) { [] } else { sorted_key_positions(keys) }
     if keys.len() != values.len() || has_repeated_field(fields, extra_tag, keys, order) {
         ctx.record(.Decode, "Provide each field only once")
         ctx.leave_container()
         return
     }
-    if deny_unknown_fields {
+    if !ordered && deny_unknown_fields {
         check_record_keys(fields, extra_tag, keys, order, mut ctx)
     }
     for i in 0..fields.len() {
@@ -543,10 +586,11 @@ priv fn validate_record_fields_dyn(
             break
         }
         let f = fields[i]
-        let wire_idx = find_sorted_key(keys, order, f.wire_name)
-        let alias_idx: Option<u64> = match f.alias {
-            .Some(al) => find_sorted_key(keys, order, al),
-            .None => .None,
+        let wire_idx: Option<u64> = if ordered { .Some(i) } else { find_record_key(keys, order, f.wire_name) }
+        let alias_idx: Option<u64> = if !ordered && f.alias is .Some(al) {
+            find_record_key(keys, order, al)
+        } else {
+            .None
         }
         if wire_idx.is_some() && alias_idx.is_some() {
             record_at(mut ctx, f.wire_name, .Decode, "Provide this field only once using its name or alias")
@@ -680,14 +724,12 @@ priv fn round_float(val: std.json.Value, bits: u8) -> std.json.Value {
 
 priv fn check_unique_values(items: [std.json.Value], float_bits: u8, mut ctx: Context) {
     if float_bits == 0 {
-        check_unique_json(items, mut ctx)
-        return
+        check_unique_json(items, mut ctx, push_unique_key)
+    } else {
+        check_unique_json(items, mut ctx) { mut out, v, mut c =>
+            push_unique_key(mut out, round_float(v, float_bits), mut c)
+        }
     }
-    let held = Vec.with_capacity<std.json.Value>(items.len())
-    for i in 0..items.len() {
-        held.push(round_float(items[i], float_bits))
-    }
-    check_unique_json(held.view_of(), mut ctx)
 }
 
 // --- Unique items of typed lists ---
@@ -702,11 +744,9 @@ priv fn check_unique_typed(
     items: [std.json.Value],
     mut ctx: Context,
 ) {
-    let held = Vec.with_capacity<std.json.Value>(items.len())
-    for i in 0..items.len() {
-        held.push(as_typed(d, item, items[i], 0))
+    check_unique_json(items, mut ctx) { mut out, v, mut c =>
+        push_unique_key(mut out, as_typed(d, item, v, 0), mut c)
     }
-    check_unique_json(held.view_of(), mut ctx)
 }
 
 // `val` as the type would write it. A value that does not fit is kept: it is reported elsewhere.
@@ -714,6 +754,9 @@ priv fn as_typed(d: Description, ty: TypeRef, val: std.json.Value, depth: u64) -
     if depth >= std.json.MAX_DEPTH || val is .Null {
         return val.clone()
     }
+    // Uniqueness runs before item validation. A hand-built object can have
+    // fewer values than keys, so keep it intact for the JSON check below.
+    if val is .Object { keys, values } && keys.len() != values.len() { return val.clone() }
     match ty {
         .Bool | .Str | .Int { .. } => val.clone(),
         .Float { bits } => round_float(val, bits),
@@ -731,7 +774,8 @@ priv fn as_typed(d: Description, ty: TypeRef, val: std.json.Value, depth: u64) -
             let replaced = replaced_values(keys.slice(0, keys.len()))
             let out = std.json.object()
             for i in 0..keys.len() {
-                if !replaced[i] { out.push(keys[i], as_typed(d, value.view(), values[i], depth + 1)) }
+                if !replaced.is_empty() && replaced[i] { continue }
+                out.push(keys[i], as_typed(d, value.view(), values[i], depth + 1))
             }
             out.finish()
         }
@@ -872,7 +916,12 @@ priv fn push_unique_key(mut out: std.bytes.Bytes, v: std.json.Value, mut ctx: Co
     true
 }
 
-priv fn check_unique_json(items: [std.json.Value], mut ctx: Context) {
+// Normalize one item at a time. Only the comparison keys need to outlive the loop.
+priv fn check_unique_json(
+    items: [std.json.Value],
+    mut ctx: Context,
+    write_key: (mut std.bytes.Bytes, std.json.Value, mut Context) -> bool,
+) {
     if items.len() < 2 || ctx.stopped() {
         return
     }
@@ -883,7 +932,7 @@ priv fn check_unique_json(items: [std.json.Value], mut ctx: Context) {
         if !ctx.push_index(i) {
             return
         }
-        let ok = push_unique_key(mut out, items[i], mut ctx)
+        let ok = write_key(mut out, items[i], mut ctx)
         ctx.pop_segment()
         if !ok {
             return
@@ -939,7 +988,8 @@ priv fn has_duplicate_keys(keys: [str], order: [u64]) -> bool {
     false
 }
 
-priv fn find_sorted_key(keys: [str], order: [u64], target: str) -> Option<u64> {
+priv fn find_record_key(keys: [str], order: [u64], target: str) -> Option<u64> {
+    if order.is_empty() { return obj_find_key(keys, target) }
     let pos = order.binary_search_by { i => keys[i].cmp(target) } catch {
         NotFound { .. } => return .None
     }

@@ -124,3 +124,46 @@ pub fn bench_render_strict_120(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+// Keep model construction and JSON parsing out of the validation timings.
+priv fn measure_records(mut b: std.perf.Bencher, invalid_first: bool) -> u64 {
+    let user = shape.Model.record("User").deny_unknown_fields()
+        .field(shape.Field.str("username").alias("user").min_len(2))
+        .field(shape.Field.u8("age").min(18).max(120))
+        .field(shape.Field.email("email"))
+        .field(shape.Field.bool("active"))
+        .build() catch { shape.Error { .. } => return 0 }
+    let d = shape.Model.record("Users").field(shape.Field.list_of("items", user)).build() catch {
+        shape.Error { .. } => return 0
+    }
+    let rows: Vec<str> = []
+    for i in 0..64 {
+        let age = if invalid_first && i == 0 { 17u64 } else { 32u64 }
+        rows.push("{\"age\":$age,\"email\":\"ada@example.com\",\"user\":\"Ada\",\"active\":true}")
+    }
+    let values = std.json.Value.parse("{\"items\":[${std.text.join(rows, ",")}]}") catch { std.json.Bad { .. } => return 0 }
+    let count: u64 = 0
+    while b.step() {
+        if d.is_valid_value(values).black_box() != invalid_first { count += 1 }
+    }
+    count
+}
+
+pub fn bench_validate_dynamic_64(mut b: std.perf.Bencher) -> u64 {
+    measure_records(mut b, false)
+}
+
+pub fn bench_reject_dynamic_64(mut b: std.perf.Bencher) -> u64 {
+    measure_records(mut b, true)
+}
+
+pub fn bench_import_draft_120(mut b: std.perf.Bencher) -> u64 {
+    let desc = build_large_description(120) catch { shape.Error { .. } => return 0 }
+    let doc = desc.render(.Draft2020_12) catch { shape.Error { .. } => return 0 }
+    let count: u64 = 0
+    while b.step() {
+        let imported = shape.Description.from_json_schema_value(doc) catch { shape.Error { .. } => return 0 }
+        count += imported.defs().len()
+    }
+    count
+}
