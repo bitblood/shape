@@ -365,52 +365,7 @@ priv fn catch_errors(
     for def in op.sig.fails {
         if def.id != own.id { errors.push(def) }
     }
-    let arms: Vec<std.meta.MatchArm> = []
-    for i in 0..errors.len() {
-        let def = errors[i]
-        let ty = std.meta.named_ty(mut b, def)
-        if i + 1 == errors.len() {
-            let pat = std.meta.bind_pat(mut b, "tool_error")
-            let error = std.meta.local(mut b, "tool_error")
-            let failed = helper(s, mut b, "failed", [ty], [std.meta.read_arg(error)])?
-            arms.push(std.meta.arm(mut b, pat, failed))
-            break
-        }
-        match std.meta.def_info(s, def).shape {
-            .Struct { fields, .. } => {
-                let (pats, inits) = bind_fields(mut b, fields)
-                let pat = std.meta.push_pat(mut b, .Struct { ty: def, fields: pats })
-                let error = std.meta.push_expr(mut b, .StructInit { ty: def, type_args: [], fields: inits })
-                let failed = helper(s, mut b, "failed", [ty], [std.meta.read_arg(error)])?
-                arms.push(std.meta.arm(mut b, pat, failed))
-            }
-            .Enum { variants, .. } => {
-                for v in variants {
-                    let (pats, inits) = bind_fields(mut b, v.fields)
-                    let pat = std.meta.push_pat(mut b, .Variant { ty: def, variant: v.name.clone(), fields: pats })
-                    let error = if std.meta.is_positional(v.fields) {
-                        std.meta.positional_variant(mut b, def, v.name, inits)
-                    } else {
-                        std.meta.push_expr(mut b, .EnumInit { ty: def, type_args: [], variant: v.name.clone(), fields: inits })
-                    }
-                    let failed = helper(s, mut b, "failed", [ty], [std.meta.read_arg(error)])?
-                    arms.push(std.meta.arm(mut b, pat, failed))
-                }
-            }
-            _ => fail refusal(op.sig.name, "a tool can fail only with structs and enums"),
-        }
-    }
-    std.meta.push_expr(mut b, .Try { body, arms, pass_on: false })
-}
-
-priv fn bind_fields(mut b: std.meta.Builder, fields: Vec<std.meta.Field>) -> (Vec<std.meta.PatField>, Vec<std.meta.FieldInit>) {
-    let pats: Vec<std.meta.PatField> = []
-    let inits: Vec<std.meta.FieldInit> = []
-    for i in 0..fields.len() {
-        pats.push(std.meta.PatField { name: fields[i].name.clone(), pat: std.meta.bind_pat(mut b, "tool_field_$i") })
-        inits.push(std.meta.FieldInit { name: fields[i].name.clone(), value: std.meta.local(mut b, "tool_field_$i") })
-    }
-    (pats, inits)
+    shape.internal.catch_errors(s, mut b, op.sig.name, body, errors, std.meta.declared_use(s, "shape.mcp.internal.failed")?)?
 }
 
 // Turns what the operation returns into a result.

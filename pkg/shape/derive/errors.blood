@@ -1,0 +1,65 @@
+namespace shape
+
+// --- Errors of a service operation ---
+
+/// `try { body } catch { .. }` with `answer<E>(error)` for each error type. Derives of services in
+/// `shape.mcp` and `shape.cli` use it.
+///
+/// The last arm binds what is left, which has one type by then. The arms before it name every
+/// variant, and build the error again from its fields.
+pub fn shape.internal.catch_errors(
+    s: std.meta.Schema, mut b: std.meta.Builder, operation: str, body: std.meta.Expr, errors: [std.meta.Def], answer: std.meta.Def,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    if errors.len() == 0 { return body }
+    let arms: Vec<std.meta.MatchArm> = []
+    for i in 0..errors.len() {
+        let def = errors[i]
+        if i + 1 == errors.len() {
+            let pat = std.meta.bind_pat(mut b, "caught")
+            let error = std.meta.local(mut b, "caught")
+            arms.push(error_arm(mut b, answer, def, pat, error))
+            break
+        }
+        match std.meta.def_info(s, def).shape {
+            .Struct { fields, .. } => {
+                let (pats, inits) = bind_error_fields(mut b, fields)
+                let pat = std.meta.push_pat(mut b, .Struct { ty: def, fields: pats })
+                let error = std.meta.push_expr(mut b, .StructInit { ty: def, type_args: [], fields: inits })
+                arms.push(error_arm(mut b, answer, def, pat, error))
+            }
+            .Enum { variants, .. } => {
+                for v in variants {
+                    let (pats, inits) = bind_error_fields(mut b, v.fields)
+                    let pat = std.meta.push_pat(mut b, .Variant { ty: def, variant: v.name.clone(), fields: pats })
+                    let error = if std.meta.is_positional(v.fields) {
+                        std.meta.positional_variant(mut b, def, v.name, inits)
+                    } else {
+                        std.meta.push_expr(mut b, .EnumInit { ty: def, type_args: [], variant: v.name.clone(), fields: inits })
+                    }
+                    arms.push(error_arm(mut b, answer, def, pat, error))
+                }
+            }
+            _ => fail std.meta.Refused { field: operation.clone(), reason: "an operation can fail only with structs and enums" },
+        }
+    }
+    std.meta.push_expr(mut b, .Try { body, arms, pass_on: false })
+}
+
+priv fn error_arm(
+    mut b: std.meta.Builder, answer: std.meta.Def, def: std.meta.Def, pat: std.meta.Pat, error: std.meta.Expr,
+) -> std.meta.MatchArm {
+    let ty = std.meta.named_ty(mut b, def)
+    let args: Vec<std.meta.CallArg> = [std.meta.read_arg(error)]
+    let body = std.meta.push_expr(mut b, .Call { callee: answer, type_args: [ty], has_member: false, member: "", args })
+    std.meta.arm(mut b, pat, body)
+}
+
+priv fn bind_error_fields(mut b: std.meta.Builder, fields: Vec<std.meta.Field>) -> (Vec<std.meta.PatField>, Vec<std.meta.FieldInit>) {
+    let pats: Vec<std.meta.PatField> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    for i in 0..fields.len() {
+        pats.push(std.meta.PatField { name: fields[i].name.clone(), pat: std.meta.bind_pat(mut b, "caught_$i") })
+        inits.push(std.meta.FieldInit { name: fields[i].name.clone(), value: std.meta.local(mut b, "caught_$i") })
+    }
+    (pats, inits)
+}
