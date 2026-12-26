@@ -1,0 +1,207 @@
+namespace shape.cli
+
+// --- Rules in help and errors ---
+
+// `shape.cli.internal` is public only because generated code compiles outside this package.
+// It can change at any time, so never call it by hand.
+
+/// Help text for a command, indexed by Blood field name.
+pub struct shape.cli.internal.Help {
+    priv rules: Map<str, str> = Map.new()
+}
+
+/// Describe the struct once, even when it has many options. A transparent
+/// struct stores constraints on the value itself, without the field's name.
+pub fn shape.cli.internal.help_for<T: shape.Describe>(single: str) -> shape.cli.internal.Help {
+    let help = shape.cli.internal.Help {}
+    let .Ok(own) = (try shape.describe<T>()) else { return help }
+    let .Named { id } = own.root() else { return help }
+    let .Some(found) = own.find_def(id) else { return help }
+    match found.kind {
+        .Value { .. } => help.rules.insert(single.clone(), add_rules_text("", own, own.root(), shape.Constraints {})),
+        .Record { fields, .. } => {
+            for f in fields {
+                let text = add_rules_text("", own, f.ty, f.constraints)
+                if text != "" { help.rules.insert(f.name.clone(), text) }
+            }
+        }
+        _ => (),
+    }
+    help
+}
+
+/// Append the field's rules to the end of its help.
+pub fn shape.cli.internal.with_rules(help: shape.cli.internal.Help, field: str, move attrs: cli.Attrs) -> cli.Attrs {
+    if help.rules.get_view(field) is .Some(text) && text != "" {
+        if attrs.help != "" { attrs.help.push(" ") }
+        attrs.help.push(text)
+    }
+    attrs
+}
+
+/// `value`, or a usage error that names each option with a broken rule.
+pub fn shape.cli.internal.checked<T: shape.Validate + shape.Describe>(
+    move value: T, m: cli.Matches, cmd: cli.CmdId, sole_field: str = "", hints: str = "",
+) -> T fails { cli.Usage } {
+    shape.Validate.normalize(mut value)
+    if (try shape.Validate.validate(value)) is .Err(bad) {
+        let desc: Option<shape.Description> = try shape.describe<T>()
+        fail usage_of(m, cmd, bad, IssueContext { desc, sole_field: sole_field.clone(), hints: hints.split(" ") })
+    }
+    value
+}
+
+/// `help [min: 18, max: 120]`.
+priv fn add_rules_text(help: str, d: shape.Description, ty: shape.TypeRef, rules: shape.Constraints) -> str {
+    let parts: Vec<str> = []
+    add_rules_of(d, ty, rules, mut parts)
+    if parts.len() == 0 { return help.clone() }
+    let text = "[${std.text.join(parts, ", ")}]"
+    if help == "" { text } else { "$help $text" }
+}
+
+priv fn add_rules_of(d: shape.Description, ty: shape.TypeRef, rules: shape.Constraints, mut parts: Vec<str>) {
+    if !(ty is .Nullable { .. }) { add_limits(rules, mut parts) }
+    match ty {
+        .Nullable { inner } => add_rules_of(d, inner.get(), rules, mut parts),
+        // An option that can be given many times: these rules apply to each value.
+        .Vec { item } => add_rules_of(d, item.get(), if rules.items is .Some(each) { each.get().clone() } else { shape.Constraints {} }, mut parts),
+        .Named { id } => {
+            let .Some(found) = d.find_def(id) else { return }
+            if found.kind is .Value { inner, format, constraints } {
+                if format is .Some(name) { parts.push("format: $name") }
+                add_rules_of(d, inner, constraints, mut parts)
+            }
+        }
+        _ => (),
+    }
+}
+
+priv fn add_limits(c: shape.Constraints, mut parts: Vec<str>) {
+    if c.min is .Some(v) { parts.push("min: $v") }
+    if c.gt is .Some(v) { parts.push("greater than: $v") }
+    if c.max is .Some(v) { parts.push("max: $v") }
+    if c.lt is .Some(v) { parts.push("less than: $v") }
+    if c.multiple_of is .Some(v) { parts.push("multiple of: $v") }
+    if c.min_len is .Some(v) { parts.push("min length: $v") }
+    if c.max_len is .Some(v) { parts.push("max length: $v") }
+    if c.starts_with is .Some(v) { parts.push("starts with: $v") }
+    if c.ends_with is .Some(v) { parts.push("ends with: $v") }
+    if c.contains is .Some(v) { parts.push("contains: $v") }
+    if c.not_blank { parts.push("not blank") }
+    if c.ascii { parts.push("ASCII") }
+    if c.alphanumeric { parts.push("alphanumeric") }
+    if c.lowercase { parts.push("lowercase") }
+    if c.uppercase { parts.push("uppercase") }
+    if c.min_items is .Some(v) { parts.push("min items: $v") }
+    if c.max_items is .Some(v) { parts.push("max items: $v") }
+    if c.unique_items { parts.push("no duplicates") }
+}
+
+// A transparent schema describes just its value. Keep the name of the one field that holds it.
+priv struct IssueContext {
+    desc: Option<shape.Description>
+    sole_field: str
+    hints: Vec<str>
+}
+
+priv fn usage_of_field(m: cli.Matches, cmd: cli.CmdId, issue: shape.Issue, args: IssueContext) -> cli.Usage {
+    if argument_error(m, cmd, issue, args) is .Some(usage) { return usage }
+    let message = if issue.path == "" { issue.message.clone() } else { "${issue.path}: ${issue.message}" }
+    usage_message(m, cmd, move message)
+}
+
+// A path uses the JSON name of each field. Prefer the deepest matching option, since
+// a flattened record's name can also be the name of a field in another record.
+priv fn argument_error(m: cli.Matches, cmd: cli.CmdId, issue: shape.Issue, args: IssueContext) -> Option<cli.Usage> {
+    let .Some(d) = args.desc else { return .None }
+    let ty = d.root().clone()
+    let steps = issue.path.split("/")
+    let matched: Option<(str, u64, shape.TypeRef)> = .None
+    for i in 1..=steps.len() {
+        let .Named { id } = ty else { break }
+        let .Some(found) = d.find_def(id) else { break }
+        if i == 1 && found.kind is .Value { inner, .. } && m.spec.find_arg(cmd, args.sole_field).is_some() {
+            return .Some(field_error(m, cmd, args.sole_field, steps.get_cloned(i) ?? "", issue, args.hints, inner))
+        }
+        let owner = found.id.clone()
+        let .Record { fields, .. } = found.kind else { break }
+        let .Some(step) = steps.get_cloned(i) else { break }
+        let wire_name = step.replace("~1", "/").replace("~0", "~")
+        let at = for j in 0..fields.len() { if fields[j].wire_name == wire_name { break j } } else { fields.len() }
+        let .Some(f) = fields.get_view(at) else { break }
+        // The transparent child's wire path stops at its parent field.
+        if f.ty is .Named { id: child } && d.find_def(child) is .Some(def) && def.kind is .Value { inner, .. } {
+            for hint in args.hints {
+                if (try hint.strip_prefix("$owner.${f.name}=")) is .Ok(leaf) && m.spec.find_arg(cmd, leaf).is_some() {
+                    return .Some(field_error(m, cmd, leaf, steps.get_cloned(i + 1) ?? "", issue, args.hints, inner))
+                }
+            }
+        }
+        if m.spec.find_arg(cmd, f.name).is_some() {
+            matched = .Some((f.name.clone(), i + 1, f.ty.clone()))
+        }
+        ty = f.ty.clone()
+    }
+    let .Some((name, next, value)) = matched else { return .None }
+    .Some(field_error(m, cmd, name, steps.get_cloned(next) ?? "", issue, args.hints, value))
+}
+
+priv fn invalid_input(m: cli.Matches, cmd: cli.CmdId) -> cli.Usage {
+    usage_message(m, cmd, "Validation failed")
+}
+
+priv fn usage_message(m: cli.Matches, cmd: cli.CmdId, move message: str) -> cli.Usage {
+    let err: cli.ParseError = .Custom { cmd, message }
+    cli.Usage { message: cli.render_error(m.spec, err, m.spec.error_style), usage: cli.usage(m.spec, cmd), code: 2, kind: .Error { err } }
+}
+
+priv fn field_error(
+    m: cli.Matches, cmd: cli.CmdId, name: str, item: str, issue: shape.Issue, hints: Vec<str>, ty: shape.TypeRef,
+) -> cli.Usage {
+    if hints.contains(name) {
+        // Match the saturation Blood applies when decoding a count flag.
+        let count = match ty {
+            .Int { bits: 8, .. } => "${cli.internal.count_u8(m, cmd, name)}",
+            .Int { bits: 16, .. } => "${cli.internal.count_u16(m, cmd, name)}",
+            .Int { bits: 32, .. } => "${cli.internal.count_u32(m, cmd, name)}",
+            _ => "${cli.count_hits(m, cmd, name)}",
+        }
+        return cli.invalid(m, cmd, name, count, "", issue.message)
+    }
+    if issue.code is .MinItems || issue.code is .MaxItems {
+        let n = cli.texts(m, cmd, name).len()
+        let size = if n == 1 { "1 item" } else { "$n items" }
+        return cli.invalid(m, cmd, name, size, "", issue.message)
+    }
+    shape.cli.internal.usage_of_argument(m, cmd, name, item, issue.message)
+}
+
+/// `invalid value '16' for '--age <AGE>': Must be ..`. `item` is the position in a list, if any.
+pub fn shape.cli.internal.usage_of_argument(m: cli.Matches, cmd: cli.CmdId, name: str, item: str, message: str) -> cli.Usage {
+    let texts = cli.texts(m, cmd, name)
+    let index: Option<u64> = try std.num.parse_u64(item)
+    let text = if index is .Some(at) {
+        texts.get_cloned(at) ?? ""
+    } else {
+        cli.internal.last(texts)
+    }
+    cli.invalid(m, cmd, name, text, "", message)
+}
+
+// Clap errors for the same command share a usage and help hint. Remove only that exact suffix
+// so blank lines in values or custom messages stay intact. Other styles report one issue.
+priv fn usage_of(m: cli.Matches, cmd: cli.CmdId, bad: shape.Error, args: IssueContext) -> cli.Usage {
+    let .Some(first) = bad.issues.get_view(0) else { return invalid_input(m, cmd) }
+    let out = usage_of_field(m, cmd, first, args)
+    if bad.issues.len() == 1 || !(m.spec.error_style is .Clap) { return out }
+    let .Ok(end) = (try out.message.rfind("\n\n${out.usage}")) else { return out }
+    let suffix = out.message[end..out.message.len()].clone()
+    let lines: Vec<str> = [out.message[0..end].clone()]
+    for i in 1..bad.issues.len() {
+        let next = usage_of_field(m, cmd, bad.issues[i], args)
+        lines.push(next.message.strip_suffix(suffix) ?? next.message)
+    }
+    out.message = "${std.text.join(lines, "\n")}$suffix"
+    out
+}

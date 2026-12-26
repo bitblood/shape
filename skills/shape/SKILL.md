@@ -1,6 +1,6 @@
 ---
 name: shape
-description: Check data in Blood with the shape package. Use when code imports shape, reads JSON from outside, or needs validated HTTP requests, MCP tools or a JSON Schema.
+description: Check data in Blood with the shape package. Use when code imports shape, reads JSON from outside, or needs validated HTTP requests, MCP tools, command-line arguments or a JSON Schema.
 ---
 
 # Use shape
@@ -26,13 +26,13 @@ test "read a user" {
 
 - **How to do something:** the README for the version in `package.blood`. With tag `v0.1.0`, read `https://raw.githubusercontent.com/bitblood/shape/v0.1.0/README.md`. It has a working example for every task.
 - **Exact names:** `blood map --sig 'shape.*'` and `blood show --docs shape.parse`.
-- **Permissions:** `shape` needs none. `shape.http` and `shape.mcp` are separate packages that do. Copy their `package.blood` blocks from "Install for HTTP" and "Install for MCP" in the README.
+- **Permissions:** `shape` needs none, also with `shape.cli`. `shape.http` and `shape.mcp` are separate packages that do. Copy their `package.blood` blocks from "Install for HTTP" and "Install for MCP" in the README.
 
 ## String rules and built-in format types
 
 - **`@shape.Str` validation rules (10):** `min_len` (`.MinLen`), `max_len` (`.MaxLen`), `starts_with` (`.StartsWith`), `ends_with` (`.EndsWith`), `contains` (`.Contains`), `not_blank: true` (`.NotBlank`), `ascii: true` (`.Ascii`), `alphanumeric: true` (`.Alphanumeric`), `lowercase: true` (`.Lowercase`), `uppercase: true` (`.Uppercase`).
 - **`@shape.Str` normalizers (3):** `trim: true`, `to_lower: true`, `to_upper: true`. Trimming and case changes use ASCII. Already clean text needs no allocation. Pick one case conversion. These work on `str`, built-in format types, `Option<T>`, `std.FieldPatch<T>`, `Vec<T>`, and `Map<str, T>`.
-- **Built-in format types in `shape.*` (20):** `Email` (`email`), `Uuid` (`uuid`), `Ulid` (`ulid`), `Uri` (`uri`), `Url` (`url`), `Slug` (`slug`), `Date` (`date`), `Time` (`time`), `DateTime` (`date-time`), `Duration` (`duration`), `Ipv4` (`ipv4`), `Ipv6` (`ipv6`), `Ip` (`ip`), `Cidr` (`cidr`), `Hostname` (`hostname`), `Phone` (`e164`), `Semver` (`semver`), `Hex` (`hex`), `Base64` (`base64`), `HexColor` (`hex-color`). Each has a `shape.is_valid_*` function and `shape.TypeRef.*` / `shape.Field.*` builders.
+- **Built-in format types in `shape.*` (20):** `Email` (`email`), `Uuid` (`uuid`), `Ulid` (`ulid`), `Uri` (`uri`), `Url` (`url`), `Slug` (`slug`), `Date` (`date`), `Time` (`time`), `DateTime` (`date-time`), `Duration` (`duration`), `Ipv4` (`ipv4`), `Ipv6` (`ipv6`), `Ip` (`ip`), `Cidr` (`cidr`), `Hostname` (`hostname`), `Phone` (`e164`), `Semver` (`semver`), `Hex` (`hex`), `Base64` (`base64`), `HexColor` (`hex-color`). Each has a `shape.is_valid_*` function, `shape.TypeRef.*` / `shape.Field.*` builders, and `cli.Value` support.
 
 ## Normalize and transform
 
@@ -62,9 +62,15 @@ test "normalize before checking" {
 ```
 
 - For each field, Shape normalizes children, trims text, changes ASCII case and runs the field transform. The model transform runs after the fields and before validation.
-- `shape.parse`, `shape.parse_with` and generated HTTP and MCP handlers normalize automatically. In memory, `value.validate()` and `shape.is_valid(value)` only check. Use `shape.normalize(mut value)` to mutate in place.
+- `shape.parse`, `shape.parse_with` and generated HTTP, MCP and Shape CLI handlers normalize automatically. In memory, `value.validate()` and `shape.is_valid(value)` only check. Use `shape.normalize(mut value)` to mutate in place.
 - `Description.validate_json` checks the supplied JSON without transforms. JSON Schema omits transforms, custom checks and text predicates such as `contains`.
 - `alphanumeric` accepts ASCII letters and digits. Case rules reject the opposite ASCII case. Use `not_blank` to reject empty or whitespace-only text.
+
+## Command line
+
+Check that `blood show --sig shape.cli.Args` finds the derive in your installed version. For a struct, use `@derive(shape.cli.Args, shape.Schema)` with Blood's `@cli.Command` annotations. For a service, use `@derive(shape.cli.App)`, provide `Users.Cli.App` alongside your `Users` layer and call `shape.cli.run("users", "1.0.0")`.
+
+Nested structs contribute their fields to the same command. Give each field a unique Blood name and each option a unique spelling. To read a custom `cli.Value` struct as one value, annotate that field with `@cli.Command(long: "id")`. Put repeated positional arguments last.
 
 ## Mistakes the compiler does not report
 

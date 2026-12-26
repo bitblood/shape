@@ -1,0 +1,203 @@
+namespace shape.cli
+
+// Services and types that must not compile. A test cannot contain one, so these run the derivers
+// on a hand-made schema.
+
+priv const APP_USES: [str; 19] = [
+    "shape.cli.Program", "shape.cli.Output", "cli.Spec", "cli.CmdId", "cli.ROOT_CMD", "cli.sub", "cli.Usage", "cli.Command",
+    "shape.cli.internal.program", "shape.cli.internal.Style", "shape.cli.internal.no_default", "shape.cli.internal.default",
+    "shape.cli.internal.add_value", "shape.cli.internal.add_fields", "shape.cli.internal.chosen",
+    "shape.cli.internal.chosen_name", "shape.cli.internal.value", "shape.cli.internal.fields", "shape.cli.internal.text",
+]
+
+priv fn define(path: str, move shape: std.meta.DefShape) -> std.meta.DefInfo {
+    std.meta.DefInfo { name: "Api", path: path.clone(), has_origin: true, generic_path: "", type_args: [], shape }
+}
+
+// Type 0 is text, type 1 is a struct with the field `user_name`, type 2 is `bool`, types 3 and 4 are `Vec<str>` and `Option<str>`.
+priv fn param(name: str, ty: u64, attrs: Vec<std.meta.AttrArg> = [], convention: std.meta.Convention = .Read) -> std.meta.ParamSig {
+    std.meta.ParamSig { name: name.clone(), ty: std.meta.Ty { id: ty }, convention, attrs: attrs.clone(), refined: .None }
+}
+
+priv fn text(key: str, value: str) -> std.meta.AttrArg { std.meta.AttrArg { key: key.clone(), value: .Str { value: value.clone() } } }
+priv fn positional() -> std.meta.AttrArg { std.meta.AttrArg { key: "positional", value: .Bool { value: true } } }
+
+// A service with string results and one struct available as an argument.
+priv fn service_schema(
+    params: Vec<std.meta.ParamSig>, field_attrs: Vec<std.meta.AttrArg>, field_type: u64, names: Vec<str>,
+) -> std.meta.Schema {
+    let defs: Vec<std.meta.DefInfo> = [define("example.Api", .Other)]
+    let uses: Vec<std.meta.Def> = []
+    for path in APP_USES.to_vec() {
+        uses.push(std.meta.Def { id: defs.len() })
+        defs.push(define(path, .Other))
+    }
+    uses.push(std.meta.Def { id: defs.len() })
+    defs.push(define("shape.cli.internal.done", .Other))
+    uses.push(std.meta.Def { id: defs.len() })
+    defs.push(define("shape.cli.internal.failed", .Other))
+    let input = std.meta.Def { id: defs.len() }
+    let field = std.meta.Field { name: "user_name", ty: std.meta.Ty { id: field_type }, born: "user_name", attrs: field_attrs.clone(), refined: .None }
+    defs.push(define("example.Input", .Struct { linear: false, fields: [field] }))
+    let types: Vec<std.meta.TyNode> = [.Str, .Named { def: input, args: [] }, .Bool]
+    for path in ["std.Vec", "std.Option"] {
+        let def = std.meta.Def { id: defs.len() }
+        defs.push(define(path, .Other))
+        types.push(.Named { def, args: [std.meta.Ty { id: 0 }] })
+    }
+    let ops: Vec<std.meta.OpSig> = []
+    for name in names {
+        let sig = std.meta.FnSig { name: name.clone(), params: params.clone(), return_type: std.meta.Ty { id: 0 }, fails: [], needs: [] }
+        ops.push(std.meta.OpSig { sig, suspends: false, attrs: [], doc: "" })
+    }
+    defs[0].shape = .Service { ops, mounts: [], attrs: [], doc: "" }
+    let target = std.meta.Def { id: 0 }
+    std.meta.Schema { target, trait_def: target, defs, uses, types, implemented: [] }
+}
+
+priv fn verdict(params: Vec<std.meta.ParamSig>, field_attrs: Vec<std.meta.AttrArg> = [], field_type: u64 = 0) -> str {
+    let s = service_schema(params, field_attrs, field_type, ["op"])
+    if derive_app(s) is .Refuse { field, reason } { "$field: $reason" } else { "ok" }
+}
+
+test "operations cannot produce the same command spelling" {
+    let different = service_schema([], [], 0, ["send_user", "send_mail"])
+    assert derive_app(different) is .Items { .. }
+    let duplicate = service_schema([], [], 0, ["send_user", "sendUser"])
+    let .Refuse { field, reason } = derive_app(duplicate) else { assert(false); return }
+    assert field == "sendUser" && reason.contains("send-user")
+}
+
+test "a command takes values and structs" {
+    assert verdict([]) == "ok"
+    assert verdict([param("name", 0), param("input", 1), param("force", 2)]) == "ok"
+    assert verdict([param("input", 1, [], .Move)]) == "ok"
+    assert verdict([param("input", 1, [], .Inout)]) == "input: a command cannot take a `mut` argument"
+}
+
+test "each argument of a command has its own name" {
+    assert verdict([param("user_name", 0), param("input", 1)]) == "op: two arguments of this command are called `user-name`"
+    assert verdict([param("a", 0), param("b", 0, [text("long", "a")])]) == "op: two arguments of this command are called `a`"
+    assert verdict([param("a", 0, [text("short", "x")]), param("b", 0, [text("short", "x")])]) == "op: two arguments of this command are called `x`"
+    assert verdict([param("a", 0, [text("short", "x")]), param("x", 0)]) == "ok"
+}
+
+test "an annotation on an argument has fixed options" {
+    for key in ["short", "value_name", "help", "default", "env"] { assert verdict([param("a", 0, [text(key, "x")])]) == "ok" }
+    assert verdict([param("a", 0, [positional(), text("help", "x")])]) == "ok"
+    assert verdict([param("a", 0, [text("alias", "x")])])
+        == "a: `alias` works only on a field. Put this argument in a struct with `@derive(shape.cli.Args, shape.Schema)`"
+    for short in ["h", "V", "-", "ab"] {
+        assert verdict([param("a", 0, [text("short", short)])]) == "a: `short` is one letter or digit, but not `h` or `V`, which are help and version"
+    }
+    for long in ["help", "version", "--name", "a b", "a=b"] {
+        assert verdict([param("a", 0, [text("long", long)])]) == "a: `long` is a name without `--`, and not `help` or `version`"
+    }
+    assert verdict([param("a", 0, [positional(), text("short", "x")])]) == "a: a positional argument has no `short` or `long`"
+    assert verdict([param("a", 2, [positional()])]) == "a: a `bool` cannot be positional"
+}
+
+test "only a struct has arguments" {
+    let target = std.meta.Def { id: 0 }
+    let defs: Vec<std.meta.DefInfo> = [define("example.Order", .Enum { linear: false, variants: [] })]
+    let s = std.meta.Schema { target, trait_def: target, defs, uses: [], types: [], implemented: [] }
+    let .Refuse { reason, .. } = derive_args(s) else { assert(false); return }
+    assert reason.starts_with("@derive(shape.cli.Args) requires a struct.")
+}
+
+test "renaming a flag leaves the lookup key unchanged" {
+    assert verdict([param("input", 1), param("user_name", 0, [text("long", "old-name")])])
+        == "op: two arguments share the field name `user_name`"
+    assert verdict([param("input", 1), param("previous", 0, [text("long", "old-name")])]) == "ok"
+}
+
+test "the option names of flattened fields include aliases and short forms" {
+    let args: Vec<std.meta.ParamSig> = [param("input", 1), param("other", 0, [text("short", "x")])]
+    let long = "op: two arguments of this command are called `other`"
+    let short = "op: two arguments of this command are called `x`"
+    assert verdict(args, [text("long", "other")]) == long
+    assert verdict(args, [text("short", "x")]) == short
+    assert verdict(args, [text("alias", "extra other")]) == long
+    assert verdict(args, [text("alias", "--other")]) == long
+    assert verdict(args, [text("alias", "-x")]) == short
+    assert verdict(args, [text("alias", "x")]) == "ok"
+    assert verdict(args, [text("negate", "--clear, -x")]) == short
+    let negatable = std.meta.AttrArg { key: "negatable", value: .Bool { value: true } }
+    assert verdict([param("input", 1), param("no_user_name", 2)], [negatable], 2)
+        == "op: two arguments of this command are called `no-user-name`"
+    assert verdict([param("input", 1), param("other", 0, [text("long", "user-name")])], [text("long", "account")]) == "ok"
+}
+
+test "built-in help and version cannot run a service operation" {
+    let builtin = "op: `--help` is reserved for help or version"
+    assert verdict([param("help", 2)]) == builtin
+    assert verdict([param("help_all", 2)]) == "op: `--help-all` is reserved for help or version"
+    assert verdict([param("version", 0)]) == "op: `--version` is reserved for help or version"
+    assert verdict([param("input", 1)], [text("long", "help")]) == builtin
+    assert verdict([param("input", 1)], [text("alias", "help")]) == builtin
+    assert verdict([param("input", 1)], [text("alias", "-h")]) == "op: `-h` is reserved for help or version"
+    assert verdict([param("input", 1)], [text("short", "V")]) == "op: `-V` is reserved for help or version"
+    assert verdict([param("help", 2, [text("long", "show-help")])]) == "ok"
+    assert verdict([param("version", 0, [positional()])]) == "ok"
+}
+
+test "the last positional can repeat and required values come first" {
+    let list = param("files", 3, [positional()])
+    let target = param("target", 0, [positional()])
+    let extra = param("extra", 4, [positional()])
+    let mode = param("mode", 0, [positional(), text("default", "fast")])
+    let repeated = "target: a repeated positional argument must come last"
+    let optional = "target: required positional arguments must come before optional ones"
+    assert verdict([list.clone(), target.clone()]) == repeated
+    assert verdict([param("input", 1), target.clone()], [positional()], 3) == repeated
+    assert verdict([list.clone(), param("input", 1)], [positional()]) == "user_name: a repeated positional argument must come last"
+    assert verdict([extra.clone(), target.clone()]) == optional
+    assert verdict([mode.clone(), target.clone()]) == optional
+    assert verdict([target.clone(), list.clone(), param("verbose", 2)]) == "ok"
+    assert verdict([target, mode, extra, list]) == "ok"
+}
+
+test "the flags of an option group cannot take over help" {
+    let s = service_schema([param("input", 1)], [], 5, ["op"])
+    let action = std.meta.Def { id: s.defs.len() }
+    let flag = std.meta.AttrArg { key: "flag", value: .Bool { value: true } }
+    let help = std.meta.Variant { name: "Help", fields: [], attrs: [flag] }
+    s.defs.push(define("example.Action", .Enum { linear: false, variants: [help] }))
+    let option = std.meta.Def { id: s.defs.len() }
+    s.defs.push(define("std.Option", .Other))
+    s.types.push(.Named { def: option, args: [std.meta.Ty { id: 6 }] })
+    s.types.push(.Named { def: action, args: [] })
+    let .Refuse { reason, .. } = derive_app(s) else { assert(false); return }
+    assert reason == "`--help` is reserved for help or version"
+}
+
+test "the same reserved spellings and positional rules apply without a service" {
+    let s = service_schema([], [text("long", "help")], 2, ["run"])
+    let .Named { def, .. } = s.types[1] else { assert(false); return }
+    s.target = def
+    let .Refuse { reason, .. } = derive_args(s) else { assert(false); return }
+    assert reason == "`--help` is reserved for help or version"
+
+    let list = std.meta.Field { name: "items", born: "items", ty: std.meta.Ty { id: 3 }, attrs: [positional()], refined: .None }
+    let dest = std.meta.Field { name: "dest", born: "dest", ty: std.meta.Ty { id: 0 }, attrs: [positional()], refined: .None }
+    s.defs[def.id].shape = .Struct { linear: false, fields: [list, dest] }
+    let .Refuse { reason, .. } = derive_args(s) else { assert(false); return }
+    assert reason == "a repeated positional argument must come last"
+}
+
+test "the service uses the validating decoder exactly once" {
+    let schema = service_schema([param("input", 1)], [], 0, ["op"])
+    let command = std.meta.declared_use(schema, "cli.Command")?
+    let native = std.meta.declared_use(schema, "shape.cli.internal.fields")?
+    for checked in [true, false] {
+        schema.implemented = if checked { [std.meta.Ty { id: 1 }] } else { [] }
+        let .Items { exprs, .. } = derive_app(schema) else { assert(false); return }
+        let reads: u64 = 0
+        for expr in exprs {
+            let .Call { callee, member, .. } = expr else { continue }
+            if callee.id == command.id && member == "decode" { assert checked; reads += 1 }
+            if callee.id == native.id { assert !checked; reads += 1 }
+        }
+        assert reads == 1
+    }
+}

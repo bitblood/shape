@@ -1,0 +1,406 @@
+namespace shape_cli_test
+
+/// Create a user.
+///
+/// More about it.
+@derive(shape.cli.Args, shape.Schema)
+pub struct NewUser {
+    /// Full name
+    @cli.Command(positional: true)
+    @shape.Str(min_len: 2, max_len: 50)
+    pub name: str
+    /// Age in years
+    @cli.Command(short: "a")
+    @shape.Number(min: 18)
+    pub age: u8
+    pub email: Option<shape.Email>
+    @shape.List(max_items: 2, unique_items: true)
+    @shape.Str(min_len: 3)
+    pub tag: Vec<str>
+    /// How many copies
+    @shape.Number(min: 1)
+    pub copies: u64 = 1
+    pub admin: bool
+}
+
+priv fn stopped<T: cli.Command>(args: Vec<str>) -> cli.Usage {
+    match (try cli.parse<T>(args)) {
+        .Ok(_) => cli.refuse("nothing is wrong"),
+        .Err(usage) => usage,
+    }
+}
+
+test "a command reads its arguments like Blood's own" {
+    let user = cli.parse<NewUser>(["Ada", "-a", "36", "--email", "ada@example.com", "--tag", "one", "--tag", "two", "--admin"])?
+    assert user.name == "Ada" && user.age == 36 && user.admin && user.copies == 1
+    assert user.email == .Some(shape.Email { value: "ada@example.com" })
+    assert user.tag == ["one", "two"]
+}
+
+test "help shows the rules next to what each argument is for" {
+    let usage = stopped<NewUser>(["--help"])
+    assert usage.code == 0
+    assert usage.message == r#"Create a user.
+
+Usage: new-user [OPTIONS] --age <AGE> <NAME>
+
+Arguments:
+  <NAME>  Full name [min length: 2, max length: 50]
+
+Options:
+  -a, --age <AGE>        Age in years [min: 18]
+      --email <EMAIL>    [format: email]
+      --tag <TAG>        [max items: 2, no duplicates, min length: 3]
+      --copies <COPIES>  How many copies [min: 1] [default: 1]
+      --admin
+  -h, --help             Print help
+"#
+}
+
+test "an error names the option, the value and the rule" {
+    let usage = stopped<NewUser>(["Ada", "--age", "16"])
+    assert usage.code == 2
+    assert usage.message == r#"error: invalid value '16' for '--age <AGE>': Must be greater than or equal to 18
+
+Usage: new-user [OPTIONS] --age <AGE> <NAME>
+
+For more information, try '--help'.
+"#
+}
+
+test "an error names every broken rule" {
+    let usage = stopped<NewUser>(["A", "--age", "16", "--tag", "one", "--tag", "x"])
+    assert usage.message == r#"error: invalid value 'A' for '<NAME>': Must contain at least 2 characters
+error: invalid value '16' for '--age <AGE>': Must be greater than or equal to 18
+error: invalid value 'x' for '--tag <TAG>': Must contain at least 3 characters
+
+Usage: new-user [OPTIONS] --age <AGE> <NAME>
+
+For more information, try '--help'.
+"#
+}
+
+test "a format type is checked as it is read" {
+    let usage = stopped<NewUser>(["Ada", "--age", "36", "--email", "ada"])
+    assert usage.message.contains("error: invalid value 'ada' for '--email <EMAIL>': Must be a valid email address\n")
+}
+
+// --- Names, whole-model checks and nesting ---
+
+priv fn is_forward(r: Range) -> bool { r.from <= r.to }
+
+@derive(shape.cli.Args, shape.Schema, Copy)
+@shape.Schema(check: is_forward, message: "`from` must not be above `to`", rename_all: "camelCase")
+pub struct Range {
+    pub from: u64
+    pub to: u64
+    @cli.Command(long: "step")
+    @shape.Schema(rename: "every/n")
+    @shape.Number(gt: 0, multiple_of: 5)
+    pub step_size: u64 = 5
+}
+
+test "a renamed field and a check of the whole struct give usage errors too" {
+    assert cli.parse<Range>(["--from", "1", "--to", "2"])?.step_size == 5
+    assert stopped<Range>(["--from", "1", "--to", "2", "--step", "7"]).message.starts_with("error: invalid value '7' for '--step <STEP_SIZE>': Must be a multiple of 5\n")
+    assert stopped<Range>(["--from", "3", "--to", "2"]).message.starts_with("error: `from` must not be above `to`\n\nUsage: range")
+    assert stopped<Range>(["--help"]).message.contains("[greater than: 0, multiple of: 5]")
+}
+
+/// Manage users.
+@derive(cli.Command)
+pub enum Program {
+    /// Add a user.
+    Add(NewUser),
+    /// Count from one number to another.
+    Count(Range),
+}
+
+test "the struct of a subcommand has its rules in help and errors" {
+    let program = cli.parse<Program>(["add", "Ada", "--age", "36"])?
+    assert program is .Add(_)
+    assert stopped<Program>(["add", "--help"]).message.contains("Age in years [min: 18]")
+    let bad = stopped<Program>(["add", "Ada", "--age", "16"]).message
+    assert bad.starts_with("error: invalid value '16' for '--age <AGE>': Must be greater than or equal to 18\n")
+    assert bad.contains("Usage: program add ")
+}
+
+test "every format type reads its text and refuses anything else" {
+    assert cli.Value.read<shape.Uuid>(["123e4567-e89b-12d3-a456-426614174000"])?.value.len() == 36
+    assert cli.Value.read<shape.Uri>(["https://example.com"])?.value == "https://example.com"
+    assert cli.Value.read<shape.Date>(["2026-12-26"])?.value == "2026-12-26"
+    assert cli.Value.read<shape.DateTime>(["2026-12-26T10:00:00Z"])?.value == "2026-12-26T10:00:00Z"
+    assert cli.Value.read<shape.Ipv4>(["127.0.0.1"])?.value == "127.0.0.1"
+    assert cli.Value.read<shape.Ipv6>(["::1"])?.value == "::1"
+    assert cli.Value.read<shape.Hostname>(["example.com"])?.value == "example.com"
+    assert (try cli.Value.read<shape.Uuid>(["no"])) is .Err(_)
+    assert (try cli.Value.read<shape.Uri>(["no"])) is .Err(_)
+    assert (try cli.Value.read<shape.Date>(["2026-13-01"])) is .Err(_)
+    assert (try cli.Value.read<shape.DateTime>(["2026-12-26"])) is .Err(_)
+    assert (try cli.Value.read<shape.Ipv4>(["::1"])) is .Err(_)
+    assert (try cli.Value.read<shape.Ipv6>(["127.0.0.1"])) is .Err(_)
+    assert (try cli.Value.read<shape.Hostname>(["-no-"])) is .Err(_)
+}
+
+@derive(shape.cli.Args, shape.Schema, Copy)
+pub struct Page {
+    pub range: Range
+    @shape.Number(min: 1)
+    pub size: u64
+}
+
+test "nested argument structs expose their fields" {
+    let page = cli.parse<Page>(["--from", "3", "--to", "5", "--size", "10"])?
+    assert page.range.from == 3 && page.range.to == 5 && page.size == 10
+    let help = stopped<Page>(["--help"]).message
+    assert help.contains("[greater than: 0, multiple of: 5]") && help.contains("[min: 1]")
+    let bad = stopped<Page>(["--from", "3", "--to", "5", "--size", "10", "--step", "4"])
+    assert bad.code == 2 && bad.message.contains("invalid value '4' for '--step <STEP_SIZE>'")
+}
+
+@derive(cli.Command, shape.Schema, Copy)
+pub struct Verbosity { pub verbose: bool }
+
+@derive(shape.cli.Args, shape.Schema, Copy)
+pub struct Options { pub options: Verbosity }
+
+test "a Shape command can flatten a native command" {
+    assert cli.parse<Options>(["--verbose"])?.options.verbose
+    assert !cli.parse<Options>([])?.options.verbose
+}
+
+@derive(shape.Schema)
+@shape.Schema(transparent)
+pub struct Label {
+    @shape.Str(min_len: 2)
+    pub value: str
+}
+
+impl cli.Value for Label {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Label fails { cli.ValueError } { Label { value: cli.Value.read<str>(texts)? } }
+    fn choices() -> Vec<str> { [] }
+}
+
+@derive(shape.cli.Args, shape.Schema)
+pub struct LabelOptions {
+    @cli.Command(short: "l")
+    pub label: Label
+}
+
+test "an annotated value struct stays a single option" {
+    assert cli.parse<LabelOptions>(["-l", "Ada"])?.label.value == "Ada"
+    assert stopped<LabelOptions>(["--help"]).message.contains("-l, --label <LABEL>  [min length: 2]")
+    assert stopped<LabelOptions>(["--label", "A"]).message.contains("invalid value 'A' for '--label <LABEL>'")
+}
+
+@derive(shape.cli.Args, shape.Schema, Copy)
+@shape.Schema(transparent)
+pub struct Threshold {
+    /// Age in years
+    @shape.Number(min: 18)
+    pub age: u64
+}
+
+test "a transparent command shows its sole field's rules" {
+    assert cli.parse<Threshold>(["--age", "18"])?.age == 18
+    assert stopped<Threshold>(["--help"]).message.contains("Age in years [min: 18]")
+}
+
+@derive(shape.cli.Args, shape.Schema)
+pub struct Filter {
+    @shape.List(max_items: 3)
+    @shape.Str(min_len: 2)
+    pub tags: Option<Vec<str>>
+}
+
+test "optional lists show limits for the collection and each item" {
+    assert cli.parse<Filter>([])?.tags.is_none()
+    assert stopped<Filter>(["--help"]).message.contains("[max items: 3, min length: 2]")
+    assert stopped<Filter>(["--tags", "x"]).message.contains("invalid value 'x' for '--tags <TAGS>'")
+}
+
+// Building every field's description separately would exceed this budget.
+@budget(max_heap_allocs: 120)
+priv fn command_options() -> u64 {
+    cli.describe<NewUser>("users").args.len()
+}
+
+test "all options share a single description" {
+    assert command_options() == 6
+}
+
+@budget(max_heap_allocs: 0)
+priv fn read_uuid(move texts: Vec<str>) -> shape.Uuid fails { cli.ValueError } {
+    cli.Value.read<shape.Uuid>(move texts)?
+}
+
+test "a format reuses the last argument's buffer" {
+    let value = "550e8400-e29b-41d4-a716-446655440000"
+    let raw = "550e8400-e29b-41d4-a716-"
+    raw.push("446655440000")
+    assert read_uuid(["ignored", raw])?.value == value
+    assert (try cli.Value.read<shape.Uuid>([])).is_err()
+}
+
+/// Deploy a service.
+@derive(shape.cli.Args, shape.Schema)
+pub struct DeployArgs {
+    /// Service endpoint
+    pub endpoint: shape.Url
+    /// Release version
+    pub release: shape.Semver
+    /// Allowed network
+    pub network: shape.Cidr
+    /// Accent color
+    pub color: shape.HexColor
+    /// Environment name
+    @shape.Str(contains: "prod", not_blank: true, alphanumeric: true, lowercase: true)
+    pub env: str
+}
+
+test "CLI parses new format types and Str rules, reports errors, and prints help" {
+    let ok = cli.parse<DeployArgs>([
+        "--endpoint", "https://api.example.com",
+        "--release", "1.4.2",
+        "--network", "10.0.0.0/16",
+        "--color", "#00ff88",
+        "--env", "prod1",
+    ])?
+    assert ok.endpoint.value == "https://api.example.com"
+    assert ok.release.value == "1.4.2"
+    assert ok.network.value == "10.0.0.0/16"
+    assert ok.color.value == "#00ff88"
+    assert ok.env == "prod1"
+
+    let help = stopped<DeployArgs>(["--help"])
+    assert help.code == 0
+    assert help.message.contains("--endpoint <ENDPOINT>  Service endpoint [format: url]")
+    assert help.message.contains("--release <RELEASE>    Release version [format: semver]")
+    assert help.message.contains("--network <NETWORK>    Allowed network [format: cidr]")
+    assert help.message.contains("--color <COLOR>        Accent color [format: hex-color]")
+    assert help.message.contains("--env <ENV>            Environment name [contains: prod, not blank, alphanumeric, lowercase]")
+
+    let bad_url = stopped<DeployArgs>([
+        "--endpoint", "not-a-url",
+        "--release", "1.4.2",
+        "--network", "10.0.0.0/16",
+        "--color", "#00ff88",
+        "--env", "prod1",
+    ])
+    assert bad_url.code == 2
+    assert bad_url.message.contains("error: invalid value 'not-a-url' for '--endpoint <ENDPOINT>': Must be a valid HTTP or HTTPS URL\n")
+
+    let bad_env = stopped<DeployArgs>([
+        "--endpoint", "https://api.example.com",
+        "--release", "1.4.2",
+        "--network", "10.0.0.0/16",
+        "--color", "#00ff88",
+        "--env", "DEV-1",
+    ])
+    assert bad_env.code == 2
+    assert bad_env.message.contains("error: invalid value 'DEV-1' for '--env <ENV>': Must contain \"prod\"\n")
+    assert bad_env.message.contains("error: invalid value 'DEV-1' for '--env <ENV>': Must contain only letters and digits\n")
+    assert bad_env.message.contains("error: invalid value 'DEV-1' for '--env <ENV>': Must be lowercase\n")
+}
+
+pub fn normalize_tag_prefix(mut s: str) {
+    if s.len() > 0 && !s.starts_with("v-") {
+        let out = "v-"
+        out.push(s)
+        s = out
+    }
+}
+
+/// Tag a release with normalized arguments.
+@derive(shape.cli.Args, shape.Schema)
+pub struct TagArgs {
+    /// Target environment
+    @shape.Str(trim: true, to_lower: true, not_blank: true, lowercase: true)
+    pub env: str
+    /// Release tag
+    @shape.Str(trim: true, to_lower: true, not_blank: true, starts_with: "v-")
+    @shape.Schema(transform: normalize_tag_prefix)
+    pub tag: str
+    /// Optional note
+    @shape.Str(trim: true, to_lower: true, not_blank: true)
+    pub note: Option<str>
+}
+
+test "CLI normalizes arguments with Str normalizers and Schema transform before validation" {
+    let ok = cli.parse<TagArgs>([
+        "--env", "  PROD  ",
+        "--tag", "  Release-1  ",
+        "--note", "  HotFix  ",
+    ])?
+    assert ok.env == "prod"
+    assert ok.tag == "v-release-1"
+    assert ok.note == .Some("hotfix")
+
+    let blank_env = stopped<TagArgs>([
+        "--env", "   ",
+        "--tag", "v-1",
+    ])
+    assert blank_env.code == 2
+    assert blank_env.message.contains("Must not be blank")
+}
+
+pub fn mark_once(mut text: str) { text.push("!") }
+
+@derive(shape.cli.Args, shape.Schema)
+pub struct ChildArgs {
+    @shape.Schema(transform: mark_once)
+    pub note: str
+    @shape.Str(min_len: 2)
+    pub title: str
+}
+
+pub fn fix_title(mut args: OuterArgs) {
+    if args.child.title == "-" { args.child.title = "default" }
+}
+
+@derive(shape.cli.Args, shape.Schema)
+@shape.Schema(transform: fix_title)
+pub struct OuterArgs { pub child: ChildArgs }
+
+test "flattened arguments normalize once and validate after the parent transform" {
+    let args: Vec<str> = ["--note", "hello", "--title", "ok"]
+    assert cli.parse<ChildArgs>(args)?.note == "hello!"
+    assert cli.parse<OuterArgs>(args)?.child.note == "hello!"
+    let short: Vec<str> = ["--note", "hello", "--title=-"]
+    assert stopped<ChildArgs>(short).code == 2
+    assert cli.parse<OuterArgs>(short)?.child.title == "default"
+}
+
+@derive(shape.cli.Args, shape.Schema)
+pub struct FormatArgs {
+    @shape.Str(trim: true, to_lower: true)
+    pub env: shape.Slug
+    @shape.Str(trim: true, to_lower: true)
+    pub email: Option<shape.Email>
+    @shape.Str(trim: true, to_lower: true)
+    pub tag: Vec<shape.Slug>
+}
+
+test "CLI normalizes format values before checking scalar optional and repeated arguments" {
+    let args = cli.parse<FormatArgs>([
+        "--env", " PROD ", "--email", " Ada@Example.COM ", "--tag", " ONE ", "--tag", " Two ",
+    ])?
+    assert args.env.value == "prod"
+    assert args.email == .Some(shape.Email { value: "ada@example.com" })
+    assert args.tag == [shape.Slug { value: "one" }, shape.Slug { value: "two" }]
+    assert cli.parse<FormatArgs>(["--env", " PROD "])?.email == .None
+    let bad = stopped<FormatArgs>(["--env", " PROD ", "--tag", " OK ", "--tag", " Bad Tag "])
+    assert bad.code == 2 && bad.message.contains("invalid value ' Bad Tag ' for '--tag <TAG>'")
+    assert (try cli.Value.read<shape.Slug>([" PROD "])).is_err()
+}
+
+@budget(max_heap_allocs: 1)
+priv fn read_slugs(move input: Vec<str>) -> Vec<shape.Slug> fails { cli.ValueError } {
+    shape.cli.internal.RawFormat.read<Vec<shape.Slug>>(move input)?
+}
+
+test "reading repeated formats reuses the strings and allocates only the result list" {
+    let slugs = read_slugs(["a-long-slug-that-is-stored-on-the-heap", "second", "third"])?
+    assert slugs.len() == 3 && slugs[0].value == "a-long-slug-that-is-stored-on-the-heap" && slugs[2].value == "third"
+}

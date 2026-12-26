@@ -1,0 +1,187 @@
+namespace shape
+
+// --- Format types as command-line values ---
+
+// `cli.Value` and these types are both foreign to other packages, so only this one can connect them.
+
+priv fn format_argument(move texts: Vec<str>, name: str) -> str fails { cli.ValueError } {
+    let text = texts.pop() ?? ""
+    if builtin_format_named(name) is .Some(id) {
+        if !passes_builtin_format(id, text) { fail cli.ValueError { text, detail: format_message(name) } }
+    }
+    text
+}
+
+impl cli.Value for Email {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Email fails { cli.ValueError } { Email { value: format_argument(move texts, "email")? } }
+    fn choices() -> Vec<str> { [] }
+}
+
+impl cli.Value for Uuid {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Uuid fails { cli.ValueError } { Uuid { value: format_argument(move texts, "uuid")? } }
+    fn choices() -> Vec<str> { [] }
+}
+
+impl cli.Value for Uri {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Uri fails { cli.ValueError } { Uri { value: format_argument(move texts, "uri")? } }
+    fn choices() -> Vec<str> { [] }
+}
+
+impl cli.Value for Date {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Date fails { cli.ValueError } { Date { value: format_argument(move texts, "date")? } }
+    fn choices() -> Vec<str> { [] }
+}
+
+impl cli.Value for DateTime {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> DateTime fails { cli.ValueError } { DateTime { value: format_argument(move texts, "date-time")? } }
+    fn choices() -> Vec<str> { [] }
+}
+
+impl cli.Value for Ipv4 {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Ipv4 fails { cli.ValueError } { Ipv4 { value: format_argument(move texts, "ipv4")? } }
+    fn choices() -> Vec<str> { [] }
+}
+
+impl cli.Value for Ipv6 {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Ipv6 fails { cli.ValueError } { Ipv6 { value: format_argument(move texts, "ipv6")? } }
+    fn choices() -> Vec<str> { [] }
+}
+
+impl cli.Value for Hostname {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Hostname fails { cli.ValueError } { Hostname { value: format_argument(move texts, "hostname")? } }
+    fn choices() -> Vec<str> { [] }
+}
+
+
+impl cli.Value for Time {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Time fails { cli.ValueError } { Time { value: format_argument(move texts, "time")? } }
+    fn choices() -> Vec<str> { [] }
+}
+
+impl cli.Value for Duration {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Duration fails { cli.ValueError } { Duration { value: format_argument(move texts, "duration")? } }
+    fn choices() -> Vec<str> { [] }
+}
+
+impl cli.Value for Url {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Url fails { cli.ValueError } { Url { value: format_argument(move texts, "url")? } }
+    fn choices() -> Vec<str> { [] }
+}
+
+impl cli.Value for Ip {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Ip fails { cli.ValueError } { Ip { value: format_argument(move texts, "ip")? } }
+    fn choices() -> Vec<str> { [] }
+}
+
+impl cli.Value for Cidr {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Cidr fails { cli.ValueError } { Cidr { value: format_argument(move texts, "cidr")? } }
+    fn choices() -> Vec<str> { [] }
+}
+
+impl cli.Value for Ulid {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Ulid fails { cli.ValueError } { Ulid { value: format_argument(move texts, "ulid")? } }
+    fn choices() -> Vec<str> { [] }
+}
+
+impl cli.Value for Slug {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Slug fails { cli.ValueError } { Slug { value: format_argument(move texts, "slug")? } }
+    fn choices() -> Vec<str> { [] }
+}
+
+impl cli.Value for Phone {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Phone fails { cli.ValueError } { Phone { value: format_argument(move texts, "e164")? } }
+    fn choices() -> Vec<str> { [] }
+}
+
+impl cli.Value for Semver {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Semver fails { cli.ValueError } { Semver { value: format_argument(move texts, "semver")? } }
+    fn choices() -> Vec<str> { [] }
+}
+
+impl cli.Value for Hex {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Hex fails { cli.ValueError } { Hex { value: format_argument(move texts, "hex")? } }
+    fn choices() -> Vec<str> { [] }
+}
+
+impl cli.Value for Base64 {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Base64 fails { cli.ValueError } { Base64 { value: format_argument(move texts, "base64")? } }
+    fn choices() -> Vec<str> { [] }
+}
+
+impl cli.Value for HexColor {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> HexColor fails { cli.ValueError } { HexColor { value: format_argument(move texts, "hex-color")? } }
+    fn choices() -> Vec<str> { [] }
+}
+
+// A Shape command checks the completed model, after its transforms. Plain
+// cli.Value readers above have no model and still check each value immediately.
+pub fn shape.cli.internal.is_format(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    if std.meta.instance_item(s, ty, "std.Option") is .Some(item) { return shape.cli.internal.is_format(s, item) }
+    if std.meta.instance_item(s, ty, "std.Vec") is .Some(item) { return shape.cli.internal.is_format(s, item) }
+    let .Named { def, .. } = std.meta.ty_node(s, ty) else { return false }
+    builtin_format_id(std.meta.def_info(s, def).path).is_some()
+}
+
+pub trait shape.cli.internal.RawFormat {
+    fn from_text(move text: str) -> Self
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        Self.from_text(texts.pop() ?? "")
+    }
+}
+
+impl<T: shape.cli.internal.RawFormat> shape.cli.internal.RawFormat for Option<T> {
+    fn from_text(move text: str) -> Option<T> { .Some(T.from_text(move text)) }
+    fn read(move texts: Vec<str>) -> Option<T> fails { cli.ValueError } {
+        if texts.is_empty() { .None } else { .Some(T.read(move texts)?) }
+    }
+}
+
+impl<T: shape.cli.internal.RawFormat> shape.cli.internal.RawFormat for Vec<T> {
+    fn from_text(move text: str) -> Vec<T> { [T.from_text(move text)] }
+    fn read(move texts: Vec<str>) -> Vec<T> fails { cli.ValueError } {
+        let values = Vec.with_capacity<T>(texts.len())
+        for text in move texts { values.push(T.from_text(move text)) }
+        values
+    }
+}
+
+impl shape.cli.internal.RawFormat for Email { fn from_text(move value: str) -> Email { Email { value } } }
+impl shape.cli.internal.RawFormat for Uuid { fn from_text(move value: str) -> Uuid { Uuid { value } } }
+impl shape.cli.internal.RawFormat for Uri { fn from_text(move value: str) -> Uri { Uri { value } } }
+impl shape.cli.internal.RawFormat for Date { fn from_text(move value: str) -> Date { Date { value } } }
+impl shape.cli.internal.RawFormat for DateTime { fn from_text(move value: str) -> DateTime { DateTime { value } } }
+impl shape.cli.internal.RawFormat for Ipv4 { fn from_text(move value: str) -> Ipv4 { Ipv4 { value } } }
+impl shape.cli.internal.RawFormat for Ipv6 { fn from_text(move value: str) -> Ipv6 { Ipv6 { value } } }
+impl shape.cli.internal.RawFormat for Hostname { fn from_text(move value: str) -> Hostname { Hostname { value } } }
+impl shape.cli.internal.RawFormat for Time { fn from_text(move value: str) -> Time { Time { value } } }
+impl shape.cli.internal.RawFormat for Duration { fn from_text(move value: str) -> Duration { Duration { value } } }
+impl shape.cli.internal.RawFormat for Url { fn from_text(move value: str) -> Url { Url { value } } }
+impl shape.cli.internal.RawFormat for Ip { fn from_text(move value: str) -> Ip { Ip { value } } }
+impl shape.cli.internal.RawFormat for Cidr { fn from_text(move value: str) -> Cidr { Cidr { value } } }
+impl shape.cli.internal.RawFormat for Ulid { fn from_text(move value: str) -> Ulid { Ulid { value } } }
+impl shape.cli.internal.RawFormat for Slug { fn from_text(move value: str) -> Slug { Slug { value } } }
+impl shape.cli.internal.RawFormat for Phone { fn from_text(move value: str) -> Phone { Phone { value } } }
+impl shape.cli.internal.RawFormat for Semver { fn from_text(move value: str) -> Semver { Semver { value } } }
+impl shape.cli.internal.RawFormat for Hex { fn from_text(move value: str) -> Hex { Hex { value } } }
+impl shape.cli.internal.RawFormat for Base64 { fn from_text(move value: str) -> Base64 { Base64 { value } } }
+impl shape.cli.internal.RawFormat for HexColor { fn from_text(move value: str) -> HexColor { HexColor { value } } }

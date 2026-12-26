@@ -1,0 +1,148 @@
+namespace shape_cli_rules_test
+
+priv fn failure<T: cli.Command>(args: Vec<str>) -> cli.Usage {
+    match (try cli.parse<T>(args)) {
+        .Err(usage) => usage,
+        .Ok(_) => cli.refuse("unexpected success"),
+    }
+}
+
+@derive(shape.cli.Args, shape.Schema, Copy)
+pub struct Age {
+    @cli.Command(last_wins: true)
+    @shape.Number(min: 18)
+    pub age: u64
+}
+
+test "a repeated scalar reports the last value that was read" {
+    let bad = failure<Age>(["--age", "20", "--age", "17"])
+    assert bad.code == 2
+    assert bad.message.starts_with("error: invalid value '17' for '--age <AGE>': Must be greater than or equal to 18\n")
+    assert cli.parse<Age>(["--age", "17", "--age", "20"])?.age == 20
+}
+
+@derive(shape.cli.Args, shape.Schema)
+pub struct Tags {
+    @shape.List(min_items: 1, max_items: 2)
+    @shape.Str(min_len: 3)
+    pub tag: Vec<str>
+}
+
+test "list limits report the size while item rules report the offending item" {
+    let bad = failure<Tags>(["--tag", "one", "--tag", "two", "--tag", "six"])
+    assert bad.message.starts_with("error: invalid value '3 items' for '--tag <TAG>': Must contain at most 2 items\n")
+    assert failure<Tags>([]).message.starts_with("error: invalid value '0 items' for '--tag <TAG>': Must contain at least 1 item")
+    let short = failure<Tags>(["--tag", "x", "--tag", "two"])
+    assert short.message.starts_with("error: invalid value 'x' for '--tag <TAG>': Must contain at least 3 characters")
+}
+
+test "blank lines inside values keep every error intact with one usage" {
+    let bad = failure<Tags>(["--tag", "\n\n", "--tag", "\n\n"])
+    let detail = "error: invalid value '\n\n' for '--tag <TAG>': Must contain at least 3 characters"
+    assert bad.message == "$detail\n$detail\n\nUsage: tags [OPTIONS]\n\nFor more information, try '--help'.\n"
+}
+
+@derive(shape.cli.Args)
+pub struct Manual { pub value: str }
+
+impl shape.Describe for Manual {
+    fn describe_ref(mut _g: shape.GraphBuilder) -> shape.TypeRef { .Str }
+}
+
+impl shape.Validate for Manual {
+    fn validate_into(_x: Self, mut _ctx: shape.Context) {}
+    fn validate(x: Self) fails { shape.Error } {
+        if x.value == "bad" { fail shape.Error { issues: [] } }
+    }
+}
+
+test "an empty error from a handwritten validator gives a usage error" {
+    let bad = failure<Manual>(["--value", "bad"])
+    assert bad.code == 2
+    assert bad.message.starts_with("error: Validation failed\n\nUsage: manual ")
+    assert cli.parse<Manual>(["--value", "ok"])?.value == "ok"
+}
+
+@derive(shape.cli.Args, shape.Schema, Copy)
+@shape.Schema(transparent)
+pub struct Threshold {
+    @cli.Command(long: "threshold")
+    @shape.Number(min: 18)
+    pub age: u64
+}
+
+test "a transparent record still names its option and value" {
+    let bad = failure<Threshold>(["--threshold", "17"])
+    assert bad.message.starts_with("error: invalid value '17' for '--threshold <AGE>': Must be greater than or equal to 18")
+}
+
+@derive(shape.cli.Args, shape.Schema, Copy)
+pub struct Verbosity {
+    @cli.Command(short: "v", count: true)
+    @shape.Number(min: 1, max: 3)
+    pub verbose: u8
+}
+
+test "count errors use the decoded occurrence count including zero and saturation" {
+    let four = failure<Verbosity>(["-vvvv"])
+    assert four.message.starts_with("error: invalid value '4' for '--verbose': Must be less than or equal to 3")
+    assert failure<Verbosity>([]).message.starts_with("error: invalid value '0' for '--verbose'")
+    assert failure<Verbosity>(["-${"v".repeat(256)}"]).message.starts_with("error: invalid value '255' for '--verbose'")
+    assert cli.parse<Verbosity>(["-vv"])?.verbose == 2
+}
+
+@derive(cli.Command, shape.Schema, Copy)
+pub struct Person {
+    @shape.Schema(rename: "user/age")
+    @cli.Command(long: "years")
+    @shape.Number(min: 18)
+    pub age: u64
+    @cli.Command(short: "p", count: true)
+    @shape.Number(max: 1)
+    pub proof: u16
+}
+
+@derive(shape.cli.Args, shape.Schema, Copy)
+pub struct Profile {
+    @shape.Schema(rename: "nested~key")
+    pub person: Person
+}
+
+test "a flattened native command maps nested JSON names to the option" {
+    let bad = failure<Profile>(["--years", "17"])
+    assert bad.message.starts_with("error: invalid value '17' for '--years <AGE>': Must be greater than or equal to 18")
+    assert cli.parse<Profile>(["--years", "20"])?.person.age == 20
+}
+
+test "count errors on a flattened native command show the number" {
+    let bad = failure<Profile>(["--years", "20", "-pp"])
+    assert bad.message.starts_with("error: invalid value '2' for '--proof': Must be less than or equal to 1")
+}
+
+@derive(cli.Command, shape.Schema)
+pub struct Contact { pub person: str }
+
+@derive(shape.cli.Args, shape.Schema)
+pub struct Directory {
+    pub person: Person
+    pub contact: Contact
+}
+
+test "a flattened option can share another record's name" {
+    let bad = failure<Directory>(["--person", "Ada", "--years", "17"])
+    assert bad.message.starts_with("error: invalid value '17' for '--years <AGE>': Must be greater than or equal to 18")
+    let entry = cli.parse<Directory>(["--person", "Ada", "--years", "18"])?
+    assert entry.contact.person == "Ada" && entry.person.age == 18
+}
+
+@derive(shape.cli.Args, shape.Schema, Copy)
+pub struct FilterOptions {
+    pub cutoff: Threshold
+    pub verbose: bool
+}
+
+test "a flattened transparent child still identifies its own option" {
+    let bad = failure<FilterOptions>(["--threshold", "17"])
+    assert bad.message.starts_with("error: invalid value '17' for '--threshold <AGE>': Must be greater than or equal to 18")
+    assert cli.parse<FilterOptions>(["--threshold", "20"])?.cutoff.age == 20
+}

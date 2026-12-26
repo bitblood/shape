@@ -1,0 +1,324 @@
+namespace shape.cli
+
+// --- shape.cli.Args ---
+
+/// Blood's `@derive(cli.Command)` for a struct, plus the rules of `@derive(shape.Schema)`.
+/// `--help` shows them, and a value that breaks one is a usage error. `@cli.Command(..)` on
+/// fields, `cli.run` and `cli.parse` work as before. An unannotated struct field
+/// is a nested command. Give a custom `cli.Value` struct a spelling, such as `@cli.Command(long: "id")`.
+@deriver(
+    derive_args,
+    attr_owner: cli.Command,
+    outputs: ["default", "impl cli.Command for {T}", "impl shape.cli.App for {T}"],
+    // After the first line, what Blood's own derive asks for.
+    uses: [
+        cli.Command, shape.cli.App, shape.cli.internal.Help, shape.cli.internal.help_for, shape.cli.internal.with_rules, shape.cli.internal.checked,
+        shape.cli.internal.RawFormat,
+        cli.Value, cli.Kind, cli.ValueError, cli.arg, cli.sub, cli.sub_aliased, cli.default_sub, cli.texts,
+        cli.internal.raw_operands, cli.internal.raw_operand, cli.internal.raw_operand_one,
+        cli.internal.os_paths, cli.internal.os_path, cli.internal.os_path_one,
+        cli.internal.os_path_pairs, cli.internal.os_path_pair, cli.internal.os_path_pair_one,
+        cli.internal.pairs, cli.internal.pair, cli.internal.pair_one, cli.internal.groups, cli.internal.group,
+        cli.count_hits, cli.internal.count_u8, cli.internal.count_u16, cli.internal.count_u32, cli.chosen,
+        cli.internal.cmd_name, cli.internal.is_default_cmd, cli.invalid, cli.conflicts_of, cli.internal.last, cli.last_of,
+        cli.Spec, cli.Matches, cli.Usage, cli.root, cli.match_env_bytes, cli.report, cli.CmdId, cli.ROOT_CMD,
+        std.text.show, std.sys.SystemEnv, std.sys.SystemStdio,
+    ],
+)
+pub trait Args {
+    /// Generated decoder for a flattened child. Only the outer command normalizes and checks.
+    fn decode_fields(m: cli.Matches, cmd: cli.CmdId) -> Self fails { cli.Usage }
+}
+
+@budget(max_steps: 8000000)
+priv fn derive_args(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let info = std.meta.def_info(s, s.target)
+    if !(info.shape is .Struct { .. }) {
+        return .Refuse {
+            field: "",
+            reason: "@derive(shape.cli.Args) requires a struct. For subcommands, derive `cli.Command` on the enum and `shape.cli.Args` on the struct of each variant",
+        }
+    }
+    try {
+        let args = Arguments { command: info.name.clone() }
+        check_fields(s, mut args, s.target, 0)?
+        let own = s.clone()
+        own.trait_def = std.meta.declared_use(s, "cli.Command")?
+        // A deriver only sees implementations of its own trait. Blood needs the
+        // native cli.Command children here as well, so it flattens their fields.
+        for ty in args.nested { own.implemented.push(ty) }
+        add_rules(s, cli.internal.derive_command(own), single_field(s, s.target), std.text.join(args.hints, " "))?
+    } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+// Transparent schemas have no field name. Save it here for help and usage errors.
+priv fn single_field(s: std.meta.Schema, def: std.meta.Def) -> str {
+    if std.meta.def_info(s, def).shape is .Struct { fields, .. } && fields.len() == 1 { fields[0].name.clone() } else { "" }
+}
+
+// Keep Blood's header, argument declarations and decoding. Share the rules across
+// the declarations and check the whole value after decoding.
+priv fn add_rules(
+    s: std.meta.Schema, move plan: std.meta.DerivePlan, name: str, hints: str,
+) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let (types, pats, exprs, fns) = match move plan {
+        .Emit { types, pats, exprs, fns } => (types, pats, exprs, fns),
+        other => return other,
+    }
+    let b = std.meta.Builder { types, pats, exprs }
+    let own = std.meta.named_ty(mut b, s.target)
+    let single = std.meta.str_lit(mut b, name)
+    let command_trait = std.meta.declared_use(s, "cli.Command")?
+    let decoders: Vec<std.meta.ImplFn> = []
+    defer_child_checks(s, mut b, command_trait)
+    defer_format_checks(s, mut b)?
+    for f in mut fns {
+        if f.name == "spec" { f.body = help_body(s, mut b, own, single, f.body)? }
+        if f.name != "decode" { continue }
+        decoders.push(std.meta.ImplFn { name: "decode_fields", overflow: .Default, body: f.body })
+        let field_hints = std.meta.str_lit(mut b, hints)
+        let matches = std.meta.param(mut b, 0)
+        let command = std.meta.param(mut b, 1)
+        let decode = std.meta.trait_call_typed(mut b, s.trait_def, "decode_fields", [own], [
+            std.meta.read_arg(matches), std.meta.read_arg(command),
+        ])
+        let raw = std.meta.push_expr(mut b, .Propagate { value: decode })
+        let checked = helper(s, mut b, "checked", [own], [
+            move_arg(raw), std.meta.read_arg(matches), std.meta.read_arg(command),
+            std.meta.read_arg(single), std.meta.read_arg(field_hints),
+        ])?
+        f.body = std.meta.push_expr(mut b, .Propagate { value: checked })
+    }
+    let fields: std.meta.Item = .Impl { trait_def: s.trait_def, self_type: own, fns: decoders }
+    let item: std.meta.Item = .Impl { trait_def: command_trait, self_type: own, fns }
+    // Let the service derive distinguish this validating decoder from a plain cli.Command.
+    let marker: std.meta.Item = .Impl { trait_def: std.meta.declared_use(s, "shape.cli.App")?, self_type: own, fns: [] }
+    std.meta.items(b, [fields, item, marker])
+}
+
+// Blood emits `let field: Child = cli.Command.decode(m, cmd)?` with an inferred
+// result type. Only Shape children have a decoder that defers checks to the parent.
+priv fn defer_child_checks(s: std.meta.Schema, mut b: std.meta.Builder, command: std.meta.Def) {
+    for i in 0..b.exprs.len() {
+        let .Let { ty, value, .. } = b.exprs[i] else { continue }
+        if !std.meta.has_impl(s, ty) { continue }
+        let .Propagate { value: read } = b.exprs[value.id] else { continue }
+        let call = unquoted(b, read)
+        let .Call { callee, member, args, .. } = b.exprs[call.id].clone() else { continue }
+        if callee.id == command.id && member == "decode" {
+            b.exprs[call.id] = .Call { callee: s.trait_def, type_args: [ty], has_member: true, member: "decode_fields", args }
+        }
+    }
+}
+
+// Blood reads each value as `cli.Value.read(cli.texts(m, cmd, field))`.
+// Keep its error handling and defaults, changing only the reader of a format field.
+priv fn defer_format_checks(s: std.meta.Schema, mut b: std.meta.Builder) fails { std.meta.Refused } {
+    let .Struct { fields, .. } = std.meta.def_info(s, s.target).shape else { return }
+    let formats = Set.new<str>()
+    for field in fields {
+        if shape.cli.internal.is_format(s, field.ty) { let _ = formats.insert(field.name.clone()) }
+    }
+    if formats.is_empty() { return }
+    let reader = std.meta.declared_use(s, "cli.Value")?
+    let texts = std.meta.declared_use(s, "cli.texts")?
+    let raw = std.meta.declared_use(s, "shape.cli.internal.RawFormat")?
+    for i in 0..b.exprs.len() {
+        let .Call { callee, member, type_args, args, .. } = b.exprs[i].clone() else { continue }
+        if callee.id != reader.id || member != "read" || args.len() != 1 { continue }
+        let input = unquoted(b, args[0].value)
+        let .Call { callee: source, args: params, .. } = b.exprs[input.id] else { continue }
+        if source.id != texts.id || params.len() != 3 { continue }
+        let key = unquoted(b, params[2].value)
+        let .Str { value: field } = b.exprs[key.id] else { continue }
+        if !formats.contains(field) { continue }
+        b.exprs[i] = .Call { callee: raw, type_args, has_member: true, member, args }
+    }
+}
+
+// `let rules = help_for<T>(single); cli.arg(.., with_rules(rules, field, attrs)); ..`
+priv fn help_body(
+    s: std.meta.Schema, mut b: std.meta.Builder, own: std.meta.Ty, single: std.meta.Expr, body: std.meta.Expr,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let add_argument = std.meta.declared_use(s, "cli.arg")?
+    let with_rules = std.meta.declared_use(s, "shape.cli.internal.with_rules")?
+    let rules = std.meta.read_arg(std.meta.local(mut b, "shape_help"))
+    let any = false
+    for i in 0..b.exprs.len() {
+        let .Call { callee, type_args, has_member, member, args } = b.exprs[i].clone() else { continue }
+        if callee.id != add_argument.id || args.len() != 5 { continue }
+        let attrs = std.meta.fn_call(mut b, with_rules, [rules, args[2], args[4]])
+        args[4] = move_arg(attrs)
+        b.exprs[i] = .Call { callee, type_args, has_member, member, args }
+        any = true
+    }
+    if !any { return body }
+    let ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "shape.cli.internal.Help")?)
+    let value = helper(s, mut b, "help_for", [own], [std.meta.read_arg(single)])?
+    std.meta.let_expr(mut b, "shape_help", ty, value, body)
+}
+
+// --- Argument checks shared by structs and services ---
+
+// A struct gives one option for each field. The types of `shape` and `std` are single values, and so
+// is a struct with an annotation, because only a single value has a spelling of its own.
+priv fn is_record(s: std.meta.Schema, param: std.meta.ParamSig) -> bool {
+    is_record_type(s, param.ty, param.attrs)
+}
+
+priv fn is_record_type(s: std.meta.Schema, ty: std.meta.Ty, attrs: Vec<std.meta.AttrArg>) -> bool {
+    let .Named { def, .. } = std.meta.ty_node(s, ty) else { return false }
+    let info = std.meta.def_info(s, def)
+    if !(info.shape is .Struct { .. }) || attrs.len() > 0 { return false }
+    !info.path.starts_with("shape.") && !info.path.starts_with("std.") && !info.path.starts_with("cli.")
+}
+
+// cli.texts looks up a field by its Blood name. The matcher uses the tokens spelled on
+// the command line. Both must be unique across all arguments, including flattened ones.
+priv struct Arguments {
+    command: str
+    keys: Set<str> = Set.new()
+    tokens: Set<str> = Set.new()
+    // Information missing from cli.Matches. Plain names are count flags.
+    // Owner.field=leaf identifies the option of a flattened one-field record.
+    hints: Vec<str> = []
+    nested: Vec<std.meta.Ty> = []
+    positional: Positional = .Required
+}
+
+@derive(Copy)
+priv enum Positional { Required, Optional, Repeated }
+
+priv fn check_arguments(s: std.meta.Schema, op: std.meta.OpSig) -> str fails { std.meta.Refused } {
+    let args = Arguments { command: op.sig.name.clone() }
+    for param in op.sig.params {
+        if std.meta.is_inout(param.convention) { fail refusal(param.name, "a command cannot take a `mut` argument") }
+        if std.meta.instance_item(s, param.ty, "std.FieldPatch").is_some() {
+            fail refusal(param.name, "use `Option` for an optional argument")
+        }
+        if !is_record(s, param) { check_annotation(s, param)? }
+        check_argument(s, mut args, param.name, param.ty, param.attrs, false, 0)?
+    }
+    std.text.join(args.hints, " ")
+}
+
+priv fn check_fields(s: std.meta.Schema, mut args: Arguments, def: std.meta.Def, depth: u64) fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, def)
+    let .Struct { fields, .. } = info.shape else { return }
+    if depth > 16 { fail refusal(args.command, "the command's flattened fields nest more than 16 deep") }
+    for field in fields {
+        if is_record_type(s, field.ty, field.attrs) && std.meta.ty_node(s, field.ty) is .Named { def: child, .. } {
+            let leaf = single_field(s, child)
+            if leaf != "" { args.hints.push("${info.path}.${field.name}=$leaf") }
+        }
+        check_argument(s, mut args, field.name, field.ty, field.attrs, !(field.default is .Required), depth + 1)?
+    }
+}
+
+priv fn check_argument(
+    s: std.meta.Schema, mut args: Arguments, name: str, ty: std.meta.Ty, attrs: Vec<std.meta.AttrArg>, initialized: bool, depth: u64,
+) fails { std.meta.Refused } {
+    if is_record_type(s, ty, attrs) && std.meta.ty_node(s, ty) is .Named { def, .. } {
+        if depth > 0 && !std.meta.has_impl(s, ty) { args.nested.push(ty) }
+        check_fields(s, mut args, def, depth)?
+        return
+    }
+    if std.meta.attr_bool(attrs, "count")? { args.hints.push(name.clone()) }
+    if depth > 0 && claim_group(s, mut args, name, ty)? { return }
+    if std.meta.attr_bool(attrs, "positional")? {
+        check_position(s, mut args, name, ty, initialized || std.meta.has_attr(attrs, "default")?)?
+    } else {
+        claim_options(mut args, name, attrs)?
+    }
+    claim_key(mut args, name)?
+}
+
+// A field holding an option group contributes one flag per variant, with a different
+// lookup key for each. The field itself has no spelling.
+priv fn claim_group(s: std.meta.Schema, mut args: Arguments, name: str, ty: std.meta.Ty) -> bool fails { std.meta.Refused } {
+    let base = std.meta.instance_item(s, ty, "std.Option") ?? ty
+    let .Named { def, .. } = std.meta.ty_node(s, base) else { return false }
+    let .Enum { variants, .. } = std.meta.def_info(s, def).shape else { return false }
+    if variants.is_empty() || !std.meta.attr_bool(variants[0].attrs, "flag")? { return false }
+    for variant in variants {
+        claim_options(mut args, variant.name, variant.attrs)?
+        claim_key(mut args, "$name.${cli.internal.kebab_name(variant.name)}")?
+    }
+    true
+}
+
+priv fn claim_key(mut args: Arguments, name: str) fails { std.meta.Refused } {
+    if !args.keys.insert(name.clone()) { fail refusal(args.command, "two arguments share the field name `$name`") }
+}
+
+// The matcher consumes operands in declaration order. It cannot reserve the last operand
+// for a required argument, or move past a list to reach another positional argument.
+priv fn check_position(s: std.meta.Schema, mut args: Arguments, name: str, ty: std.meta.Ty, has_default: bool) fails { std.meta.Refused } {
+    if args.positional is .Repeated { fail refusal(name, "a repeated positional argument must come last") }
+    if std.meta.instance_item(s, ty, "std.Vec").is_some() {
+        args.positional = .Repeated
+    } else if has_default || std.meta.instance_item(s, ty, "std.Option").is_some() {
+        args.positional = .Optional
+    } else if args.positional is .Optional {
+        fail refusal(name, "required positional arguments must come before optional ones")
+    }
+}
+
+priv fn claim_options(mut args: Arguments, name: str, attrs: Vec<std.meta.AttrArg>) fails { std.meta.Refused } {
+    let long = std.meta.attr_str(attrs, "long", "")?
+    if long == "" { long = cli.internal.kebab_name(name) }
+    let short = std.meta.attr_str(attrs, "short", "")?
+    claim(mut args, "--$long")?
+    if short != "" { claim(mut args, "-$short")? }
+    let negatable = std.meta.attr_bool(attrs, "negatable")?
+    if negatable { claim(mut args, "--no-$long")? }
+    for alias in std.text.split_whitespace(std.meta.attr_str(attrs, "alias", "")?) {
+        if cli.internal.is_exact_alias(alias) {
+            claim(mut args, alias)?
+        } else {
+            claim(mut args, "--$alias")?
+            if negatable { claim(mut args, "--no-$alias")? }
+        }
+    }
+    let negate = std.meta.attr_str(attrs, "negate", "")?
+    for token in std.text.split_whitespace(negate.replace(",", " ")) { claim(mut args, token)? }
+}
+
+priv fn claim(mut args: Arguments, token: str) fails { std.meta.Refused } {
+    if token == "--help" || token == "--help-all" || token == "--version" || token == "-h" || token == "-V" {
+        fail refusal(args.command, "`$token` is reserved for help or version")
+    }
+    if !args.tokens.insert(token.clone()) {
+        let start = if token.starts_with("--") { 2 } else if token.starts_with("-") { 1 } else { 0 }
+        fail refusal(args.command, "two arguments of this command are called `${token[start..token.len()]}`")
+    }
+}
+
+priv const KEYS: [str; 7] = ["positional", "short", "long", "value_name", "help", "default", "env"]
+
+priv fn check_annotation(s: std.meta.Schema, param: std.meta.ParamSig) fails { std.meta.Refused } {
+    for attr in param.attrs {
+        let known = for key in KEYS { if key == attr.key { break true } } else { false }
+        if !known {
+            fail refusal(param.name, "`${attr.key}` works only on a field. Put this argument in a struct with `@derive(shape.cli.Args, shape.Schema)`")
+        }
+    }
+    let short = std.meta.attr_str(param.attrs, "short", "")?
+    let long = std.meta.attr_str(param.attrs, "long", "")?
+    if short != "" && (short.len() != 1 || !std.text.is_ascii_alnum(short.byte(0)) || short == "h" || short == "V") {
+        fail refusal(param.name, "`short` is one letter or digit, but not `h` or `V`, which are help and version")
+    }
+    if long.starts_with("-") || long.contains("=") || long.contains(" ") || long == "help" || long == "version" {
+        fail refusal(param.name, "`long` is a name without `--`, and not `help` or `version`")
+    }
+    if std.meta.attr_bool(param.attrs, "positional")? {
+        if short != "" || long != "" { fail refusal(param.name, "a positional argument has no `short` or `long`") }
+        if std.meta.ty_node(s, param.ty) is .Bool { fail refusal(param.name, "a `bool` cannot be positional") }
+    }
+}
+
+priv fn unquoted(b: std.meta.Builder, root: std.meta.Expr) -> std.meta.Expr {
+    let at = root
+    while b.exprs[at.id] is .Quoted { expr, .. } { at = expr }
+    at
+}

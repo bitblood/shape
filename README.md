@@ -12,6 +12,7 @@ Check your data in Blood. Write your rules on a struct, and Shape tells you what
 - [Read and write JSON](#read-and-write-json)
 - [HTTP](#http)
 - [MCP](#mcp)
+- [Command line](#command-line)
 - [Fields and types](#fields-and-types)
 - [Your own checks](#your-own-checks)
 - [Normalize and transform](#normalize-and-transform)
@@ -22,7 +23,7 @@ Check your data in Blood. Write your rules on a struct, and Shape tells you what
 
 ## Install
 
-Run this in your app's folder:
+Run this in your app's folder to install the released core validation library. To try the new formats, normalization and [command-line example](#command-line), use the local workspace instructions in that section.
 
 ```sh
 blood pkg add github:bitblood/shape@v0.1.0 --path pkg/shape
@@ -98,7 +99,7 @@ Change the values to `"Ada"` and `36`, and it prints `Looks good`.
 
 ### Built-in format types
 
-Use a `shape.*` type directly as a field. Each type also has a `shape.is_valid_*` helper (for example, `shape.is_valid_email` or `shape.is_valid_hex_color`) and matching `shape.Field.*` / `shape.TypeRef.*` builders for dynamic models.
+Use a `shape.*` type directly as a field or command-line argument. Each type also has a `shape.is_valid_*` helper (for example, `shape.is_valid_email` or `shape.is_valid_hex_color`) and matching `shape.Field.*` / `shape.TypeRef.*` builders for dynamic models.
 
 | Type | JSON Schema `format` | Checks |
 |---|---|---|
@@ -403,6 +404,122 @@ This does not start anything yet. Write two small programs: one that starts your
 
 Tools cannot take headers or cookies.
 
+## Command line
+
+`shape.cli` turns each function of a service into a command. It checks the arguments before calling your code and shows the rules in `--help`.
+
+To try it with the code in this checkout, run these commands from the Shape repository root.
+
+```sh
+blood new pkg/example
+cd pkg/example
+blood pkg add ../shape
+```
+
+Replace `main.blood` in `pkg/example` with this program.
+
+```blood
+namespace example
+
+@derive(shape.cli.Args, shape.Schema)
+pub struct NewUser {
+    /// Full name
+    @cli.Command(positional: true)
+    @shape.Str(min_len: 2)
+    pub name: str
+    /// Age in years
+    @shape.Number(min: 18)
+    pub age: u8
+}
+
+/// Manage users.
+@derive(shape.cli.App)
+pub service Users {
+    /// Add a user.
+    fn add(user: NewUser) -> str
+
+    /// Remove a user.
+    fn remove(email: shape.Email, @cli.Command(short: "f") force: bool)
+}
+
+pub layer Live: Users {
+    fn add(user: NewUser) -> str { "Welcome, ${user.name}" }
+    fn remove(email: shape.Email, force: bool) {}
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Live, Users.Cli.App } {
+        shape.cli.run("users", "1.0.0")
+    }
+}
+```
+
+Build and run it in `pkg/example`.
+
+```sh
+blood build . -o users
+./users add Ada --age 36
+```
+
+```text
+Welcome, Ada
+```
+
+Try `./users add A --age 16`. Both values fail validation, so the program prints the problems to standard error and exits with code 2.
+
+```text
+error: invalid value 'A' for '<NAME>': Must contain at least 2 characters
+error: invalid value '16' for '--age <AGE>': Must be greater than or equal to 18
+
+Usage: users add [OPTIONS] --age <AGE> <NAME>
+
+For more information, try '--help'.
+```
+
+Run `./users add --help` to see the rules before entering any values.
+
+```text
+Add a user.
+
+Usage: users add [OPTIONS] --age <AGE> <NAME>
+
+Arguments:
+  <NAME>  Full name [min length: 2]
+
+Options:
+      --age <AGE>  Age in years [min: 18]
+  -h, --help       Print help
+```
+
+| You want | Write this |
+|---|---|
+| `Ada` instead of `--name Ada` | `@cli.Command(positional: true)` |
+| `-f` as well as `--force` | `@cli.Command(short: "f")` |
+| A value when the option is missing | `pub copies: u64 = 1` in a struct, `@cli.Command(default: "1")` on an argument |
+| An option that can be left out | `Option<str>` |
+| An option that can be repeated | `Vec<str>` |
+
+Struct arguments contribute their fields directly. For example, `fn rename(user: NewUser, old_name: str)` adds `--old-name` alongside `<NAME>` and `--age`. Keep field names unique across the command, even when you change a flag with `long`. Each short flag, long flag and alias must also be unique.
+
+Put required positional arguments first and a repeated positional argument last. Shape reserves `-h`, `--help`, `--help-all`, `-V` and `--version`. For a field called `version`, choose a different flag such as `@cli.Command(long: "target-version")`.
+
+Return `str` for text or `shape.cli.Output` to choose the text and exit code. A function without a return value prints nothing. Other results print as JSON. To stop with an error, fail with `shape.cli.CommandError { message: "No such user" }`.
+
+Use `@derive(shape.http.Api, shape.mcp.Tools, shape.cli.App)` to expose one service over HTTP, MCP and the command line.
+
+### Without a service
+
+Shape uses Blood's own `cli` package. For a struct, replace `@derive(cli.Command)` with `@derive(shape.cli.Args, shape.Schema)`. Keep your `@cli.Command` annotations and use `cli.run` or `cli.parse` as before.
+
+```blood
+let user = cli.parse<NewUser>(["Ada", "--age", "36"])?
+assert user.age == 36
+```
+
+Nested argument structs share the same command line. Derive `shape.cli.Args` and `shape.Schema` on each one to show its rules in help. For a custom struct that implements `cli.Value` and reads a single value, give the field a spelling such as `@cli.Command(long: "id")`. For file paths, use `str`.
+
+For subcommands without a service, keep `@derive(cli.Command)` on the enum.
+
 ## Fields and types
 
 ### Optional fields and defaults
@@ -587,7 +704,9 @@ let clean = shape.clean(move raw)?
 assert clean.email.value == "ada@example.com"
 ```
 
-`shape.parse`, `shape.parse_with` and the generated HTTP and MCP handlers normalize before validation. Shape processes each field in declaration order. It normalizes nested models, trims text, changes ASCII case, then runs the field transform. Once all fields are ready, it runs the whole-model transform and validates the result.
+`shape.parse`, `shape.parse_with` and the generated HTTP, MCP and Shape CLI handlers normalize before validation. Shape processes each field in declaration order. It normalizes nested models, trims text, changes ASCII case, then runs the field transform. Once all fields are ready, it runs the whole-model transform and validates the result.
+
+Use `shape.cli.Args` for CLI records that need normalization. A standalone `cli.Value.read` checks a format immediately.
 
 `Description.validate_json` checks the supplied JSON without running transforms. JSON Schema omits transforms, custom checks and text predicates such as `contains` and `not_blank`.
 

@@ -1,0 +1,236 @@
+namespace shape_cli_app_test
+
+@derive(shape.cli.Args, shape.Schema)
+pub struct NewUser {
+    /// Full name
+    @cli.Command(positional: true)
+    @shape.Str(min_len: 2)
+    pub name: str
+    /// Age in years
+    @shape.Number(min: 18)
+    pub age: u8
+}
+
+@derive(shape.Schema)
+pub struct Found { pub id: u64, pub name: str }
+
+@derive(cli.Value, shape.Schema, Eq, Copy)
+pub enum Order { Newest, Oldest }
+
+@derive(Eq, Show, Copy)
+pub enum StoreError {
+    Missing { id: u64 },
+    Locked,
+}
+
+impl shape.cli.Message for StoreError {
+    fn message(e: Self) -> str {
+        match e { .Missing { id } => "No user has the id $id", .Locked => "The store is locked" }
+    }
+    fn exit_code(e: Self) -> u8 { if e is .Locked { 75 } else { 1 } }
+}
+
+/// Manage the users of the shop.
+///
+/// This part is not in the help.
+@derive(shape.cli.App)
+pub service Users {
+    /// Add a user.
+    ///
+    /// Nor is this one.
+    fn add_user(user: NewUser) -> str
+
+    /// Find a user by id.
+    fn find(@cli.Command(positional: true, help: "Which user") id: u64) -> Found fails { StoreError, shape.cli.CommandError }
+
+    /// Change a user.
+    fn update(@cli.Command(short: "i", value_name: "NUMBER") id: u64, move user: NewUser, notify: bool) -> str
+
+    /// Send a message.
+    fn send(
+        to: Vec<shape.Email>,
+        @cli.Command(default: "newest", help: "Who comes first") order: Order,
+        reply_to: Option<shape.Email>,
+    ) -> Vec<str>
+
+    fn reset()
+    fn status() -> shape.cli.Output
+}
+
+pub layer Live: Users {
+    fn add_user(user: NewUser) -> str { "Welcome, ${user.name}" }
+    fn find(id: u64) -> Found fails { StoreError, shape.cli.CommandError } {
+        if id == 0 { fail shape.cli.CommandError { message: "Ids start at 1" } }
+        if id == 9 { fail StoreError.Locked }
+        if id > 1 { fail StoreError.Missing { id } }
+        Found { id, name: "Ada" }
+    }
+    fn update(id: u64, move user: NewUser, notify: bool) -> str { "$id ${user.name} ${user.age} $notify" }
+    fn send(to: Vec<shape.Email>, order: Order, reply_to: Option<shape.Email>) -> Vec<str> {
+        let out = [e.value.clone() for e in to]
+        if order == Order.Oldest { out.push("oldest") }
+        if reply_to is .Some(e) { out.push("reply ${e.value}") }
+        out
+    }
+    fn reset() {}
+    fn status() -> shape.cli.Output { shape.cli.Output { text: "2 jobs failed\n", code: 3 } }
+}
+
+// What the program prints on both outputs, and its exit code.
+priv fn run(args: Vec<str>) -> (u8, str, str) {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, Live, Users.Cli.App } {
+        for arg in args { std.sys.Env.Test.push_arg(arg) }
+        let code = shape.cli.run("users", "1.2.0")
+        (code, std.sys.Stdio.Capture.stdout_text() ?? "", std.sys.Stdio.Capture.stderr_text() ?? "")
+    }
+}
+
+test "the program lists its commands" {
+    assert run(["--help"]) == (0, r#"Manage the users of the shop.
+
+Usage: users <COMMAND>
+
+Commands:
+  add-user  Add a user.
+  find      Find a user by id.
+  update    Change a user.
+  send      Send a message.
+  reset
+  status
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+"#, "")
+    assert run(["--version"]) == (0, "1.2.0\n", "")
+}
+
+test "a command lists its arguments with their rules" {
+    assert run(["update", "--help"]) == (0, r#"Change a user.
+
+Usage: users update [OPTIONS] --id <NUMBER> --age <AGE> <NAME>
+
+Arguments:
+  <NAME>  Full name [min length: 2]
+
+Options:
+  -i, --id <NUMBER>
+      --age <AGE>    Age in years [min: 18]
+      --notify
+  -h, --help         Print help
+"#, "")
+    assert run(["send", "--help"]) == (0, r#"Send a message.
+
+Usage: users send [OPTIONS]
+
+Options:
+      --to <TO>              [format: email]
+      --order <ORDER>        Who comes first [default: newest] [possible values: newest, oldest]
+      --reply-to <REPLY_TO>  [format: email]
+  -h, --help                 Print help
+"#, "")
+}
+
+test "a command gets its arguments and prints its answer" {
+    assert run(["add-user", "Ada", "--age", "36"]) == (0, "Welcome, Ada\n", "")
+    assert run(["find", "1"]) == (0, "{\"id\":1,\"name\":\"Ada\"}\n", "")
+    assert run(["update", "-i", "7", "Ada", "--age", "36", "--notify"]) == (0, "7 Ada 36 true\n", "")
+    assert run(["update", "--id=7", "Ada", "--age=36"]) == (0, "7 Ada 36 false\n", "")
+    assert run(["reset"]) == (0, "", "")
+}
+
+test "an argument can have a default, be left out or be repeated" {
+    assert run(["send"]) == (0, "[]\n", "")
+    assert run(["send", "--to", "a@b.co", "--to", "c@d.co", "--order", "oldest", "--reply-to", "e@f.co"])
+        == (0, "[\"a@b.co\",\"c@d.co\",\"oldest\",\"reply e@f.co\"]\n", "")
+}
+
+test "a command does not run with invalid arguments" {
+    let (code, out, err) = run(["add-user", "A", "--age", "16"])
+    assert code == 2 && out == ""
+    assert err == r#"error: invalid value 'A' for '<NAME>': Must contain at least 2 characters
+error: invalid value '16' for '--age <AGE>': Must be greater than or equal to 18
+
+Usage: users add-user [OPTIONS] --age <AGE> <NAME>
+
+For more information, try '--help'.
+"#
+    let (code, _, err) = run(["send", "--to", "a@b.co", "--to", "no"])
+    assert code == 2 && err.starts_with("error: invalid value 'no' for '--to <TO>': Must be a valid email address\n")
+    let (code, _, err) = run(["send", "--order", "best"])
+    assert code == 2 && err.starts_with("error: invalid value 'best' for '--order <ORDER>'")
+    let (code, _, err) = run(["add-user"])
+    assert code == 2 && err.starts_with("error: the following required arguments were not provided:\n  <NAME>\n  --age <AGE>\n")
+    let (code, _, err) = run(["find", "x"])
+    assert code == 2 && err.starts_with("error: invalid value 'x' for '<ID>': expected a number\n")
+}
+
+test "a program without a known command explains itself" {
+    let (code, out, err) = run([])
+    assert (code, out) == (2, "") && err.starts_with("error: 'users' requires a subcommand but one was not provided\n")
+    let (code, _, err) = run(["fnd"])
+    assert code == 2 && err.contains("a similar subcommand exists: 'find'")
+}
+
+test "an error of the service sets the message and the exit code" {
+    assert run(["find", "2"]) == (1, "", "error: No user has the id 2\n")
+    assert run(["find", "0"]) == (1, "", "error: Ids start at 1\n")
+    assert run(["find", "9"]) == (75, "", "error: The store is locked\n")
+    assert run(["status"]) == (3, "", "2 jobs failed\n")
+}
+
+// A custom validator can fail without a single field issue.
+@derive(cli.Value, Copy)
+pub enum Choice { Good, Bad }
+
+impl shape.Describe for Choice {
+    fn describe_ref(mut _g: shape.GraphBuilder) -> shape.TypeRef { .Str }
+}
+
+impl shape.Validate for Choice {
+    fn validate_into(_x: Choice, mut _ctx: shape.Context) {}
+    fn validate(x: Choice) fails { shape.Error } {
+        if x is .Bad { fail shape.Error { issues: [] } }
+    }
+}
+
+@derive(cli.Command, shape.Schema, Copy)
+@shape.Schema(transparent)
+pub struct Native {
+    @cli.Command(short: "v", count: true)
+    @shape.Number(max: 2)
+    pub verbose: u8
+}
+
+@derive(shape.cli.App)
+pub service Options {
+    fn pick(choice: Choice) -> str
+    fn log(level: Native) -> u8
+}
+
+pub layer Settings: Options {
+    fn pick(_choice: Choice) -> str { "picked" }
+    fn log(level: Native) -> u8 { level.verbose }
+}
+
+priv fn options(args: Vec<str>) -> (u8, str, str) {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, Settings, Options.Cli.App } {
+        for arg in args { std.sys.Env.Test.push_arg(arg) }
+        let code = shape.cli.run("options", "")
+        (code, std.sys.Stdio.Capture.stdout_text() ?? "", std.sys.Stdio.Capture.stderr_text() ?? "")
+    }
+}
+
+test "a scalar validation failure without issues is a usage error" {
+    assert options(["pick", "--choice", "good"]) == (0, "picked\n", "")
+    let (code, out, err) = options(["pick", "--choice", "bad"])
+    assert code == 2 && out == ""
+    assert err.starts_with("error: Validation failed\n\nUsage: options pick ")
+}
+
+test "a native CLI record still gets validation and the decoded count" {
+    assert options(["log", "-vv"]) == (0, "2\n", "")
+    let (code, out, err) = options(["log", "-vvv"])
+    assert code == 2 && out == ""
+    assert err.starts_with("error: invalid value '3' for '--verbose': Must be less than or equal to 2\n")
+}

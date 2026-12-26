@@ -1,0 +1,318 @@
+namespace shape.cli
+
+// --- Commands from a service ---
+
+/// The commands of a program. `@derive(shape.cli.App)` writes `{T}.Cli.App`, a layer of it.
+pub service Program {
+    /// Every command, below a program called `name`.
+    fn spec(name: str) -> cli.Spec
+    /// Run the command that `matches` names. Invalid arguments are a usage error, and the command does not run.
+    fn call(matches: cli.Matches) -> Output fails { cli.Usage }
+}
+
+/// What a command prints, and the exit code of the program. The text goes to standard output with
+/// code 0, and to standard error with any other. A command can return this to choose its own code.
+@derive(Eq, Show)
+pub struct Output {
+    pub text: str = ""
+    pub code: u8 = 0
+}
+
+/// What people read when a command fails with this error. Implement it for your own error types.
+pub trait Message {
+    fn message(e: Self) -> str
+    /// The exit code of the program. Blood's `cli` uses 2 for invalid arguments.
+    fn exit_code(_e: Self) -> u8 { 1 }
+}
+
+/// A ready-made error for commands.
+@derive(Eq, Show)
+pub struct CommandError {
+    pub message: str
+}
+
+impl Message for CommandError {
+    fn message(e: Self) -> str { e.message.clone() }
+}
+
+/// Run the command of this process and return its exit code. `--help`, `--version` and usage
+/// errors are answered here. An empty `version` leaves `--version` out.
+pub fn run(name: str, version: str) -> u8 needs { Program, std.sys.Env, std.sys.Stdio } {
+    let out = try {
+        let matches = cli.match_env_bytes(cli.with_version(Program.spec(name), version))?
+        Program.call(matches)?
+    } catch {
+        usage => return cli.report(usage)
+    }
+    if out.text == "" { return out.code }
+    if out.code != 0 {
+        std.sys.Stdio.eprintln(out.text.trim_end())
+        return out.code
+    }
+    let text = if out.text.ends_with("\n") { out.text } else { "${out.text}\n" }
+    // The reader of a pipe can be gone.
+    try { std.sys.Stdio.write_out(text)?; 0 } catch { std.sys.IoError { .. } => 1 }
+}
+
+// --- What generated code calls ---
+
+/// How one argument is written, from its `@cli.Command(..)`.
+pub struct shape.cli.internal.Style {
+    pub positional: bool
+    pub short: str
+    pub long: str
+    pub value_name: str
+    pub env: str
+    pub help: str
+    pub default: Option<str>
+}
+
+pub fn shape.cli.internal.program(name: str, about: str) -> cli.Spec { cli.root(name.clone(), about.clone()) }
+
+pub fn shape.cli.internal.no_default() -> Option<str> { .None }
+pub fn shape.cli.internal.default(text: str) -> Option<str> { .Some(text.clone()) }
+
+/// Adds one argument that is a single value, or a list of them.
+pub fn shape.cli.internal.add_value<T: cli.Value + shape.Describe>(mut s: cli.Spec, cmd: cli.CmdId, name: str, move style: shape.cli.internal.Style) {
+    let shape.cli.internal.Style { positional, short, long, value_name, env, help, default } = style
+    let kind = cli.Value.kind<T>()
+    let role: cli.ArgRole = if positional { .Positional { value_name, default } }
+        else if kind is .Flag { .Flag { short, long, default } }
+        else { .Option { short, long, value_name, default } }
+    if (try shape.describe<T>()) is .Ok(own) { help = add_rules_text(help, own, own.root(), shape.Constraints {}) }
+    let _ = cli.arg(mut s, cmd, name.clone(), kind, cli.Attrs { role, help, opts: cli.ArgOptions { env }, choices: cli.Value.choices<T>() })
+}
+
+/// Adds every field of a struct.
+pub fn shape.cli.internal.add_fields<T: cli.Command>(mut s: cli.Spec, cmd: cli.CmdId) { cli.Command.spec<T>(mut s, cmd) }
+
+pub fn shape.cli.internal.chosen(m: cli.Matches) -> cli.CmdId { cli.chosen(m, cli.ROOT_CMD) }
+pub fn shape.cli.internal.chosen_name(m: cli.Matches) -> str { m.spec.command_name(cli.chosen(m, cli.ROOT_CMD)).clone() }
+
+pub fn shape.cli.internal.value<T: cli.Value + shape.Validate>(m: cli.Matches, cmd: cli.CmdId, name: str) -> T fails { cli.Usage } {
+    let read = cli.Value.read<T>(cli.texts(m, cmd, name)) catch {
+        bad => fail cli.invalid(m, cmd, name, bad.text, bad.expected, bad.detail)
+    }
+    shape.Validate.normalize(mut read)
+    if (try shape.Validate.validate(read)) is .Err(bad) {
+        let .Some(issue) = bad.issues.get_view(0) else { fail invalid_input(m, cmd) }
+        let steps = issue.path.split("/")
+        fail shape.cli.internal.usage_of_argument(m, cmd, name, if steps.len() > 1 { steps[1] } else { "" }, issue.message)
+    }
+    read
+}
+
+// `T` can have Blood's own `cli.Command`, which checks no rules.
+pub fn shape.cli.internal.fields<T: cli.Command + shape.Validate + shape.Describe>(
+    m: cli.Matches, cmd: cli.CmdId, sole_field: str, hints: str,
+) -> T fails { cli.Usage } {
+    shape.cli.internal.checked<T>(cli.Command.decode<T>(m, cmd)?, m, cmd, sole_field, hints)?
+}
+
+pub fn shape.cli.internal.done() -> Output { Output {} }
+pub fn shape.cli.internal.text(value: str) -> Output { Output { text: value.clone() } }
+pub fn shape.cli.internal.json<T: std.Json>(value: T) -> Output { Output { text: std.json.encode(value) } }
+
+pub fn shape.cli.internal.failed<E: Message>(error: E) -> Output {
+    Output { text: "error: ${E.message(error)}", code: E.exit_code(error) }
+}
+
+// --- shape.cli.App ---
+
+/// Makes every operation of a service a command. Its `///` comment is the help. A struct becomes
+/// one option for each field, and any other argument is one option. `@cli.Command(..)` on an
+/// argument sets `positional`, `short`, `long`, `value_name`, `help`, `default` or `env`.
+@deriver(
+    derive_app,
+    attr_owner: cli.Command,
+    outputs: ["struct {T}.Cli", "layer {T}.Cli.App"],
+    uses: [
+        Program, Output, cli.Command, cli.Spec, cli.CmdId, cli.ROOT_CMD, cli.sub, cli.Usage,
+        shape.cli.internal.program, shape.cli.internal.Style, shape.cli.internal.no_default, shape.cli.internal.default,
+        shape.cli.internal.add_value, shape.cli.internal.add_fields,
+        shape.cli.internal.chosen, shape.cli.internal.chosen_name, shape.cli.internal.value, shape.cli.internal.fields,
+        shape.cli.internal.done, shape.cli.internal.text, shape.cli.internal.json, shape.cli.internal.failed,
+    ],
+)
+pub trait App {}
+
+priv fn derive_app(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { plan_app(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn refusal(field: str, move reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason }
+}
+
+priv fn plan_app(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let .Service { ops, mounts, doc, .. } = info.shape else { fail refusal("", "@derive(shape.cli.App) requires a service") }
+    if mounts.len() > 0 { fail refusal("", "@derive(shape.cli.App) does not support mounted services") }
+    if ops.len() == 0 { fail refusal("", "a service needs at least one operation to be a command") }
+
+    let b = std.meta.builder(s)
+    let command_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "cli.CmdId")?)
+    let added: Vec<std.meta.Expr> = []
+    let arms: Vec<std.meta.MatchArm> = []
+    let names: Set<str> = Set.new()
+    for op in ops {
+        let name = cli.internal.kebab_name(op.sig.name)
+        if !names.insert(name.clone()) { fail refusal(op.sig.name, "two operations have the command name `$name`") }
+        let hints = check_arguments(s, op)?
+        added.push(add_command(s, mut b, op, command_ty, name)?)
+        let pat = std.meta.str_pat(mut b, name)
+        let body = run_command(s, mut b, op, hints)?
+        arms.push(std.meta.arm(mut b, pat, body))
+    }
+
+    // `let app_spec = program(name, doc); ..; app_spec`
+    let name = std.meta.param(mut b, 0)
+    let about = std.meta.str_lit(mut b, first_paragraph(doc))
+    let root = helper(s, mut b, "program", [], [std.meta.read_arg(name), std.meta.read_arg(about)])?
+    let made = std.meta.local(mut b, "app_spec")
+    let filled = std.meta.block_tail(mut b, added, made)
+    let spec_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "cli.Spec")?)
+    let spec = std.meta.let_expr(mut b, "app_spec", spec_ty, root, filled)
+
+    // `let app_command = chosen(m); match chosen_name(m) { "add-user" => .., _ => done() }`
+    // Blood refuses a command line that names no command, so the last arm never runs.
+    let matches = std.meta.param(mut b, 0)
+    let none = helper(s, mut b, "done", [], [])?
+    let other = std.meta.wild_pat(mut b)
+    arms.push(std.meta.arm(mut b, other, none))
+    let chosen_name = helper(s, mut b, "chosen_name", [], [std.meta.read_arg(matches)])?
+    let picked = std.meta.match_expr(mut b, chosen_name, arms)
+    let chosen = helper(s, mut b, "chosen", [], [std.meta.read_arg(matches)])?
+    let run = std.meta.let_expr(mut b, "app_command", command_ty, chosen, picked)
+
+    let service = std.meta.named_ty(mut b, s.target)
+    std.meta.items(b, [
+        .Struct { name: "${info.name}.Cli", fields: [] },
+        .Layer {
+            name: "${info.name}.Cli.App",
+            params: [],
+            needs: [service],
+            ops: [
+                std.meta.ImplFn { name: "spec", overflow: .Default, body: spec },
+                std.meta.ImplFn { name: "call", overflow: .Default, body: run },
+            ],
+            target: .Some(std.meta.declared_use(s, "shape.cli.Program")?),
+        },
+    ])
+}
+
+priv fn move_arg(value: std.meta.Expr) -> std.meta.CallArg { std.meta.CallArg { convention: .Move, value } }
+
+priv fn call(
+    s: std.meta.Schema, mut b: std.meta.Builder, path: str, move types: Vec<std.meta.Ty>, move args: Vec<std.meta.CallArg>,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    std.meta.push_expr(mut b, .Call { callee: std.meta.declared_use(s, path)?, type_args: types, has_member: false, member: "", args })
+}
+
+priv fn helper(
+    s: std.meta.Schema, mut b: std.meta.Builder, name: str, move types: Vec<std.meta.Ty>, move args: Vec<std.meta.CallArg>,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    call(s, mut b, "shape.cli.internal.$name", types, args)?
+}
+
+// A `///` comment up to its first empty line, as in Blood's own help.
+priv fn first_paragraph(doc: str) -> str {
+    let end = doc.find("\n\n") ?? doc.len()
+    doc[0..end].trim().clone()
+}
+
+// `let app_command = cli.sub(mut app_spec, cli.ROOT_CMD, "add-user", doc); add_..(mut app_spec, app_command, ..); ..`
+priv fn add_command(
+    s: std.meta.Schema, mut b: std.meta.Builder, op: std.meta.OpSig, command_ty: std.meta.Ty, spelling: str,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let spec = std.meta.inout_arg(std.meta.local(mut b, "app_spec"))
+    let command = std.meta.read_arg(std.meta.local(mut b, "app_command"))
+    let steps: Vec<std.meta.Expr> = []
+    for param in op.sig.params {
+        if is_record(s, param) {
+            steps.push(helper(s, mut b, "add_fields", [param.ty], [spec, command])?)
+            continue
+        }
+        let name = std.meta.str_lit(mut b, param.name)
+        let style = style_of(s, mut b, param)?
+        steps.push(helper(s, mut b, "add_value", [param.ty], [spec, command, std.meta.read_arg(name), move_arg(style)])?)
+    }
+    steps.push(std.meta.unit(mut b))
+    let rest = std.meta.block_stmts(mut b, steps)
+    let root = std.meta.push_expr(mut b, .Def { target: std.meta.declared_use(s, "cli.ROOT_CMD")? })
+    let name = std.meta.str_lit(mut b, spelling)
+    let about = std.meta.str_lit(mut b, first_paragraph(op.doc))
+    let added = call(s, mut b, "cli.sub", [], [spec, std.meta.read_arg(root), move_arg(name), move_arg(about)])?
+    std.meta.let_expr(mut b, "app_command", command_ty, added, rest)
+}
+
+priv fn style_of(s: std.meta.Schema, mut b: std.meta.Builder, param: std.meta.ParamSig) -> std.meta.Expr fails { std.meta.Refused } {
+    let fields: Vec<std.meta.FieldInit> = []
+    fields.push(std.meta.FieldInit { name: "positional", value: std.meta.bool_lit(mut b, std.meta.attr_bool(param.attrs, "positional")?) })
+    for key in ["short", "long", "value_name", "env", "help"] {
+        fields.push(std.meta.FieldInit { name: key.clone(), value: std.meta.str_lit(mut b, std.meta.attr_str(param.attrs, key, "")?) })
+    }
+    let default = if std.meta.has_attr(param.attrs, "default")? {
+        let text = std.meta.str_lit(mut b, std.meta.attr_str(param.attrs, "default", "")?)
+        helper(s, mut b, "default", [], [std.meta.read_arg(text)])?
+    } else {
+        helper(s, mut b, "no_default", [], [])?
+    }
+    fields.push(std.meta.FieldInit { name: "default", value: default })
+    std.meta.push_expr(mut b, .StructInit { ty: std.meta.declared_use(s, "shape.cli.internal.Style")?, type_args: [], fields })
+}
+
+// `let app_0 = value<A>(m, app_command, "a")?; ..; try { answer(T.op(app_0, ..)?) } catch { .. }`
+priv fn run_command(s: std.meta.Schema, mut b: std.meta.Builder, op: std.meta.OpSig, hints: str) -> std.meta.Expr fails { std.meta.Refused } {
+    let params = op.sig.params
+    let args = [std.meta.CallArg { convention: params[i].convention, value: std.meta.local(mut b, "app_$i") } for i in 0..params.len()]
+    let result = std.meta.push_expr(mut b, .Call { callee: s.target, type_args: [], has_member: true, member: op.sig.name.clone(), args })
+    if op.sig.fails.len() > 0 { result = std.meta.push_expr(mut b, .Propagate { value: result }) }
+    let answered = answer(s, mut b, op.sig.return_type, result)?
+    let failed = std.meta.declared_use(s, "shape.cli.internal.failed")?
+    let body = shape.internal.catch_errors(s, mut b, op.sig.name, answered, op.sig.fails, failed)?
+
+    let matches = std.meta.read_arg(std.meta.param(mut b, 0))
+    let command = std.meta.read_arg(std.meta.local(mut b, "app_command"))
+    // From the last argument to the first, because each `let` holds the code after it.
+    for back in 0..params.len() {
+        let i = params.len() - 1 - back
+        let read = read_parameter(s, mut b, params[i], matches, command, hints)?
+        let value = std.meta.push_expr(mut b, .Propagate { value: read })
+        body = std.meta.let_expr(mut b, "app_$i", params[i].ty, value, body)
+    }
+    body
+}
+
+priv fn read_parameter(
+    s: std.meta.Schema, mut b: std.meta.Builder, param: std.meta.ParamSig, matches: std.meta.CallArg, command: std.meta.CallArg, hints: str,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    if !is_record(s, param) {
+        let name = std.meta.str_lit(mut b, param.name)
+        return helper(s, mut b, "value", [param.ty], [matches, command, std.meta.read_arg(name)])?
+    }
+    // Args emits the App marker on structs whose decoder already validates the result.
+    if std.meta.has_impl(s, param.ty) {
+        return std.meta.trait_call_typed(mut b, std.meta.declared_use(s, "cli.Command")?, "decode", [param.ty], [matches, command])
+    }
+    let .Named { def, .. } = std.meta.ty_node(s, param.ty) else { fail refusal(param.name, "expected a struct") }
+    let single = single_field(s, def)
+    let field = std.meta.read_arg(std.meta.str_lit(mut b, single))
+    let flags = std.meta.read_arg(std.meta.str_lit(mut b, hints))
+    helper(s, mut b, "fields", [param.ty], [matches, command, field, flags])?
+}
+
+// Turns what the operation returns into what the program prints.
+priv fn answer(
+    s: std.meta.Schema, mut b: std.meta.Builder, ty: std.meta.Ty, result: std.meta.Expr,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    match std.meta.ty_node(s, ty) {
+        .Unit => {
+            let done = helper(s, mut b, "done", [], [])?
+            std.meta.block_tail(mut b, [result], done)
+        }
+        .Str => helper(s, mut b, "text", [], [std.meta.read_arg(result)])?,
+        .Named { def, .. } => if std.meta.def_info(s, def).path == "shape.cli.Output" { result } else { helper(s, mut b, "json", [ty], [std.meta.read_arg(result)])? },
+        _ => helper(s, mut b, "json", [ty], [std.meta.read_arg(result)])?,
+    }
+}
