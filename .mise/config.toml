@@ -1,0 +1,74 @@
+# Shared tasks from the template. Put project-specific tasks in mise.toml.
+[tasks]
+check = "blood check --all-errors"
+lint = "blood lint ."
+bandage = ["bandage", "bandage complexity --fail-on warn"]
+test = "blood test"
+
+[tasks.layout]
+description = "Catch packages outside pkg/ that Blood would skip"
+run = '''
+set -eu
+if [ -f workspace.blood ]; then
+    git ls-files --cached --others --exclude-standard -- 'package.blood' '*/package.blood' ':!pkg/*/package.blood' |
+    while IFS= read -r file; do
+        if [ -f "$file" ]; then echo "$file is outside pkg/" >&2; exit 1; fi
+    done
+fi
+'''
+
+[tasks.gate]
+description = "Everything that must pass before a change is done. CI runs this too"
+run = [{ task = "layout" }, { task = "check" }, { task = "lint" }, { task = "bandage" }, { task = "test" }]
+
+[tasks.pre-commit]
+description = "Fast checks before each commit. The gate does more"
+run = [{ task = "check" }, { task = "lint" }, { task = "bandage" }]
+
+[tasks.setup]
+description = "Download dependencies and the latest official Blood skill, and install the pre-commit hook"
+run = '''
+set -eu
+blood pkg fetch
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+git clone -q --depth 1 --filter=blob:none --sparse -b dev https://github.com/anomalyco/blood.git "$tmp/blood"
+git -C "$tmp/blood" sparse-checkout set skills/blood
+test -f "$tmp/blood/skills/blood/SKILL.md"
+rm -rf .agents/skills/blood
+cp -R "$tmp/blood/skills/blood" .agents/skills/blood
+
+# Leave an existing hook or a custom hooks folder alone.
+if hook=$(git rev-parse --git-path hooks/pre-commit) && [ ! -e "$hook" ] && ! git config core.hooksPath >/dev/null; then
+    mkdir -p "$(dirname "$hook")"
+    printf '#!/bin/sh\nexec "%s" run pre-commit\n' "$(command -v mise)" >"$hook"
+    chmod +x "$hook"
+fi
+'''
+
+[tasks.clean]
+description = "Delete this project's build files and saved results. The next build is slower"
+run = '''
+set -eu
+blood daemon stop >/dev/null 2>&1 || true
+cache=${BLOOD_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/blood}
+for origin in "$cache"/v1/ws/*/origin; do
+    if grep -qsF "\"physical_path\":\"$(pwd -P)\"" "$origin"; then rm -rf "$(dirname "$origin")"; fi
+done
+rm -rf dist .blood
+'''
+
+[tasks.clean-cache]
+description = "Shrink the cache all Blood projects share, and drop leftovers of deleted projects"
+run = '''
+set -eu
+cache=${BLOOD_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/blood}
+for origin in "$cache"/v1/ws/*/origin; do
+    project=$(sed -n 's/.*"physical_path":"\([^"\\]*\)".*/\1/p' "$origin" 2>/dev/null || true)
+    if [ -n "$project" ] && [ ! -e "$project" ]; then
+        echo "Removing the cache of $project"
+        rm -rf "$(dirname "$origin")"
+    fi
+done
+blood cache prune --max-gb 5
+'''
