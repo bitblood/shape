@@ -1,4 +1,4 @@
-# List libraries with consumers outside this workspace by manifest name.
+# List libraries with consumers outside this repository by manifest name.
 # Add new public packages here when publishing additional libraries.
 public_packages = ["shape", "shape.http", "shape.mcp"]
 
