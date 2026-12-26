@@ -164,10 +164,20 @@ pub fn shape.mcp.internal.unknown(name: str) -> mcp.Tool.Result { mcp.Tool.Resul
 
 /// MCP takes only objects as structured content. Anything else is sent as JSON text.
 pub fn shape.mcp.internal.json<T: std.Json>(value: T) -> mcp.Tool.Result {
-    match (try mcp.Tool.Result.structured(value)) {
-        .Ok(result) => result,
-        .Err(_) => mcp.Tool.Result.text(std.json.encode(value)),
+    json_result(std.json.encode(value))
+}
+
+priv fn json_result(move raw: str) -> mcp.Tool.Result {
+    // Only an object needs MCP's validation and compaction. A custom writer
+    // may include leading whitespace, or emit an invalid object.
+    let at = std.json.skip_ws(raw, 0)
+    if at < raw.len() && raw.byte(at) == '{' {
+        if (try mcp.JsonObject.parse(raw)) is .Ok(obj) {
+            let text = if obj.as_str() == raw { raw } else { obj.as_str().to_owned() }
+            return mcp.Tool.Result { content: [.Text(text)], structured: .Some(obj) }
+        }
     }
+    mcp.Tool.Result.text(move raw)
 }
 
 // --- shape.mcp.Tools ---

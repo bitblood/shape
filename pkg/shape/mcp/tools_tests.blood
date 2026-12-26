@@ -263,3 +263,42 @@ test "a tool can fail with any error that has a message" {
         assert text_of(shape.mcp.App.call("plain", "{}")) == "The user is locked"
     }
 }
+
+@derive(std.Json)
+@std.Json(transparent)
+pub struct Raw {
+    @std.Json(raw)
+    pub value: str
+}
+
+@derive(shape.mcp.Tools)
+pub service Numbers {
+    fn sample() -> Vec<u64>
+    fn object() -> Raw
+}
+
+pub layer Sequence: Numbers {
+    fn sample() -> Vec<u64> { [i for i in 0..128] }
+    fn object() -> Raw { Raw { value: r#"   { "one" : 1.0, "two" : 2 }  "# } }
+}
+
+// A long list needs a single JSON encoding for the text block.
+@budget(max_heap_allocs: 8)
+priv fn sample_numbers() -> mcp.Tool.Result {
+    provide { Sequence, Numbers.Mcp.App } { shape.mcp.App.call("sample", "{}") }
+}
+
+test "a tool returning a list only encodes the text result" {
+    let result = sample_numbers()
+    assert !result.is_error() && result.structured.is_none()
+    assert text_of(result) == std.json.encode([i for i in 0..128])
+}
+
+test "an object with whitespace still has compact text and structured content" {
+    provide { Sequence, Numbers.Mcp.App } {
+        let result = shape.mcp.App.call("object", "{}")
+        let .Some(obj) = result.structured else { assert(false); return }
+        assert obj.as_str() == r#"{"one":1.0,"two":2}"#
+        assert text_of(result) == obj.as_str()
+    }
+}
