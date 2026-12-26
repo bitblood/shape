@@ -8,7 +8,7 @@
 # Add project tasks here. Shared defaults live in .mise/config.toml.
 
 [tasks.test-install]
-description = "Check core and CLI permissions as a Git consumer of the current commit"
+description = "Check core, CLI, config, JSON-RPC and gRPC as a Git consumer of the current commit"
 run = '''
 set -eu
 source_url="file://$(git rev-parse --show-toplevel)"
@@ -23,4 +23,79 @@ blood check --all-errors
 # The CLI resolves its sibling shape package from the same local repository.
 BLOOD_PKG_ALLOW_LOCAL=1 blood pkg add "$source_url" --rev "$rev" --name shape.cli --path pkg/shape/cli --caps Env,Stdio
 blood check --all-errors
+
+# Check adapters separately from the CLI so its grants cannot mask missing permissions.
+cd "$scratch"
+blood new --lib adapters
+cd adapters
+cat > package.blood <<'MANIFEST'
+Package {
+    name: "adapters"
+    caps: [.Env, .Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    grants: [
+        Grant { via: ["grpc", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["grpc", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["grpc", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["grpc", "http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+MANIFEST
+export BLOOD_PKG_ALLOW_LOCAL=1
+grpc_caps=Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add grpc --caps "$grpc_caps"
+blood pkg add proto
+blood pkg add config --caps Env,Fs
+blood pkg add "$source_url" --rev "$rev" --name shape --path pkg/shape
+blood pkg add "$source_url" --rev "$rev" --name shape.config --path pkg/shape/config --caps Env,Fs
+blood pkg add "$source_url" --rev "$rev" --name shape.jsonrpc --path pkg/shape/jsonrpc
+blood pkg add "$source_url" --rev "$rev" --name shape.grpc --path pkg/shape/grpc --caps "$grpc_caps"
+cat > lib_tests.blood <<'TESTS'
+namespace adapters
+
+@derive(Copy, shape.config.Model, shape.Schema)
+pub struct Settings {
+    @config.Config(key: "broker.port", env: "PORT")
+    @shape.Schema(rename: "listenPort")
+    @shape.Number(min: 1024)
+    pub port: u16
+}
+
+test "installed config tracks aliases" {
+    let snap = config.Snapshot.from_pairs([("broker.port", "8080"), ("PORT", "80")], "app")
+    let .Err(shape.config.Error.Validation { issues, .. }) = try shape.config.decode<Settings>(snap)
+        else { assert false; return }
+    assert issues[0].issue.path == "/listenPort"
+    assert issues[0].origin == .Some(config.Origin.inline("app", "PORT"))
+}
+
+@derive(shape.jsonrpc.Methods)
+pub service Math {
+    fn add(a: i64, b: i64) -> i64
+}
+
+pub layer Live: Math {
+    fn add(a: i64, b: i64) -> i64 { a + b }
+}
+
+test "installed JSON-RPC dispatches named arguments" {
+    provide { Live, Math.JsonRpc.App } {
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"add","params":{"a":2,"b":3}}"#
+        let .Some(reply) = shape.jsonrpc.handle_str(request) else { assert false; return }
+        assert std.json.Cursor.new(reply).field("result")?.as_u64()? == 5
+    }
+}
+
+test "installed gRPC validates unary requests and preserves trailer details" {
+    let good = shape.grpc.handle_unary(Settings { port: 8080 }) { move req => req.port }?
+    assert good == 8080
+    let bad = try shape.grpc.handle_unary(Settings { port: 80 }) { move req => req.port }
+    let .Err(status) = bad else { assert false; return }
+    let fields = grpc.response_trailers(status, grpc.Metadata.new())
+    let received = grpc.parse_trailers(fields)?.status_or_fallback(200)
+    assert received.code is .InvalidArgument
+    assert shape.grpc.issues_from_status(received)[0].path == "/listenPort"
+}
+TESTS
+blood check --all-errors
+blood test -k installed
 '''
