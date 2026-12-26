@@ -346,3 +346,30 @@ test "OpenAPI shows field descriptions and examples of bodies and queries" {
     assert limit.get("description")?.as_str() == .Some("How many results to return.")
     assert std.json.encode(limit.get("examples")?) == "[10,50]"
 }
+
+// Keep per-path bookkeeping small even with many different routes.
+@budget(max_heap_allocs: 3000)
+priv fn many_paths(contract: http.ApiContract, routes: Vec<shape.http.internal.RouteInputs>) -> std.json.Value fails { shape.Error } {
+    shape.http.internal.render(contract, routes)?
+}
+
+test "OpenAPI groups nonadjacent methods in declaration order across many paths" {
+    let contract = http.ApiContract { name: "Users", endpoints: [] }
+    let routes: Vec<shape.http.internal.RouteInputs> = []
+    for i in 0..256 {
+        contract.endpoints.push(http.EndpointContract { operation: "op$i", method: .Get, path: "/users/$i" })
+        routes.push(shape.http.internal.RouteInputs { operation: "op$i", id: "op$i" })
+    }
+    contract.endpoints.push(http.EndpointContract { operation: "add", method: .Post, path: "/users/0" })
+    routes.push(shape.http.internal.RouteInputs { operation: "add", id: "add" })
+    let doc = many_paths(contract, routes)?
+    let .Some(paths) = doc.get_view("paths") else { assert(false); return }
+    let .Object { keys, values } = paths else { assert(false); return }
+    assert keys.len() == 256 && keys[0] == "/users/0" && keys[255] == "/users/255"
+    let .Object { keys: methods, .. } = values[0] else { assert(false); return }
+    assert methods.len() == 2 && methods[0] == "get" && methods[1] == "post"
+    assert values[0].get("post")?.get("operationId")?.as_str() == .Some("add")
+    contract.endpoints[256].method = .Get
+    let .Err(err) = (try many_paths(contract, routes)) else { assert(false); return }
+    assert err.issues[0].message == "/users/0: duplicate HTTP method"
+}

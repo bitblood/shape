@@ -323,7 +323,7 @@ priv fn check_routes(contract: http.ApiContract, routes: Vec<RouteInputs>) fails
     if routes.len() != contract.endpoints.len() {
         fail input_error(contract.name, "the contract and the inputs describe different routes")
     }
-    let ids: Set<str> = Set.new()
+    let ids: Set<str> = Set.with_capacity(routes.len())
     for i in 0..routes.len() {
         let ep = contract.endpoints[i]
         if routes[i].operation != ep.operation {
@@ -349,22 +349,25 @@ pub fn render(contract: http.ApiContract, routes: Vec<RouteInputs>) -> std.json.
     check_routes(contract, routes)?
     let components = Components { schemas: std.json.object() }
     let paths = std.json.object()
-    let done: Set<str> = Set.new()
-    let validated = false
+    // Map iterates in insertion order. Group once, preserving the order of paths
+    // and the order of methods within each path, including nonadjacent routes.
+    let by_path: Map<str, Vec<u64>> = Map.with_capacity(routes.len())
     for i in 0..routes.len() {
-        let path = contract.endpoints[i].path
-        if !done.insert(path.clone()) { continue }
-        // Every method of this path, in the order of declaration.
+        let group = by_path.ensure_str(contract.endpoints[i].path, [])
+        by_path.push_at(group, i)
+    }
+    let validated = false
+    for group in by_path.values_view() {
+        let path = contract.endpoints[group[0]].path
         let methods = std.json.object()
-        let names: Set<str> = Set.new()
-        for j in i..routes.len() {
+        for j in group {
             let ep = contract.endpoints[j]
-            if ep.path != path { continue }
             let route = routes[j]
             if !route.inputs.is_empty() || route.inherited.any(|input| input.validated) { validated = true }
             let name = std.text.lower(http.method_name(ep.method))
-            if !names.insert(name.clone()) {
-                fail input_error(path, "duplicate HTTP method")
+            // A path has at most one entry per supported HTTP method.
+            for k in 0..methods.keys.len() {
+                if methods.keys[k] == name { fail input_error(path, "duplicate HTTP method") }
             }
             put(mut methods, name, api_operation(ep, route, mut components)?)
         }
