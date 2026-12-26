@@ -1,0 +1,189 @@
+namespace shape.config
+
+// --- Secret ---
+
+/// Secret configuration string backed by `std.Redacted<str>`.
+///
+/// Implements `config.Value`, `shape.Validate`, `shape.Describe`, `std.Json`, `Eq`, and `Show`
+/// so structs deriving both `shape.config.Model` and `shape.Schema` can hold secret fields.
+/// `Show` always writes `"<REDACTED>"`, and `std.Json` encodes `"<REDACTED>"` so serializing
+/// a config struct never leaks the secret.
+pub struct Secret {
+    priv inner: std.Redacted<str>
+}
+
+/// Wraps a raw string as a `Secret`.
+pub fn Secret.new(move value: str) -> Secret {
+    Secret { inner: std.Redacted.new(move value) }
+}
+
+/// Wraps an existing `std.Redacted<str>` as a `Secret`.
+pub fn Secret.from_redacted(move value: std.Redacted<str>) -> Secret {
+    Secret { inner: move value }
+}
+
+/// Borrows the underlying secret string explicitly.
+pub fn Secret.expose(s: Secret) -> view str from { s } {
+    std.Redacted.expose(s.inner)
+}
+
+/// Consumes `s` and returns its underlying `std.Redacted<str>`.
+pub fn Secret.into_redacted(move s: Secret) -> std.Redacted<str> {
+    move s.inner
+}
+
+/// Whether the underlying secret string is empty.
+pub fn Secret.is_empty(s: Secret) -> bool {
+    std.Redacted.expose(s.inner).len() == 0
+}
+
+/// Byte length of the underlying secret string.
+pub fn Secret.len(s: Secret) -> u64 {
+    std.Redacted.expose(s.inner).len()
+}
+
+impl std.Eq for Secret {
+    fn eq(a: Secret, b: Secret) -> bool {
+        std.Redacted.eq_str(a.inner, std.Redacted.expose(b.inner))
+    }
+}
+
+impl std.Show for Secret {
+    fn show(_x: Secret, mut s: str) {
+        s.push("<REDACTED>")
+    }
+}
+
+impl config.Value for Secret {
+    fn from_config(raw: str, _key: str, _origin: config.Origin) -> Secret fails { config.Error } {
+        Secret.new(raw.clone())
+    }
+}
+
+impl shape.Validate for Secret {
+    fn validate_into(_x: Secret, mut _ctx: shape.Context) {}
+}
+
+impl shape.Describe for Secret {
+    fn describe_ref(mut _g: shape.GraphBuilder) -> shape.TypeRef { .Str }
+}
+
+impl std.Json for Secret {
+    fn to_json(_x: Secret, mut out: [u8], mut at: u64) {
+        std.Json.to_json("<REDACTED>", mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Secret fails { std.json.Bad } {
+        Secret.new(std.Json.from_json<str>(bytes, mut at)?)
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Secret fails { std.json.Bad } {
+        Secret.new(std.Json.from_json_at<str>(bytes, mut at, depth)?)
+    }
+    fn absent() -> Secret fails { std.json.Bad } {
+        Secret.new(std.Json.absent<str>()?)
+    }
+}
+
+// --- Text<T> ---
+
+priv fn redacted_invalid_value(key: str, expected: str, origin: config.Origin) -> config.Error {
+    let err = config.Error.new()
+    err.push(config.Issue.invalid_value(key, expected, "", .Some(origin.clone()), true))
+    err
+}
+
+/// Decodes a raw configuration string into any string-backed `std.Json` type `T` (such as
+/// `shape.Url`, `shape.Email`, `shape.Hostname`, `shape.Ipv4`, `shape.Uuid`, `shape.Duration`,
+/// or a string-backed enum), then delegates `shape.Validate` and `shape.Describe` to `T`.
+@derive(Copy, Eq, Show)
+pub struct Text<T> {
+    pub value: T
+}
+
+impl<T: std.Json> std.Json for Text<T> {
+    fn to_json(x: Text<T>, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.value, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Text<T> fails { std.json.Bad } {
+        Text { value: std.Json.from_json<T>(bytes, mut at)? }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Text<T> fails { std.json.Bad } {
+        Text { value: std.Json.from_json_at<T>(bytes, mut at, depth)? }
+    }
+    fn absent() -> Text<T> fails { std.json.Bad } {
+        Text { value: std.Json.absent<T>()? }
+    }
+}
+
+impl<T: std.Json> config.Value for Text<T> {
+    fn from_config(raw: str, key: str, origin: config.Origin) -> Text<T> fails { config.Error } {
+        let quoted = std.json.encode(raw)
+        let decoded = std.json.decode<T>(quoted) catch {
+            _ => fail redacted_invalid_value(key, "valid text value", origin)
+        }
+        Text { value: move decoded }
+    }
+}
+
+impl<T: shape.Validate> shape.Validate for Text<T> {
+    fn validate_into(x: Text<T>, mut ctx: shape.Context) {
+        shape.Validate.validate_into(x.value, mut ctx)
+    }
+    fn normalize(mut x: Text<T>) {
+        shape.Validate.normalize(mut x.value)
+    }
+}
+
+impl<T: shape.Describe> shape.Describe for Text<T> {
+    fn describe_ref(mut g: shape.GraphBuilder) -> shape.TypeRef {
+        shape.Describe.describe_ref<T>(mut g)
+    }
+}
+
+// --- Json<T> ---
+
+/// Decodes a raw configuration string as JSON into any `std.Json` type `T` (such as `Vec<str>`,
+/// `Map<str, str>`, `f64`, or a nested `@derive(shape.Schema)` struct), then delegates
+/// `shape.Validate` and `shape.Describe` to `T`.
+@derive(Copy, Eq, Show)
+pub struct Json<T> {
+    pub value: T
+}
+
+impl<T: std.Json> std.Json for Json<T> {
+    fn to_json(x: Json<T>, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.value, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Json<T> fails { std.json.Bad } {
+        Json { value: std.Json.from_json<T>(bytes, mut at)? }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Json<T> fails { std.json.Bad } {
+        Json { value: std.Json.from_json_at<T>(bytes, mut at, depth)? }
+    }
+    fn absent() -> Json<T> fails { std.json.Bad } {
+        Json { value: std.Json.absent<T>()? }
+    }
+}
+
+impl<T: std.Json> config.Value for Json<T> {
+    fn from_config(raw: str, key: str, origin: config.Origin) -> Json<T> fails { config.Error } {
+        let decoded = std.json.decode<T>(raw) catch {
+            _ => fail redacted_invalid_value(key, "valid JSON value", origin)
+        }
+        Json { value: move decoded }
+    }
+}
+
+impl<T: shape.Validate> shape.Validate for Json<T> {
+    fn validate_into(x: Json<T>, mut ctx: shape.Context) {
+        shape.Validate.validate_into(x.value, mut ctx)
+    }
+    fn normalize(mut x: Json<T>) {
+        shape.Validate.normalize(mut x.value)
+    }
+}
+
+impl<T: shape.Describe> shape.Describe for Json<T> {
+    fn describe_ref(mut g: shape.GraphBuilder) -> shape.TypeRef {
+        shape.Describe.describe_ref<T>(mut g)
+    }
+}

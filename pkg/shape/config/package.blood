@@ -1,0 +1,9 @@
+Package {
+    name: "shape.config"
+    version: "0.2.0"
+    caps: [.Env, .Fs]
+    deps: [
+        Dep { name: "shape" }
+        Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }
+    ]
+}

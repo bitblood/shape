@@ -1,0 +1,148 @@
+namespace shape.config
+
+/// One semantic validation failure from `shape`, paired with the winning `config.Origin`
+/// of the snapshot entry that supplied the field when known.
+@derive(Eq)
+pub struct ValidationIssue {
+    pub issue: shape.Issue
+    pub origin: Option<config.Origin> = .None
+}
+
+/// Failure returned by `shape.config.load`, `shape.config.load_with`, `shape.config.decode`,
+/// and `shape.config.decode_with`.
+///
+/// - `Config`: a source I/O, syntax, missing-key, or type-decoding error from `config`.
+/// - `Validation`: one or more semantic validation failures from `shape`, each enriched with
+///   its `config.Origin` when the field came from the `config.Snapshot`.
+///
+/// Neither variant stores raw values; `Show` never exposes secrets.
+@derive(Eq)
+pub enum Error {
+    Config { error: config.Error }
+    Validation { issues: Vec<ValidationIssue>, truncated: bool }
+}
+
+/// Whether `err` originated in `config` (source I/O, syntax, missing key, or type decode).
+pub fn Error.is_config(err: Error) -> bool {
+    err is .Config { .. }
+}
+
+/// Whether `err` originated in `shape` semantic validation.
+pub fn Error.is_validation(err: Error) -> bool {
+    err is .Validation { .. }
+}
+
+/// Number of issues recorded in `err`.
+pub fn Error.len(err: Error) -> u64 {
+    match err {
+        .Config { error } => error.len(),
+        .Validation { issues, .. } => issues.len(),
+    }
+}
+
+/// Extracts the underlying `shape.Error` when `err` is `Error.Validation`, or `None` for
+/// `Error.Config`.
+pub fn Error.to_shape_error(err: Error) -> Option<shape.Error> {
+    match err {
+        .Config { .. } => .None,
+        .Validation { issues, truncated } => {
+            let plain = [vi.issue.clone() for vi in issues]
+            .Some(shape.Error { issues: plain, truncated })
+        }
+    }
+}
+
+priv fn validation_issue_show(vi: ValidationIssue, mut s: str) {
+    if vi.issue.path.len() > 0 {
+        s.push(vi.issue.path)
+        s.push(": ")
+    }
+    s.push(vi.issue.message)
+    if vi.origin is .Some(orig) {
+        s.push(" (from ")
+        std.Show.show(orig, mut s)
+        s.push(")")
+    }
+}
+
+impl std.Show for ValidationIssue {
+    fn show(x: ValidationIssue, mut s: str) {
+        validation_issue_show(x, mut s)
+    }
+}
+
+impl std.Show for Error {
+    fn show(x: Error, mut s: str) {
+        match x {
+            .Config { error } => std.Show.show(error, mut s),
+            .Validation { issues, truncated } => {
+                let n = issues.len()
+                s.push("validation error (")
+                s.push_u64(n)
+                if n == 1 { s.push(" issue") } else { s.push(" issues") }
+                if truncated { s.push(", truncated") }
+                s.push(")")
+                if n == 0 { return }
+                s.push(":")
+                for i in 0..n {
+                    s.push("\n  ")
+                    s.push_u64(i + 1)
+                    s.push(". ")
+                    validation_issue_show(issues[i], mut s)
+                }
+            }
+        }
+    }
+}
+
+// --- Origin resolution from RFC 6901 pointers ---
+
+priv fn unescape_segment(path: str, start: u64, end: u64) -> str {
+    let out = ""
+    let chunk = start
+    let i = start
+    while i < end {
+        if path.byte(i) == 0x7e && i + 1 < end {
+            let next = path.byte(i + 1)
+            if next == 0x31 || next == 0x30 {
+                if i > chunk { out.push(path[chunk..i]) }
+                out.push(if next == 0x31 { "/" } else { "~" })
+                i += 2
+                chunk = i
+                continue
+            }
+        }
+        i += 1
+    }
+    if end > chunk { out.push(path[chunk..end]) }
+    out
+}
+
+// config.Config reads one snapshot entry per field, including JSON arrays and records.
+// A nested pointer describes a value inside that entry, never another dotted key.
+priv fn issue_field(issue: shape.Issue) -> Option<str> {
+    if !issue.path.starts_with("/") { return issue.field.clone() }
+    let end = issue.path.find_from("/", 1) ?? issue.path.len()
+    .Some(unescape_segment(issue.path, 1, end))
+}
+
+priv fn declared_name(wire: str, names: [(str, str)]) -> str {
+    for pair in names {
+        let (key, name) = pair
+        if key == wire { return name.clone() }
+    }
+    wire.clone()
+}
+
+priv fn validation_error<T: Origins + FieldNames>(snap: config.Snapshot, move err: shape.Error) -> Error {
+    let names = FieldNames.renamed_fields<T>()
+    let enriched: Vec<ValidationIssue> = []
+    for issue in move err.issues {
+        let origin: Option<config.Origin> = match issue_field(issue) {
+            .Some(field) => Origins.origin<T>(snap, declared_name(field, names)),
+            .None => .None,
+        }
+        enriched.push(ValidationIssue { issue, origin })
+    }
+    .Validation { issues: enriched, truncated: err.truncated }
+}

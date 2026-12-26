@@ -1,0 +1,554 @@
+namespace shape.config
+
+// --- Test models ---
+
+@derive(Eq, Show, shape.config.Model, shape.Schema)
+priv struct ServiceConfig {
+    @shape.Str(min_len: 1, max_len: 64, trim: true, to_lower: true)
+    pub host: str = "127.0.0.1"
+
+    @shape.Number(min: 1024, max: 65535)
+    pub port: u16 = 8080
+
+    pub debug: bool = false
+
+    pub endpoint: Text<shape.Url>
+
+    pub admin_email: Option<Text<shape.Email>>
+
+    pub api_key: Secret
+}
+
+@derive(Copy, Eq, Show, shape.config.Model, shape.Schema)
+@shape.Schema(check: check_range, message: "min_workers must not exceed max_workers")
+priv struct WorkerConfig {
+    @shape.Number(min: 1, max: 1024)
+    pub min_workers: u64 = 1
+
+    @shape.Number(min: 1, max: 1024)
+    pub max_workers: u64 = 8
+}
+
+priv fn check_range(c: WorkerConfig) -> bool {
+    c.min_workers <= c.max_workers
+}
+
+@derive(Eq, Show, shape.config.Model, shape.Schema)
+priv struct NestedListConfig {
+    pub endpoints: Json<Vec<shape.Url>>
+}
+
+@derive(Copy, Eq, Show, shape.config.Model, shape.Schema)
+priv struct BadDefaultConfig {
+    @shape.Number(min: 1024, max: 65535)
+    pub port: u16 = 80
+}
+
+@derive(shape.config.Model)
+priv struct RedactedManualConfig {
+    pub port: u16 = 8080
+    pub token: std.Redacted<str>
+}
+
+impl shape.Validate for RedactedManualConfig {
+    fn validate_into(x: RedactedManualConfig, mut ctx: shape.Context) {
+        if x.port < 1024 {
+            if ctx.push_key("port") {
+                ctx.record(.Min, "Must be greater than or equal to 1024")
+                ctx.pop_segment()
+            }
+        }
+        if std.Redacted.expose(x.token).len() < 16 {
+            if ctx.push_key("token") {
+                ctx.record(.MinLen, "Must contain at least 16 characters")
+                ctx.pop_segment()
+            }
+        }
+    }
+}
+
+@derive(Eq, Show, shape.config.Model, shape.Schema)
+@shape.Schema(check: check_secret_len, message: "api_key must be at least 16 bytes")
+priv struct SecretCheckedConfig {
+    pub api_key: Secret
+}
+
+priv fn check_secret_len(c: SecretCheckedConfig) -> bool {
+    c.api_key.len() >= 16
+}
+
+priv fn assert_eq<T: std.Eq>(a: T, b: T) needs { std.test.Asserts } {
+    assert(a == b)
+}
+
+priv fn show_str<T: std.Show>(x: T) -> str {
+    let out = ""
+    std.Show.show(x, mut out)
+    out
+}
+
+// --- Tests ---
+
+test "layered load merges defaults, TOML, dotenv, env, and overrides and normalizes" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.write_text(
+            "/app.toml",
+            "host = \"  API.Example.COM  \"\nport = 3000\ndebug = true\nendpoint = \"https://toml.example.com\"\n"
+        )?
+        std.sys.write_text(
+            "/.env",
+            "port=4000\nadmin_email=ops@example.com\napi_key=from-dotenv-secret\n"
+        )?
+        std.sys.Env.Test.set("APP_port", "5000")
+        std.sys.Env.Test.set("APP_api_key", "super-secret-env-token")
+
+        let loader = config.Loader.new()
+            .with_defaults([
+                ("host", "default.local"),
+                ("port", "2000"),
+                ("endpoint", "https://default.example.com"),
+            ])
+            .with_toml_file("/app.toml")
+            .with_dotenv_file("/.env")
+            .with_env_prefixed("APP_", ["port", "api_key"])
+            .with_override_pairs([("endpoint", "https://override.example.com")])
+
+        let cfg = load<ServiceConfig>(move loader)?
+        assert_eq(cfg.host, "api.example.com")
+        assert_eq(cfg.port, 5000u16)
+        assert_eq(cfg.debug, true)
+        assert_eq(cfg.endpoint.value.value, "https://override.example.com")
+        assert_eq(cfg.admin_email, .Some(Text { value: shape.Email { value: "ops@example.com" } }))
+        assert_eq(cfg.api_key.expose(), "super-secret-env-token")
+    }
+}
+
+test "decode validates valid snapshot and applies normalization" {
+    let snap = config.Snapshot.from_pairs([
+        ("host", "  LOCALHOST  "),
+        ("port", "8443"),
+        ("endpoint", "https://service.internal/v1"),
+        ("api_key", "key-value-123456"),
+    ], "unit")
+
+    let cfg = decode<ServiceConfig>(snap)?
+    assert_eq(cfg.host, "localhost")
+    assert_eq(cfg.port, 8443u16)
+    assert_eq(cfg.debug, false)
+    assert_eq(cfg.admin_email, .None)
+    assert_eq(cfg.api_key.expose(), "key-value-123456")
+}
+
+test "load reports config errors for missing keys, bad types, syntax, and missing files" {
+    provide { std.sys.MemFs } {
+        // Missing required keys
+        let missing_res = try decode<ServiceConfig>(config.Snapshot.new())
+        let .Some(missing_err) = missing_res.err() else {
+            std.test.fail_msg("expected missing keys error")
+            return
+        }
+        assert(missing_err.is_config())
+        assert(!missing_err.is_validation())
+        assert_eq(missing_err.to_shape_error(), .None)
+        assert(missing_err.len() >= 2)
+
+        // Wrong type for u16
+        let bad_type_snap = config.Snapshot.from_pairs([
+            ("port", "not-a-number"),
+            ("endpoint", "https://ok.example.com"),
+            ("api_key", "my-secret-value"),
+        ], "test")
+        let bad_type_res = try decode<ServiceConfig>(bad_type_snap)
+        let .Some(bad_type_err) = bad_type_res.err() else {
+            std.test.fail_msg("expected type decode error")
+            return
+        }
+        assert(bad_type_err.is_config())
+        let rendered = show_str(bad_type_err)
+        assert(rendered.contains("configuration error"))
+        assert(!rendered.contains("not-a-number"))
+
+        // Invalid TOML syntax
+        let bad_toml_res = try load<WorkerConfig>(
+            config.Loader.new().with_toml_str("min_workers = [unclosed", "broken.toml")
+        )
+        let .Some(bad_toml_err) = bad_toml_res.err() else {
+            std.test.fail_msg("expected TOML syntax error")
+            return
+        }
+        assert(bad_toml_err.is_config())
+        assert(show_str(bad_toml_err).contains("broken.toml"))
+
+        // Missing required file
+        let missing_file_res = try load<WorkerConfig>(
+            config.Loader.new().with_toml_file("/nope.toml")
+        )
+        let .Some(missing_file_err) = missing_file_res.err() else {
+            std.test.fail_msg("expected missing file error")
+            return
+        }
+        assert(missing_file_err.is_config())
+    }
+}
+
+test "validation errors carry Shape issues and winning config.Origin across layers" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.write_text("/app.toml", "host = \"ok.local\"\nport = 8080\nendpoint = \"not-a-url\"\n")?
+        std.sys.write_text("/.env", "admin_email=not-an-email\napi_key=valid-secret\n")?
+        std.sys.Env.Test.set("APP_port", "80")
+
+        let loader = config.Loader.new()
+            .with_defaults([("host", "   ")])
+            .with_toml_file("/app.toml")
+            .with_dotenv_file("/.env")
+            .with_env_prefixed("APP_", ["port"])
+
+        let res = try load<ServiceConfig>(move loader)
+        let .Some(err) = res.err() else {
+            std.test.fail_msg("expected validation error")
+            return
+        }
+        assert(err.is_validation())
+        assert(!err.is_config())
+        assert_eq(err.len(), 3)
+
+        let .Validation { issues, truncated } = err else {
+            std.test.fail_msg("expected Validation variant")
+            return
+        }
+        assert(!truncated)
+
+        // Issue 0: port from env APP_port
+        assert_eq(issues[0].issue.path, "/port")
+        assert_eq(issues[0].issue.code, shape.IssueCode.Min)
+        assert_eq(issues[0].origin, .Some(config.Origin.env("APP_port")))
+
+        // Issue 1: endpoint from /app.toml
+        assert_eq(issues[1].issue.path, "/endpoint")
+        assert_eq(issues[1].issue.code, shape.IssueCode.Format)
+        let .Some(config.Origin.File { label, key, .. }) = issues[1].origin else {
+            std.test.fail_msg("expected File origin for endpoint")
+            return
+        }
+        assert_eq(label, "/app.toml")
+        assert_eq(key, "endpoint")
+
+        // Issue 2: admin_email from /.env
+        assert_eq(issues[2].issue.path, "/admin_email")
+        assert_eq(issues[2].issue.code, shape.IssueCode.Format)
+        let .Some(config.Origin.DotEnv { label: env_label, key: env_key, .. }) = issues[2].origin else {
+            std.test.fail_msg("expected DotEnv origin for admin_email")
+            return
+        }
+        assert_eq(env_label, "/.env")
+        assert_eq(env_key, "admin_email")
+
+        // to_shape_error preserves all issues
+        let .Some(shape_err) = err.to_shape_error() else {
+            std.test.fail_msg("expected Some shape.Error")
+            return
+        }
+        assert_eq(shape_err.issues.len(), 3)
+        assert_eq(shape_err.issues[0].path, "/port")
+
+        // Show output includes paths, messages, and origins
+        let rendered = show_str(err)
+        assert(rendered.contains("validation error (3 issues):"))
+        assert(rendered.contains("/port:"))
+        assert(rendered.contains("from env APP_port"))
+        assert(rendered.contains("from /app.toml"))
+        assert(rendered.contains("from /.env"))
+    }
+}
+
+test "origin tracking handles defaults, overrides, nested list elements, and struct defaults" {
+    // Default origin
+    let def_res = try load<WorkerConfig>(
+        config.Loader.new().with_defaults([("min_workers", "0"), ("max_workers", "4")])
+    )
+    let .Some(Error.Validation { issues: def_issues, .. }) = def_res.err() else {
+        std.test.fail_msg("expected validation error for default")
+        return
+    }
+    assert_eq(def_issues[0].origin, .Some(config.Origin.default_val("min_workers")))
+
+    // Override origin + custom struct check (root path has None origin)
+    let ov_res = try load<WorkerConfig>(
+        config.Loader.new()
+            .with_defaults([("min_workers", "2"), ("max_workers", "8")])
+            .with_override_pairs([("min_workers", "10")])
+    )
+    let .Some(Error.Validation { issues: ov_issues, .. }) = ov_res.err() else {
+        std.test.fail_msg("expected custom check validation error")
+        return
+    }
+    assert_eq(ov_issues.len(), 1)
+    assert_eq(ov_issues[0].issue.code, shape.IssueCode.Custom)
+    assert_eq(ov_issues[0].origin, .None)
+
+    // Nested JSON list element (/endpoints/1 resolves to parent key "endpoints")
+    let list_res = try load<NestedListConfig>(
+        config.Loader.new().with_override_pairs([
+            ("endpoints", "[\"https://good.example.com\",\"bad-url\"]"),
+        ])
+    )
+    let .Some(Error.Validation { issues: list_issues, .. }) = list_res.err() else {
+        std.test.fail_msg("expected nested list validation error")
+        return
+    }
+    assert_eq(list_issues.len(), 1)
+    assert_eq(list_issues[0].issue.path, "/endpoints/1")
+    assert_eq(list_issues[0].origin, .Some(config.Origin.inline("override", "endpoints")))
+
+    // Struct default not present in snapshot -> origin is None
+    let struct_def_res = try decode<BadDefaultConfig>(config.Snapshot.new())
+    let .Some(Error.Validation { issues: sd_issues, .. }) = struct_def_res.err() else {
+        std.test.fail_msg("expected validation error for bad struct default")
+        return
+    }
+    assert_eq(sd_issues[0].issue.path, "/port")
+    assert_eq(sd_issues[0].origin, .None)
+}
+
+test "std.Redacted<str> and Secret never leak raw values in Show, JSON, or Error output" {
+    provide { std.sys.Env.Test } {
+        let secret_val = "s3cr3t-short"
+        std.sys.Env.Test.set("token", secret_val)
+        std.sys.Env.Test.set("port", "80")
+
+        let res = try load<RedactedManualConfig>(
+            config.Loader.new().with_env_keys(["port", "token"])
+        )
+        let .Some(err) = res.err() else {
+            std.test.fail_msg("expected validation error for RedactedManualConfig")
+            return
+        }
+        assert(err.is_validation())
+        let rendered = show_str(err)
+        assert(!rendered.contains(secret_val))
+        assert(rendered.contains("/token:"))
+        assert(rendered.contains("from env token"))
+
+        // Secret wrapper behavior
+        let s1 = Secret.new("top-secret-password-999")
+        let s2 = Secret.new("top-secret-password-999")
+        let s3 = Secret.new("different-secret")
+        assert_eq(s1, s2)
+        assert(s1 != s3)
+        assert_eq(show_str(s1), "<REDACTED>")
+        assert_eq(std.json.encode(s1), "\"<REDACTED>\"")
+        assert_eq(s1.expose(), "top-secret-password-999")
+        assert(!s1.is_empty())
+        assert_eq(s1.len(), 23)
+        let raw_redacted = s1.into_redacted()
+        assert_eq(std.Redacted.expose(raw_redacted), "top-secret-password-999")
+
+        // Validation error on struct containing Secret never leaks secret
+        let checked_res = try load<SecretCheckedConfig>(
+            config.Loader.new().with_override_pairs([("api_key", secret_val.clone())])
+        )
+        let .Some(checked_err) = checked_res.err() else {
+            std.test.fail_msg("expected validation error for short Secret")
+            return
+        }
+        let checked_rendered = show_str(checked_err)
+        assert(!checked_rendered.contains(secret_val))
+        assert(checked_rendered.contains("api_key must be at least 16 bytes"))
+    }
+}
+
+test "load_with and decode_with enforce explicit shape.Limits" {
+    let snap = config.Snapshot.from_pairs([
+        ("port", "80"),
+        ("endpoint", "not-a-url"),
+        ("admin_email", "not-an-email"),
+        ("api_key", "valid-secret"),
+    ], "limits")
+
+    let lim = shape.Limits { max_issues: 1 }
+    let res = try decode_with<ServiceConfig>(snap, lim)
+    let .Some(err) = res.err() else {
+        std.test.fail_msg("expected truncated validation error")
+        return
+    }
+    let .Validation { issues, truncated } = err else {
+        std.test.fail_msg("expected Validation variant")
+        return
+    }
+    assert_eq(issues.len(), 1)
+    assert(truncated)
+    assert(show_str(err).contains("validation error (1 issue, truncated):"))
+
+    // Invalid limits
+    let bad_lim = shape.Limits { max_issues: 0 }
+    let bad_res = try load_with<WorkerConfig>(config.Loader.new(), bad_lim)
+    let .Some(Error.Validation { issues: lim_issues, .. }) = bad_res.err() else {
+        std.test.fail_msg("expected InvalidLimits error")
+        return
+    }
+    assert_eq(lim_issues[0].issue.code, shape.IssueCode.InvalidLimits)
+}
+
+test "Json<T> reports redacted config error on invalid JSON" {
+    let bad_secret_json = "{not-valid-json-secret-42"
+    let res = try load<NestedListConfig>(
+        config.Loader.new().with_override_pairs([("endpoints", bad_secret_json.clone())])
+    )
+    let .Some(err) = res.err() else {
+        std.test.fail_msg("expected config error for bad JSON")
+        return
+    }
+    assert(err.is_config())
+    let rendered = show_str(err)
+    assert(!rendered.contains(bad_secret_json))
+    assert(rendered.contains("<REDACTED>"))
+}
+
+test "Error equality compares identical and distinct errors" {
+    let e1 = Error.Validation {
+        issues: [
+            ValidationIssue {
+                issue: shape.Issue { path: "/port", code: .Min, message: "too small" },
+                origin: .Some(config.Origin.env("PORT")),
+            },
+        ],
+        truncated: false,
+    }
+    let e2 = Error.Validation {
+        issues: [
+            ValidationIssue {
+                issue: shape.Issue { path: "/port", code: .Min, message: "too small" },
+                origin: .Some(config.Origin.env("PORT")),
+            },
+        ],
+        truncated: false,
+    }
+    let e3 = Error.Config { error: config.Error.new() }
+    assert_eq(e1, e2)
+    assert(e1 != e3)
+    assert_eq(show_str(e1.to_shape_error().get()?), show_str(e2.to_shape_error().get()?))
+}
+
+test "nested JSON issues use the source of the decoded field" {
+    let snap = config.Snapshot.from_pairs([
+        ("endpoints", r#"["bad-url"]"#),
+        ("endpoints.0", "ignored"),
+    ], "nested")
+    let result = try decode<NestedListConfig>(snap)
+    let .Some(Error.Validation { issues, .. }) = result.err() else { assert false; return }
+    assert issues[0].issue.path == "/endpoints/0"
+    assert issues[0].origin == .Some(config.Origin.inline("nested", "endpoints"))
+}
+
+@derive(Copy, shape.config.Model, shape.Schema)
+priv struct AliasedConfig {
+    @config.Config(key: "broker.port", env: "PORT")
+    @shape.Number(min: 1024)
+    pub port: u16 = 80
+}
+
+test "aliased config origins follow env then key then field default" {
+    let snap = config.Snapshot.from_pairs([
+        ("broker.port", "8080"), ("PORT", "80"), ("port", "9000"),
+    ], "alias")
+    let result = try decode_with<AliasedConfig>(snap, shape.Limits.default())
+    let .Some(Error.Validation { issues, .. }) = result.err() else { assert false; return }
+    assert issues[0].issue.path == "/port"
+    assert issues[0].origin == .Some(config.Origin.inline("alias", "PORT"))
+
+    let loader = config.Loader.new().with_defaults([("broker.port", "81")])
+    let fallback = try load_with<AliasedConfig>(move loader, shape.Limits.default())
+    let .Some(Error.Validation { issues: keyed, .. }) = fallback.err() else { assert false; return }
+    assert keyed[0].origin == .Some(config.Origin.default_val("broker.port"))
+
+    let unrelated = config.Snapshot.from_pairs([("port", "9090")], "other")
+    let defaulted = try decode_with<AliasedConfig>(unrelated, shape.Limits.default())
+    let .Some(Error.Validation { issues: defaults, .. }) = defaulted.err() else { assert false; return }
+    assert defaults[0].origin.is_none()
+}
+
+test "load reports the env alias without caller mappings" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PORT", "80")
+        let loader = config.Loader.new()
+            .with_defaults([("broker.port", "8080"), ("port", "9000")])
+            .with_env_keys(["PORT"])
+        let result = try load<AliasedConfig>(move loader)
+        let .Err(Error.Validation { issues, .. }) = result else { assert false; return }
+        assert issues[0].issue.path == "/port"
+        assert issues[0].origin == .Some(config.Origin.env("PORT"))
+    }
+}
+
+@derive(shape.config.Model, shape.Schema)
+priv struct BrokerConfig {
+    @config.Config(key: "broker.endpoints")
+    pub endpoints: Json<Vec<shape.Url>>
+
+    @config.Config(env: "WORKERS")
+    @shape.Number(min: 1)
+    pub workers: u64
+
+    @shape.Str(not_blank: true)
+    pub host: str
+}
+
+test "model resolves several aliases, nested issues and plain fields independently" {
+    let snap = config.Snapshot.from_pairs([
+        ("broker.endpoints", r#"["bad-url"]"#), ("endpoints.0", "ignored"),
+        ("workers", "2"), ("WORKERS", "0"), ("host", ""),
+    ], "mixed")
+    let .Err(Error.Validation { issues, .. }) = try decode<BrokerConfig>(snap) else { assert false; return }
+    assert issues.len() == 3
+    assert issues[0].issue.path == "/endpoints/0"
+    assert issues[0].origin == .Some(config.Origin.inline("mixed", "broker.endpoints"))
+    assert issues[1].origin == .Some(config.Origin.inline("mixed", "WORKERS"))
+    assert issues[2].origin == .Some(config.Origin.inline("mixed", "host"))
+
+    let loader = config.Loader.new().with_defaults([
+        ("broker.endpoints", r#"["https://example.com"]"#), ("workers", "2"), ("host", "localhost"),
+    ])
+    let cfg = load<BrokerConfig>(move loader)?
+    assert cfg.workers == 2
+    assert cfg.endpoints.value[0].value == "https://example.com"
+}
+
+@derive(Copy, shape.config.Model, shape.Schema)
+@shape.Schema(rename_all: "camelCase")
+priv struct RenamedSettings {
+    @shape.Schema(rename: "listen/port~")
+    @config.Config(key: "broker.port", env: "PORT")
+    @shape.Number(min: 1024)
+    pub port: u16
+
+    @config.Config(key: "pool.size")
+    @shape.Number(min: 1)
+    pub worker_count: u64
+}
+
+test "Shape wire names resolve to config keys before looking up origins" {
+    let snap = config.Snapshot.from_pairs([
+        ("broker.port", "8080"), ("PORT", "80"), ("listen/port~", "9000"),
+        ("pool.size", "0"), ("workerCount", "10"),
+    ], "names")
+    let .Err(Error.Validation { issues, .. }) = try decode<RenamedSettings>(snap) else { assert false; return }
+    assert issues.len() == 2
+    assert issues[0].issue.path == "/listen~1port~0"
+    assert issues[0].origin == .Some(config.Origin.inline("names", "PORT"))
+    assert issues[1].issue.path == "/workerCount"
+    assert issues[1].origin == .Some(config.Origin.inline("names", "pool.size"))
+}
+
+@derive(Copy, shape.config.Model, shape.Schema)
+@shape.Schema(rename_all: "camelCase")
+priv struct WorkerPool {
+    @shape.Number(min: 1)
+    pub pool_size: u64
+}
+
+test "rename_all alone maps issue paths to plain snapshot keys" {
+    let snap = config.Snapshot.from_pairs([("pool_size", "0"), ("poolSize", "4")], "app")
+    let .Err(Error.Validation { issues, .. }) = try decode<WorkerPool>(snap) else { assert false; return }
+    assert issues[0].issue.path == "/poolSize"
+    assert issues[0].origin == .Some(config.Origin.inline("app", "pool_size"))
+}
