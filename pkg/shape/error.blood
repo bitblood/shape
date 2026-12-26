@@ -444,13 +444,18 @@ pub fn Context.record(mut ctx: Context, code: IssueCode, message: str) {
     })
 }
 
+@cold
+priv fn Context.stop_comparisons(mut ctx: Context) {
+    let limit = quantity(ctx.lim.max_unique_comparisons, "comparison")
+    Context.stop_limit(mut ctx, "Checking for duplicate items exceeded the limit of $limit")
+}
+
 pub fn Context.charge_comparison(mut ctx: Context) -> bool {
     if ctx.is_stopped {
         return false
     }
     if ctx.comparisons >= ctx.lim.max_unique_comparisons {
-        let limit = quantity(ctx.lim.max_unique_comparisons, "comparison")
-        Context.stop_limit(mut ctx, "Checking for duplicate items exceeded the limit of $limit")
+        Context.stop_comparisons(mut ctx)
         return false
     }
     ctx.comparisons += 1

@@ -385,3 +385,42 @@ test "number limits that no value of the field can meet are refused at compile t
     }
     assert !is_allowed(none, .Unsigned { bits: 8 })
 }
+
+@derive(shape.Schema)
+priv struct PriceList {
+    @shape.Decimal(min: "0.05", max: "9999.95", multiple_of: "0.05")
+    prices: Vec<f64>
+}
+
+// Common decimal prices should not need a full 128-bit division for every item.
+@budget(max_steps: 30000, max_heap_allocs: 0)
+priv fn valid_prices(list: PriceList) -> bool {
+    shape.is_valid(list)
+}
+
+test "ordinary decimal prices stay within a small validation budget" {
+    let list = PriceList { prices: [1.0, 1.25, 8.5, 50.0, 1234.55, 0.05, 9999.95, 9999.9] }
+    assert valid_prices(list)
+}
+
+test "exact decimal checks cross the limits of machine arithmetic" {
+    // At and above 2^32, squaring m - 1 gives remainder 1 by either route.
+    for m in [4_294_967_296u64, 4_294_967_297, std.u64.MAX] {
+        let factor = U128 { hi: 0, lo: m - 1 }
+        assert u128_mul_mod(factor, factor, U128 { hi: 0, lo: m }) == (U128 { hi: 0, lo: 1 })
+    }
+    // Aligning these 38-digit coefficients would overflow 128 bits.
+    let a = shape.internal.parse_exact_decimal("99999999999999999999999999999999999999")?
+    let b = shape.internal.parse_exact_decimal("40000000000000000000000000000000000001e1")?
+    assert shape.internal.decimal_cmp(a, b) == .Less
+    assert shape.internal.decimal_cmp(b, a) == .Greater
+}
+
+pub fn bench_validate_prices(mut b: std.perf.Bencher) -> u64 {
+    let list = PriceList { prices: [1.0, 1.25, 8.5, 50.0, 1234.55, 0.05, 9999.95, 9999.9] }
+    let count: u64 = 0
+    while b.step() {
+        if shape.is_valid(list).black_box() { count += 1 }
+    }
+    count
+}

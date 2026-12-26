@@ -159,6 +159,9 @@ priv fn u128_bit(a: U128, pos: u64) -> u64 {
 }
 
 priv fn u128_mod(a: U128, m: U128) -> U128 {
+    if a.hi == 0 && m.hi == 0 && m.lo != 0 {
+        return U128 { hi: 0, lo: a.lo % m.lo }
+    }
     if u128_cmp(a, m) == .Less {
         return a
     }
@@ -189,6 +192,10 @@ priv fn u128_add_mod(a: U128, b: U128, m: U128) -> U128 {
 priv fn u128_mul_mod(a: U128, b: U128, m: U128) -> U128 {
     let x = u128_mod(a, m)
     let y = u128_mod(b, m)
+    // Reduced factors are below m. Two 32-bit factors fit in one u64.
+    if m.hi == 0 && m.lo > 0 && m.lo <= 4_294_967_296 {
+        return U128 { hi: 0, lo: (x.lo * y.lo) % m.lo }
+    }
     let acc = u128_zero()
     for bit in 0..128 {
         if u128_bit(y, bit) == 1 {
@@ -219,6 +226,7 @@ priv fn u128_pow10_mod(exp: u64, m: U128) -> U128 {
 }
 
 priv fn u128_mul_pow10(a: U128, p: u64) -> Option<U128> {
+    if p >= 39 && !u128_is_zero(a) { return .None }
     let cur = a
     for _i in 0..p {
         let .Some(next) = u128_mul10_add(cur, 0) else {
@@ -227,19 +235,6 @@ priv fn u128_mul_pow10(a: U128, p: u64) -> Option<U128> {
         cur = next
     }
     .Some(cur)
-}
-
-priv fn u128_digit_count(a: U128) -> i64 {
-    if u128_is_zero(a) {
-        return 1
-    }
-    let cur = a
-    let count: i64 = 0
-    while !u128_is_zero(cur) {
-        cur = u128_div10(cur)
-        count += 1
-    }
-    count
 }
 
 priv fn normalize_dec_val(neg: bool, m: U128, exp: i64) -> DecVal {
@@ -272,15 +267,9 @@ priv fn dec_val_cmp(a: DecVal, b: DecVal) -> Ordering {
     }
     let ma = U128 { hi: a.hi, lo: a.lo }
     let mb = U128 { hi: b.hi, lo: b.lo }
-    let da = u128_digit_count(ma)
-    let db = u128_digit_count(mb)
-    let sci_a = a.exp + da - 1
-    let sci_b = b.exp + db - 1
-    let mag_ord = if sci_a < sci_b {
-        Ordering.Less
-    } else if sci_a > sci_b {
-        Ordering.Greater
-    } else if a.exp == b.exp {
+    // Align coefficients directly. A nonzero coefficient scaled past 128 bits
+    // must be larger than the other one, which still fits.
+    let mag_ord = if a.exp == b.exp {
         u128_cmp(ma, mb)
     } else if a.exp > b.exp {
         let diff = (a.exp - b.exp).to_u64()

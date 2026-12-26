@@ -205,3 +205,38 @@ test "every built-in format is known everywhere" {
     assert builtin_format_id("app.Email").is_none()
     assert builtin_format_id("shape.Schema").is_none()
 }
+
+@budget(max_steps: 5000, max_heap_allocs: 0)
+priv fn check_long_uri_scheme(s: str) -> bool { is_valid_uri(s) }
+
+test "URI rejects a long missing scheme delimiter within the scan budget" {
+    let relative = ""
+    for _i in 0..32 { relative.push("documents/subdirectory/") }
+    assert !check_long_uri_scheme(relative)
+}
+
+test "URI rejects non-ASCII and control characters in every component" {
+    for bad in [" ", "\t", "\u{0000}", "\u{007f}", "é"] {
+        for uri in [
+            "h${bad}ttps://example.com", "https://a${bad}@example.com", "https://exam${bad}ple.com",
+            "https://[::1${bad}]", "https://[v1.a${bad}]", "https://example.com:12${bad}",
+            "a:path${bad}", "a:path?q=${bad}", "a:path#${bad}",
+        ] {
+            assert !is_valid_uri(uri)
+        }
+    }
+}
+
+@budget(max_steps: 1500, max_heap_allocs: 0)
+priv fn check_email_separator(s: str) -> bool { is_valid_email(s) }
+
+test "email scans for the last separator and checks both sides for bad bytes" {
+    assert !check_email_separator("x".repeat(254))
+    assert is_valid_email("\"a@b\"@example.com")
+    assert !is_valid_email("a@b@example.com")
+    for bad in ["\t", "\u{0000}", "\u{007f}", "é"] {
+        assert !is_valid_email("\"a@b${bad}\"@example.com")
+        assert !is_valid_email("a@exam${bad}ple.com")
+        assert !is_valid_email("a@[IPv6:::${bad}]")
+    }
+}

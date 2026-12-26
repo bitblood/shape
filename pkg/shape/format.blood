@@ -416,17 +416,8 @@ pub fn is_valid_email(s: str) -> bool {
     if n < 3 || n > 254 {
         return false
     }
-    // Reject control bytes and non-ASCII bytes upfront; locate the last '@'
-    let at_pos: u64 = n
-    for i in 0..n {
-        let b = s.byte(i)
-        if b < 0x20 || b >= 0x7f {
-            return false
-        }
-        if b == 0x40 { // '@'
-            at_pos = i
-        }
-    }
+    // A quoted local part can contain '@'. Both parts enforce their own ASCII rules.
+    let .Some(at_pos) = std.bytes.rfind_byte(s, '@') else { return false }
     if at_pos == 0 || at_pos >= n - 1 {
         return false
     }
@@ -499,17 +490,10 @@ priv fn is_uri_part(s: str, start: u64, end: u64, allowed: (u8) -> bool) -> bool
     true
 }
 
-// The position of the first `wanted` byte in `s[start..end]`, or `end`.
-priv fn find_byte(s: str, start: u64, end: u64, wanted: u8) -> u64 {
-    let i = start
-    while i < end && s.byte(i) != wanted { i += 1 }
-    i
-}
-
 priv fn is_valid_uri_authority(s: str, start: u64, end: u64) -> bool {
     // Optional userinfo@
     let host_start = start
-    let at_sign = find_byte(s, start, end, 0x40)
+    let at_sign = std.bytes.find_byte(s, start, end, 0x40)
     if at_sign < end {
         if !is_uri_part(s, start, at_sign, is_uri_userinfo_byte) { return false }
         host_start = at_sign + 1
@@ -521,7 +505,7 @@ priv fn is_valid_uri_authority(s: str, start: u64, end: u64) -> bool {
     // Host + optional :port
     let host_end = end
     if s.byte(host_start) == 0x5b { // IP-literal [IPv6] or [IPvFuture]
-        let close = find_byte(s, host_start + 1, end, 0x5d)
+        let close = std.bytes.find_byte(s, host_start + 1, end, 0x5d)
         if close >= end { return false }
         if !is_valid_ipv6_range(s, host_start + 1, close) && !is_ip_future_range(s, host_start + 1, close) {
             return false
@@ -530,7 +514,7 @@ priv fn is_valid_uri_authority(s: str, start: u64, end: u64) -> bool {
         if host_end < end && s.byte(host_end) != 0x3a { return false }
     } else {
         // reg-name or IPv4
-        host_end = find_byte(s, host_start, end, 0x3a)
+        host_end = std.bytes.find_byte(s, host_start, end, 0x3a)
         if !is_uri_part(s, host_start, host_end, is_uri_reg_name_byte) { return false }
     }
 
@@ -543,7 +527,7 @@ priv fn is_valid_uri_authority(s: str, start: u64, end: u64) -> bool {
 
 // The end of `scheme ":"` at the start of `s`: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
 priv fn uri_scheme_end(s: str) -> Option<u64> {
-    let colon = find_byte(s, 0, s.len(), 0x3a)
+    let colon = std.bytes.find_byte(s, 0, s.len(), 0x3a)
     if colon == 0 || colon >= s.len() || !std.text.is_ascii_alpha(s.byte(0)) { return .None }
     for i in 1..colon {
         let b = s.byte(i)
@@ -555,21 +539,17 @@ priv fn uri_scheme_end(s: str) -> Option<u64> {
 /// RFC 3986 absolute URI validator (`scheme ":" hier-part [ "?" query ] [ "#" fragment ]`).
 pub fn is_valid_uri(s: str) -> bool {
     let n = s.len()
-    // Reject non-ASCII and control bytes
-    for k in 0..n {
-        let b = s.byte(k)
-        if b <= 0x20 || b >= 0x7f { return false }
-    }
+    // Each component permits only its ASCII grammar, so no separate byte scan is needed.
     let .Some(i) = uri_scheme_end(s) else { return false }
 
     // The fragment starts at the first '#', and the query at the first '?' before it.
-    let fragment = find_byte(s, i, n, 0x23)
-    let query = find_byte(s, i, fragment, 0x3f)
+    let fragment = std.bytes.find_byte(s, i, n, 0x23)
+    let query = std.bytes.find_byte(s, i, fragment, 0x3f)
 
     // Authority if starts with "//"
     let path = i
     if i + 1 < query && s.byte(i) == 0x2f && s.byte(i + 1) == 0x2f {
-        path = find_byte(s, i + 2, query, 0x2f)
+        path = std.bytes.find_byte(s, i + 2, query, 0x2f)
         if !is_valid_uri_authority(s, i + 2, path) { return false }
     }
     is_uri_part(s, path, query, is_uri_path_byte) &&

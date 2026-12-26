@@ -91,7 +91,7 @@ priv fn cmp_idx<T: std.Ord>(items: [T], a: u64, b: u64, mut ctx: Context) -> Opt
 
 priv fn sift_down<T: std.Ord>(
     items: [T],
-    mut idx: Vec<u64>,
+    mut idx: [u64],
     start: u64,
     end: u64,
     mut ctx: Context,
@@ -137,11 +137,20 @@ pub fn shape.internal.check_unique_ord<T: std.Ord + std.Eq>(items: [T], mut ctx:
     if n <= 1 {
         return
     }
-    let idx = Vec.with_capacity<u64>(n)
-    for i in 0..n {
-        idx.push(i)
+    if n <= 32 {
+        let idx: [u64; 32] = [0; 32]
+        for i in 0..n { idx[i] = i }
+        sort_and_check_indices(items, mut idx, mut ctx)
+    } else {
+        let idx = Vec.with_capacity<u64>(n)
+        for i in 0..n { idx.push(i) }
+        let indices = idx.view_of_mut()
+        sort_and_check_indices(items, mut indices, mut ctx)
     }
+}
 
+priv fn sort_and_check_indices<T: std.Ord + std.Eq>(items: [T], mut idx: [u64], mut ctx: Context) {
+    let n = items.len()
     // Build max-heap
     let start = n / 2
     while start > 0 {
@@ -164,21 +173,17 @@ pub fn shape.internal.check_unique_ord<T: std.Ord + std.Eq>(items: [T], mut ctx:
     }
 
     // Mark later duplicate indices (within each equal group, smallest original index is first).
-    let is_dup = Vec.with_capacity<bool>(n)
-    for _i in 0..n {
-        is_dup.push(false)
-    }
-    let has_dups = false
+    let is_dup: Vec<bool> = []
     for k in 1..n {
         if !ctx.charge_comparison() {
             return
         }
         if items[idx[k - 1]] == items[idx[k]] {
+            if is_dup.is_empty() { is_dup = Vec.filled<bool>(n, false) }
             is_dup[idx[k]] = true
-            has_dups = true
         }
     }
-    if !has_dups {
+    if is_dup.is_empty() {
         return
     }
 

@@ -237,3 +237,30 @@ test "unique_items_budget_boundaries_and_scaling" {
         }
     }
 }
+
+@derive(shape.Schema)
+priv struct ItemIds {
+    @shape.List(unique_items: true)
+    ids: Vec<u64>
+}
+
+@budget(max_heap_allocs: 0)
+priv fn validate_small_ids(items: ItemIds) -> bool { shape.is_valid(items) }
+
+@budget(max_heap_allocs: 1)
+priv fn validate_large_ids(items: ItemIds) -> bool { shape.is_valid(items) }
+
+test "unique lists use inline indices and allocate only once past capacity" {
+    let ids: Vec<u64> = []
+    for i in 0..32 { ids.push(31 - i) }
+    let items = ItemIds { ids: ids }
+    assert validate_small_ids(items)
+    items.ids.push(32)
+    assert validate_large_ids(items)
+    items.ids.push(6)
+    items.ids.push(27)
+    let .Err(err) = try Validate.validate(items) else { assert false; return }
+    assert err.issues.len() == 2
+    assert err.issues[0].path == "/ids/33"
+    assert err.issues[1].path == "/ids/34"
+}
