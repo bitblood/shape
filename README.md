@@ -13,6 +13,9 @@ Check your data in Blood. Write your rules on a struct, and Shape tells you what
 - [HTTP](#http)
 - [MCP](#mcp)
 - [Command line](#command-line)
+- [Config](#config)
+- [JSON-RPC](#json-rpc)
+- [gRPC](#grpc)
 - [Fields and types](#fields-and-types)
 - [Your own checks](#your-own-checks)
 - [Normalize and transform](#normalize-and-transform)
@@ -23,10 +26,10 @@ Check your data in Blood. Write your rules on a struct, and Shape tells you what
 
 ## Install
 
-Run this in your app's folder to install Shape. The core library needs no permissions. The [command line](#command-line), [HTTP](#install-for-http) and [MCP](#install-for-mcp) adapters are separate packages.
+Run this in your app's folder to install Shape. The core library needs no permissions. The [command line](#command-line), [HTTP](#install-for-http), [MCP](#install-for-mcp), [config](#config), [JSON-RPC](#json-rpc) and [gRPC](#grpc) adapters are separate packages.
 
 ```sh
-blood pkg add github:bitblood/shape@v0.2.0 --path pkg/shape
+blood pkg add github:bitblood/shape@v0.3.0 --path pkg/shape
 ```
 
 ### Use it with a coding agent
@@ -40,6 +43,8 @@ npx skills add bitblood/shape --skill shape
 Then ask, for example: "Check the sign-up form with shape."
 
 ## First example
+
+Create an app with `blood new example`, install `shape` inside `example`, replace `main.blood` with this program, and run `blood run`:
 
 ```blood
 namespace example
@@ -181,10 +186,10 @@ HTTP needs more permissions. Put this in `package.blood` and run `blood pkg lock
 Package {
     name: "example"
     deps: [
-        Dep { name: "shape", source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.2.0", path: "pkg/shape" } }
+        Dep { name: "shape", source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.3.0", path: "pkg/shape" } }
         Dep {
             name: "shape.http"
-            source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.2.0", path: "pkg/shape/http" }
+            source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.3.0", path: "pkg/shape/http" }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
         }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -321,10 +326,10 @@ Package {
     name: "example"
     entry: "example.main"
     deps: [
-        Dep { name: "shape", source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.2.0", path: "pkg/shape" } }
+        Dep { name: "shape", source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.3.0", path: "pkg/shape" } }
         Dep {
             name: "shape.mcp"
-            source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.2.0", path: "pkg/shape/mcp" }
+            source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.3.0", path: "pkg/shape/mcp" }
             caps: [.Stdio]
         }
     ]
@@ -413,8 +418,8 @@ To try it in a new project, run these commands from an empty folder. If you alre
 ```sh
 blood new example
 cd example
-blood pkg add github:bitblood/shape@v0.2.0 --path pkg/shape
-blood pkg add github:bitblood/shape@v0.2.0 --name shape.cli --path pkg/shape/cli --caps Env,Stdio
+blood pkg add github:bitblood/shape@v0.3.0 --path pkg/shape
+blood pkg add github:bitblood/shape@v0.3.0 --name shape.cli --path pkg/shape/cli --caps Env,Stdio
 ```
 
 Replace `main.blood` in `example` with this program.
@@ -520,6 +525,141 @@ assert user.age == 36
 Nested argument structs share the same command line. Derive `shape.cli.Args` and `shape.Schema` on each one to show its rules in help. For a custom struct that implements `cli.Value` and reads a single value, give the field a spelling such as `@cli.Command(long: "id")`. For file paths, use `str`.
 
 For subcommands without a service, keep `@derive(cli.Command)` on the enum.
+
+## Config
+
+`shape.config` validates settings loaded with Blood's `config` package and tells you which source supplied each bad value. It needs `Env` for environment variables and `Fs` for TOML and `.env` files.
+
+Run these commands in your app's folder:
+
+```sh
+blood pkg add config --caps Env,Fs
+blood pkg add github:bitblood/shape@v0.3.0 --name shape.config --path pkg/shape/config --caps Env,Fs
+```
+
+```blood
+@derive(Copy, shape.config.Model, shape.Schema)
+pub struct Settings {
+    @config.Config(key: "broker.port", env: "PORT")
+    @shape.Number(min: 1024)
+    pub port: u16 = 8080
+}
+
+test "show which setting failed" {
+    let loader = config.Loader.new()
+        .with_defaults([("broker.port", "8080")])
+        .with_override_pairs([("PORT", "80")])
+    let result = try shape.config.load<Settings>(move loader)
+    let .Err(shape.config.Error.Validation { issues, .. }) = result else { assert false; return }
+    assert issues[0].issue.path == "/port"
+    assert issues[0].origin == .Some(config.Origin.inline("override", "PORT"))
+}
+```
+
+`shape.config.Model` derives Blood's `config.Config` and tracks the source of each field automatically. The decoder checks `PORT` first, then `broker.port`, then the struct default. Change `80` to `8443` and loading succeeds. To read `PORT` from the process environment, call `.with_env_keys(["PORT"])` on the loader.
+
+Missing keys or parse failures return `shape.config.Error.Config`. Rule failures return `shape.config.Error.Validation`, where each entry's `origin` is `.None` if the value came from a struct default.
+
+Already have a snapshot? Call `shape.config.decode<Settings>(snapshot)`. Pass `shape.Limits` to `load_with` or `decode_with` for custom limits. Use `shape.config.Text<shape.Url>` for formatted strings, `shape.config.Json<T>` for JSON values, and `shape.config.Secret` for secrets that display and serialize as `<REDACTED>`.
+
+## JSON-RPC
+
+`shape.jsonrpc` turns a Blood `service` into a validated JSON-RPC 2.0 handler with `@derive(shape.jsonrpc.Methods)`. It needs no extra permissions.
+
+Run this in your app's folder:
+
+```sh
+blood pkg add github:bitblood/shape@v0.3.0 --name shape.jsonrpc --path pkg/shape/jsonrpc
+```
+
+```blood
+@derive(shape.jsonrpc.Methods)
+pub service Users {
+    @shape.jsonrpc.method(name: "users.create")
+    fn create(user: User) -> str
+}
+
+pub layer Live: Users {
+    fn create(user: User) -> str { "Welcome, ${user.name}" }
+}
+```
+
+Pass requests, notifications or batches to `shape.jsonrpc.handle_str`:
+
+```blood
+provide { Live, Users.JsonRpc.App } {
+    let good = shape.jsonrpc.handle_str(
+        r#"{"jsonrpc":"2.0","id":1,"method":"users.create","params":{"name":"Ada","age":36}}"#
+    )
+    assert good == .Some(r#"{"jsonrpc":"2.0","result":"Welcome, Ada","id":1}"#)
+
+    let .Some(bad) = shape.jsonrpc.handle_str(
+        r#"{"jsonrpc":"2.0","id":2,"method":"users.create","params":{"name":"A","age":36}}"#
+    ) else { assert false; return }
+    let err = std.json.Cursor.new(bad).field("error")?
+    assert err.field("code")?.as_i64()? == -32602
+    assert err.field("data")?.decode<shape.Error>()?.issues[0].path == "/name"
+
+    // Notifications omit "id" and produce no reply, so handle_str returns .None.
+    let note = shape.jsonrpc.handle_str(
+        r#"{"jsonrpc":"2.0","method":"users.create","params":{"name":"Ada","age":36}}"#
+    )
+    assert note == .None
+}
+```
+
+- **Parameters:** a single struct argument takes the whole `params` object. Multiple arguments use named keys such as `{"a":2,"b":3}`. Missing required arguments, duplicate keys or rule failures return `-32602` with a structured `shape.Error` in `data` before the method runs.
+- **Errors:** implement `shape.jsonrpc.RpcError` for your own error types. Keep secrets out of the message and data.
+- **Names:** omit `@shape.jsonrpc.method` to use the function name. Names starting with `rpc.` are reserved.
+
+## gRPC
+
+`shape.grpc` validates gRPC requests, responses and streams over Blood's `grpc` and `proto` packages. It needs `Clock`, `Fs`, `Net`, `Process`, `Random` and `Scheduler` for Blood's `grpc` transport.
+
+For a new app, add these grants to `package.blood` (or to `workspace.blood` in a workspace). If your app already depends directly on `http`, keep its [HTTP grants](#install-for-http) instead.
+
+```blood
+grants: [
+    Grant { via: ["grpc", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Grant { via: ["grpc", "http", "schedule"], caps: [.Clock] }
+    Grant { via: ["grpc", "http", "tls"], caps: [.Fs] }
+    Grant { via: ["grpc", "http", "tls.io"], caps: [.Fs, .Net] }
+]
+```
+
+Run these commands in your app's folder. Add `blood pkg add proto` as well if you decode Protobuf payloads directly with `dispatch_unary` or `UnaryServer`.
+
+```sh
+blood pkg add grpc --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:bitblood/shape@v0.3.0 --name shape.grpc --path pkg/shape/grpc --caps Clock,Fs,Net,Process,Random,Scheduler
+```
+
+Try a unary handler. Port `8080` reaches the handler; port `80` fails with `InvalidArgument` before the handler runs.
+
+```blood
+@derive(Copy, shape.Schema)
+pub struct ListenRequest {
+    @shape.Number(min: 1024)
+    pub port: u16
+}
+
+test "validate a unary request" {
+    let good = shape.grpc.handle_unary(ListenRequest { port: 8080 }) { move req => req.port }?
+    assert good == 8080
+
+    let bad = try shape.grpc.handle_unary(ListenRequest { port: 80 }) { move req => req.port }
+    let .Err(status) = bad else { assert false; return }
+    assert status.code is .InvalidArgument
+    assert shape.grpc.issues_from_status(status)[0].path == "/port"
+}
+```
+
+| You want | Use |
+|---|---|
+| Convert a `shape.Error` to `InvalidArgument` and back | `shape.grpc.to_status` / `shape.grpc.from_status` (includes `google.rpc.BadRequest` violations) |
+| Normalize and validate a unary request (and optionally the response as `Internal`) | `shape.grpc.handle_unary`, `dispatch_unary` or `UnaryServer` with `check_response` |
+| Validate a generated Protobuf type without deriving `shape.Schema` | `shape.grpc.check_with` or `decode_and_check_with` |
+| Validate a stream of messages | `StreamValidator` / `ValidatedSink` (indexed paths like `/2/topic`) or `ValidatedDecoder` (per-message paths like `/topic`) |
 
 ## Fields and types
 
@@ -705,7 +845,7 @@ let clean = shape.clean(move raw)?
 assert clean.email.value == "ada@example.com"
 ```
 
-`shape.parse`, `shape.parse_with` and the generated HTTP, MCP and Shape CLI handlers normalize before validation. Shape processes each field in declaration order. It normalizes nested models, trims text, changes ASCII case, then runs the field transform. Once all fields are ready, it runs the whole-model transform and validates the result.
+`shape.parse`, `shape.parse_with`, `shape.config.load` / `decode`, `shape.grpc.clean` / `handle_unary` / `dispatch_unary`, and the generated HTTP, MCP, CLI and JSON-RPC handlers normalize before validation. Shape processes each field in declaration order. It normalizes nested models, trims text, changes ASCII case, then runs the field transform. Once all fields are ready, it runs the whole-model transform and validates the result.
 
 Use `shape.cli.Args` for CLI records that need normalization. A standalone `cli.Value.read` checks a format immediately.
 
