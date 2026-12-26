@@ -1,0 +1,9 @@
+Package {
+    name: "shape.jsonrpc"
+    version: "0.2.0"
+    caps: []
+    deps: [
+        Dep { name: "shape" }
+        Dep { name: "jsonrpc", source: .Blood }
+    ]
+}

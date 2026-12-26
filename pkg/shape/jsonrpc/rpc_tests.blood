@@ -1,0 +1,459 @@
+namespace shape_jsonrpc_test
+
+// --- Domain types and services ---
+
+@derive(shape.Schema)
+pub struct NewUser {
+    @shape.Str(trim: true, min_len: 2)
+    pub name: str
+    @shape.Number(min: 18)
+    pub age: u8
+}
+
+@derive(shape.Schema)
+pub struct DefaultsOnly {
+    pub limit: u64 = 10
+    pub tag: str = "all"
+}
+
+@derive(shape.Schema, Copy)
+pub struct Lookup { pub id: u64 }
+
+@derive(shape.Schema, Eq, Show)
+pub struct Found { pub id: u64, pub name: str }
+
+@derive(shape.Schema)
+@shape.Schema(transparent)
+pub struct Name { pub value: str }
+
+@derive(shape.Schema)
+pub struct Edit {
+    @shape.Str(trim: true, min_len: 2)
+    pub name: str
+}
+
+@derive(shape.Schema)
+pub struct Folder { pub name: str, pub inside: Vec<Folder> = [] }
+
+// Side-effect tracker for verifying notifications and validation short-circuiting.
+service Recorder {
+    fn record(event: str)
+    fn events() -> Vec<str>
+}
+
+layer MemoryRecorder: Recorder {
+    let log: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    fn record(event: str) { log.with(|mut xs| xs.push(event.clone())) }
+    fn events() -> Vec<str> { log.with(|mut xs| xs.clone()) }
+}
+
+@derive(shape.jsonrpc.Methods)
+pub service Users {
+    @shape.jsonrpc.method(name: "users.create")
+    fn create_user(user: NewUser) -> str
+
+    @shape.jsonrpc.method(name: "users.find")
+    fn find_user(move lookup: Lookup) -> Found fails { jsonrpc.RpcError }
+
+    fn list(options: DefaultsOnly) -> str
+    fn count() -> u64
+    fn reset()
+    fn ping() -> jsonrpc.Outcome
+    fn broken_raw() -> jsonrpc.Outcome
+}
+
+pub layer UsersLive: Users needs { Recorder } {
+    fn create_user(user: NewUser) -> str {
+        Recorder.record("create:${user.name}")
+        "Welcome, ${user.name}"
+    }
+    fn find_user(move lookup: Lookup) -> Found fails { jsonrpc.RpcError } {
+        if lookup.id != 1 { fail jsonrpc.RpcError.new(-32001, "No user has this id") }
+        Found { id: 1, name: "Ada" }
+    }
+    fn list(options: DefaultsOnly) -> str { "${options.tag}:${options.limit}" }
+    fn count() -> u64 { 3 }
+    fn reset() { Recorder.record("reset") }
+    fn ping() -> jsonrpc.Outcome { jsonrpc.Outcome.Result { raw: r#"{"ok":true}"# } }
+    fn broken_raw() -> jsonrpc.Outcome { jsonrpc.Outcome.Result { raw: "{not valid json" } }
+}
+
+@derive(shape.jsonrpc.Methods)
+pub service Editor {
+    fn edit(id: u64, move edit: Edit, note: Option<str>) -> str
+    fn greet(name: Name) -> str
+    fn maybe_greet(name: Option<str>) -> str
+    fn total(numbers: Vec<u8>) -> u64
+    fn move_folder(from: Folder, to: Folder) -> str
+    fn all_optional(a: Option<u64>, b: Option<str>) -> str
+}
+
+pub layer EditorLive: Editor {
+    fn edit(id: u64, move edit: Edit, note: Option<str>) -> str { "$id ${edit.name} ${note ?? "-"}" }
+    fn greet(name: Name) -> str { "Hello, ${name.value}" }
+    fn maybe_greet(name: Option<str>) -> str { "Hello, ${name ?? "guest"}" }
+    fn total(numbers: Vec<u8>) -> u64 { numbers.len() }
+    fn move_folder(from: Folder, to: Folder) -> str { "${from.inside[0].name} to ${to.name}" }
+    fn all_optional(a: Option<u64>, b: Option<str>) -> str { "${a ?? 0}:${b ?? "-"}" }
+}
+
+// --- Custom errors ---
+
+@derive(Copy)
+pub struct Locked {}
+impl shape.jsonrpc.RpcError for Locked {
+    fn to_rpc_error(_e: Self) -> jsonrpc.RpcError {
+        jsonrpc.RpcError.new(-32010, "The user is locked")
+    }
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct LimitInfo { pub max: u64 }
+
+pub enum Problem { NotFound, Taken { name: str }, Limit(u64) }
+impl shape.jsonrpc.RpcError for Problem {
+    fn to_rpc_error(e: Self) -> jsonrpc.RpcError {
+        match e {
+            .NotFound => jsonrpc.RpcError.new(-32001, "Not found"),
+            .Taken { name } => jsonrpc.RpcError.new(-32002, "$name is taken"),
+            .Limit(n) => jsonrpc.RpcError.with_data(-32003, "Limit reached", LimitInfo { max: n }),
+        }
+    }
+}
+
+@derive(shape.jsonrpc.Methods)
+pub service Failing {
+    fn one(id: u64) -> str fails { Problem }
+    fn many(id: u64) -> str fails { Problem, jsonrpc.RpcError, Locked }
+    fn plain() fails { Locked }
+}
+
+priv fn fail_with(id: u64) -> str fails { Problem } {
+    if id == 0 { fail .NotFound }
+    if id == 1 { fail .Taken { name: "Ada" } }
+    if id == 2 { fail .Limit(5) }
+    "fine"
+}
+
+pub layer FailingLive: Failing {
+    fn one(id: u64) -> str fails { Problem } { fail_with(id)? }
+    fn many(id: u64) -> str fails { Problem, jsonrpc.RpcError, Locked } {
+        if id == 3 { fail jsonrpc.RpcError.new(-32099, "Direct rpc error") }
+        if id == 4 { fail Locked {} }
+        fail_with(id)?
+    }
+    fn plain() fails { Locked } { fail Locked {} }
+}
+
+// --- Helpers ---
+
+priv fn parse_err_data(err: jsonrpc.RpcError) -> shape.Error fails { std.json.Bad } {
+    let .Some(shape_err) = err.decode_data<shape.Error>()? else {
+        assert(false)
+        return shape.Error { issues: [] }
+    }
+    shape_err
+}
+
+// --- Tests ---
+
+test "App.methods lists registered method names including custom names" {
+    provide { MemoryRecorder, UsersLive, Users.JsonRpc.App } {
+        let names = shape.jsonrpc.App.methods()
+        assert names == ["users.create", "users.find", "list", "count", "reset", "ping", "broken_raw"]
+    }
+}
+
+test "zero-parameter methods accept absent, null, and empty object params and reject invalid ones" {
+    provide { MemoryRecorder, UsersLive, Users.JsonRpc.App } {
+        assert shape.jsonrpc.App.call("count", .None) == .Result { raw: "3" }
+        assert shape.jsonrpc.App.call("count", .Some("null")) == .Result { raw: "3" }
+        assert shape.jsonrpc.App.call("count", .Some("{}")) == .Result { raw: "3" }
+        assert shape.jsonrpc.App.call("count", .Some(" { } ")) == .Result { raw: "3" }
+        assert shape.jsonrpc.App.call("reset", .None) == .Result { raw: "null" }
+        assert Recorder.events() == ["reset"]
+
+        for bad_raw in [r#"{"extra":1}"#, "[]", "123", "oops", "{}{}"] {
+            let outcome = shape.jsonrpc.App.call("reset", .Some(bad_raw.clone()))
+            let .Error { error } = outcome else { assert(false); return }
+            assert error.code == jsonrpc.ERR_INVALID_PARAMS
+            let details = parse_err_data(error)?
+            assert details.issues.len() > 0
+        }
+        // Invalid calls must not have executed reset again.
+        assert Recorder.events() == ["reset"]
+    }
+}
+
+test "single struct param normalizes, validates, and returns structured shape.Error in data" {
+    provide { MemoryRecorder, UsersLive, Users.JsonRpc.App } {
+        let good = shape.jsonrpc.App.call("users.create", .Some(r#"{"name":" Ada ","age":36}"#))
+        assert good == .Result { raw: r#""Welcome, Ada""# }
+        assert Recorder.events() == ["create:Ada"]
+
+        // Defaults-only struct accepts omitted params.
+        assert shape.jsonrpc.App.call("list", .None) == .Result { raw: r#""all:10""# }
+        assert shape.jsonrpc.App.call("list", .Some(r#"{"limit":25}"#)) == .Result { raw: r#""all:25""# }
+
+        // Multiple validation issues reported in error.data; service method does not run.
+        let bad = shape.jsonrpc.App.call("users.create", .Some(r#"{"name":" A ","age":3}"#))
+        let .Error { error } = bad else { assert(false); return }
+        assert error.code == jsonrpc.ERR_INVALID_PARAMS
+        assert error.message == "Invalid params"
+        let details = parse_err_data(error)?
+        assert details.issues.len() == 2
+        assert details.issues[0].path == "/name" && details.issues[0].code == .MinLen
+        assert details.issues[1].path == "/age" && details.issues[1].code == .Min
+        assert Recorder.events() == ["create:Ada"]
+
+        // Malformed / wrong-type params fail with -32602.
+        for raw in ["{}", "[]", "oops", r#"{"name":"Ada","age":"36"}"#] {
+            let .Error { error } = shape.jsonrpc.App.call("users.create", .Some(raw.clone())) else { assert(false); return }
+            assert error.code == jsonrpc.ERR_INVALID_PARAMS
+        }
+    }
+}
+
+test "single non-struct and multi-param methods decode by name with prefixed issue paths" {
+    provide { EditorLive, Editor.JsonRpc.App } {
+        assert shape.jsonrpc.App.call("edit", .Some(r#"{"id":7,"edit":{"name":" Ada "},"note":"hi"}"#))
+            == .Result { raw: r#""7 Ada hi""# }
+        assert shape.jsonrpc.App.call("edit", .Some(r#"{"id":7,"edit":{"name":"Ada"}}"#))
+            == .Result { raw: r#""7 Ada -""# }
+        assert shape.jsonrpc.App.call("greet", .Some(r#"{"name":"Ada"}"#))
+            == .Result { raw: r#""Hello, Ada""# }
+        assert shape.jsonrpc.App.call("maybe_greet", .None)
+            == .Result { raw: r#""Hello, guest""# }
+        assert shape.jsonrpc.App.call("maybe_greet", .Some(r#"{"name":"Ada"}"#))
+            == .Result { raw: r#""Hello, Ada""# }
+        assert shape.jsonrpc.App.call("total", .Some(r#"{"numbers":[1,2,3]}"#))
+            == .Result { raw: "3" }
+        assert shape.jsonrpc.App.call("move_folder", .Some(r#"{"from":{"name":"a","inside":[{"name":"b"}]},"to":{"name":"c"}}"#))
+            == .Result { raw: r#""b to c""# }
+        assert shape.jsonrpc.App.call("all_optional", .None)
+            == .Result { raw: r#""0:-""# }
+        assert shape.jsonrpc.App.call("all_optional", .Some(r#"{"a":42}"#))
+            == .Result { raw: r#""42:-""# }
+
+        for (raw, want_path, want_code) in [
+            (r#"{"id":7,"edit":{"name":" A "}}"#, "/edit/name", shape.IssueCode.MinLen),
+            (r#"{"id":"7","edit":{"name":"Ada"}}"#, "/id", shape.IssueCode.Decode),
+            (r#"{"edit":{"name":"Ada"}}"#, "/id", shape.IssueCode.Missing),
+            (r#"{"id":null,"edit":{"name":"Ada"}}"#, "/id", shape.IssueCode.Decode),
+            ("[]", "", shape.IssueCode.Decode),
+            ("oops", "", shape.IssueCode.Decode),
+        ] {
+            let .Error { error } = shape.jsonrpc.App.call("edit", .Some(raw.clone())) else { assert(false); return }
+            assert error.code == jsonrpc.ERR_INVALID_PARAMS
+            let details = parse_err_data(error)?
+            assert details.issues[0].path == want_path && details.issues[0].code == want_code
+        }
+    }
+}
+
+test "custom error types and jsonrpc.RpcError map cleanly to JSON-RPC error objects" {
+    provide { FailingLive, Failing.JsonRpc.App } {
+        let cases: [(u64, i32, str)] = [
+            (0, -32001, "Not found"),
+            (1, -32002, "Ada is taken"),
+            (2, -32003, "Limit reached"),
+            (3, -32099, "Direct rpc error"),
+            (4, -32010, "The user is locked"),
+        ]
+        for (id, code, msg) in cases {
+            let .Error { error } = shape.jsonrpc.App.call("many", .Some("{\"id\":$id}")) else { assert(false); return }
+            assert error.code == code && error.message == msg
+            if id == 2 {
+                assert error.decode_data<LimitInfo>()? == .Some(LimitInfo { max: 5 })
+            }
+            if id <= 2 {
+                let .Error { error: e1 } = shape.jsonrpc.App.call("one", .Some("{\"id\":$id}")) else { assert(false); return }
+                assert e1.code == code && e1.message == msg
+            }
+        }
+        assert shape.jsonrpc.App.call("many", .Some(r#"{"id":9}"#)) == .Result { raw: r#""fine""# }
+        let .Error { error: plain_err } = shape.jsonrpc.App.call("plain", .None) else { assert(false); return }
+        assert plain_err.code == -32010 && plain_err.message == "The user is locked"
+    }
+}
+
+test "handle_str handles full JSON-RPC 2.0 wire requests, ids, outcomes, and errors" {
+    provide { MemoryRecorder, UsersLive, Users.JsonRpc.App } {
+        // Integer id + struct result
+        let .Some(r1) = shape.jsonrpc.handle_str(r#"{"jsonrpc":"2.0","id":1,"method":"users.find","params":{"id":1}}"#) else {
+            assert(false); return
+        }
+        let resp1 = jsonrpc.parse_response(r1)?
+        assert resp1.id == jsonrpc.Id.int(1)
+        assert resp1.decode_result<Found>()? == Found { id: 1, name: "Ada" }
+
+        // String id + unit result -> null
+        let .Some(r2) = shape.jsonrpc.handle_str(r#"{"jsonrpc":"2.0","id":"req-2","method":"reset"}"#) else {
+            assert(false); return
+        }
+        let resp2 = jsonrpc.parse_response(r2)?
+        assert resp2.id == jsonrpc.Id.str("req-2")
+        assert resp2.outcome == .Result { raw: "null" }
+        assert Recorder.events() == ["reset"]
+
+        // Null id + custom Outcome
+        let .Some(r3) = shape.jsonrpc.handle_str(r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#) else {
+            assert(false); return
+        }
+        let resp3 = jsonrpc.parse_response(r3)?
+        assert resp3.id == jsonrpc.Id.null()
+        assert resp3.outcome == .Result { raw: r#"{"ok":true}"# }
+
+        // Invalid custom raw Outcome turns into -32603 Internal error
+        let .Some(r4) = shape.jsonrpc.handle_str(r#"{"jsonrpc":"2.0","id":4,"method":"broken_raw"}"#) else {
+            assert(false); return
+        }
+        let resp4 = jsonrpc.parse_response(r4)?
+        let .Some(err4) = resp4.error() else { assert(false); return }
+        assert err4.code == jsonrpc.ERR_INTERNAL_ERROR
+
+        // Unknown method -> -32601
+        let .Some(r5) = shape.jsonrpc.handle_str(r#"{"jsonrpc":"2.0","id":5,"method":"does.not.exist"}"#) else {
+            assert(false); return
+        }
+        let resp5 = jsonrpc.parse_response(r5)?
+        let .Some(err5) = resp5.error() else { assert(false); return }
+        assert err5.code == jsonrpc.ERR_METHOD_NOT_FOUND
+        assert err5.message.contains("does.not.exist")
+
+        // Validation failure -> -32602 with shape.Error JSON in data
+        let .Some(r6) = shape.jsonrpc.handle_str(r#"{"jsonrpc":"2.0","id":6,"method":"users.create","params":{"name":"A","age":10}}"#) else {
+            assert(false); return
+        }
+        let resp6 = jsonrpc.parse_response(r6)?
+        let .Some(err6) = resp6.error() else { assert(false); return }
+        assert err6.code == jsonrpc.ERR_INVALID_PARAMS
+        let details = parse_err_data(err6)?
+        assert details.issues.len() == 2
+        assert details.issues[0].path == "/name"
+        assert details.issues[1].path == "/age"
+    }
+}
+
+test "parse errors and invalid requests map to -32700 and -32600" {
+    provide { MemoryRecorder, UsersLive, Users.JsonRpc.App } {
+        // Malformed JSON -> -32700
+        for bad_json in ["{", r#"{"jsonrpc":"2.0","id":1,"method":"count"} trailing"#, ""] {
+            let .Some(raw) = shape.jsonrpc.handle_str(bad_json) else { assert(false); return }
+            let resp = jsonrpc.parse_response(raw)?
+            assert resp.id == jsonrpc.Id.null()
+            let .Some(err) = resp.error() else { assert(false); return }
+            assert err.code == jsonrpc.ERR_PARSE_ERROR
+        }
+
+        // Valid JSON but invalid JSON-RPC 2.0 request -> -32600
+        for invalid_req in [
+            r#"{"jsonrpc":"1.0","id":1,"method":"count"}"#,
+            r#"{"jsonrpc":"2.0","id":1}"#,
+            "123",
+            "[]",
+        ] {
+            let .Some(raw) = shape.jsonrpc.handle_str(invalid_req) else { assert(false); return }
+            let resp = jsonrpc.parse_response(raw)?
+            let .Some(err) = resp.error() else { assert(false); return }
+            assert err.code == jsonrpc.ERR_INVALID_REQUEST
+        }
+
+        // Payload limit via handle_str_with -> -32600
+        let tiny = jsonrpc.Options.default().with_max_payload_bytes(16)
+        let .Some(raw) = shape.jsonrpc.handle_str_with(r#"{"jsonrpc":"2.0","id":1,"method":"count"}"#, tiny) else {
+            assert(false); return
+        }
+        let resp = jsonrpc.parse_response(raw)?
+        let .Some(err) = resp.error() else { assert(false); return }
+        assert err.code == jsonrpc.ERR_INVALID_REQUEST
+    }
+}
+
+test "notifications execute side effects and return None without touching output buffer" {
+    provide { MemoryRecorder, UsersLive, Users.JsonRpc.App } {
+        assert shape.jsonrpc.handle_str(r#"{"jsonrpc":"2.0","method":"users.create","params":{"name":" Ada ","age":36}}"#).is_none()
+        assert Recorder.events() == ["create:Ada"]
+
+        // Notification with invalid params returns None and does NOT run the method.
+        assert shape.jsonrpc.handle_str(r#"{"jsonrpc":"2.0","method":"users.create","params":{"name":"A","age":36}}"#).is_none()
+        assert Recorder.events() == ["create:Ada"]
+
+        // Notification for unknown method returns None.
+        assert shape.jsonrpc.handle_str(r#"{"jsonrpc":"2.0","method":"unknown"}"#).is_none()
+
+        // handle_into leaves buffer untouched on notification.
+        let out = std.bytes.Bytes.new()
+        let wrote = shape.jsonrpc.handle_into(r#"{"jsonrpc":"2.0","method":"reset"}"#, mut out)
+        assert !wrote && out.len() == 0
+        assert Recorder.events() == ["create:Ada", "reset"]
+    }
+}
+
+test "batch requests dispatch mixed items and suppress response for notification-only batches" {
+    provide { MemoryRecorder, UsersLive, Users.JsonRpc.App } {
+        let batch = r#"[
+            {"jsonrpc":"2.0","id":1,"method":"count"},
+            {"jsonrpc":"2.0","method":"reset"},
+            {"jsonrpc":"2.0","id":"bad-params","method":"users.create","params":{"name":"A","age":36}},
+            {"jsonrpc":"2.0","id":2,"method":"nope"},
+            {"jsonrpc":"2.0","id":3}
+        ]"#
+        let .Some(raw_bytes) = shape.jsonrpc.handle_bytes(batch) else { assert(false); return }
+        let packet = jsonrpc.parse_response_packet_bytes(raw_bytes.view_of())?
+        let .Batch { responses } = packet else { assert(false); return }
+        assert responses.len() == 4
+        assert responses[0].id == jsonrpc.Id.int(1) && responses[0].decode_result<u64>()? == 3
+        assert responses[1].id == jsonrpc.Id.str("bad-params")
+        assert responses[1].error().is_some()
+        let .Some(e1) = responses[1].error() else { assert(false); return }
+        assert e1.code == jsonrpc.ERR_INVALID_PARAMS
+        let .Some(e2) = responses[2].error() else { assert(false); return }
+        assert responses[2].id == jsonrpc.Id.int(2) && e2.code == jsonrpc.ERR_METHOD_NOT_FOUND
+        let .Some(e3) = responses[3].error() else { assert(false); return }
+        assert e3.code == jsonrpc.ERR_INVALID_REQUEST
+        // The notification inside the batch ran.
+        assert Recorder.events() == ["reset"]
+
+        // Notification-only batch returns None.
+        let notes_only = r#"[
+            {"jsonrpc":"2.0","method":"reset"},
+            {"jsonrpc":"2.0","method":"users.create","params":{"name":"Grace","age":40}}
+        ]"#
+        assert shape.jsonrpc.handle_str(notes_only).is_none()
+        assert Recorder.events() == ["reset", "reset", "create:Grace"]
+    }
+}
+
+test "unexpected params use bounded JSON Pointer segments" {
+    provide { MemoryRecorder, UsersLive, Users.JsonRpc.App } {
+        let .Some(raw) = shape.jsonrpc.handle_str(
+            r#"{"jsonrpc":"2.0","id":1,"method":"reset","params":{"a/b~c":1}}"#,
+        ) else { assert false; return }
+        let .Some(err) = jsonrpc.parse_response(raw)?.error() else { assert false; return }
+        assert err.code == jsonrpc.ERR_INVALID_PARAMS
+        assert parse_err_data(err)?.issues[0].path == "/a~1b~0c"
+
+        let key = ""
+        for _ in 0..2048 { key.push("/") }
+        let .Error { error } = shape.jsonrpc.App.call("reset", .Some("{\"$key\":1}")) else { assert false; return }
+        let issue = parse_err_data(error)?.issues[0]
+        assert issue.path == ""
+        assert issue.code is .LimitExceeded
+        assert Recorder.events().is_empty()
+    }
+}
+
+test "duplicate named arguments cannot override invalid values" {
+    provide { EditorLive, Editor.JsonRpc.App } {
+        let .Some(raw) = shape.jsonrpc.handle_str(
+            r#"{"jsonrpc":"2.0","id":1,"method":"edit","params":{"id":"bad","id":7,"edit":{"name":"Ada"}}}"#,
+        ) else { assert false; return }
+        let .Some(err) = jsonrpc.parse_response(raw)?.error() else { assert false; return }
+        assert err.code == jsonrpc.ERR_INVALID_PARAMS
+        assert parse_err_data(err)?.issues[0].path == "/id"
+        let .Error { error } = shape.jsonrpc.App.call("maybe_greet", .Some(r#"{"name":"a","name":"a"}"#))
+            else { assert false; return }
+        assert parse_err_data(error)?.issues[0].path == "/name"
+    }
+}

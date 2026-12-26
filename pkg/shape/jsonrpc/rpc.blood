@@ -1,0 +1,470 @@
+namespace shape.jsonrpc
+
+// --- JSON-RPC 2.0 methods ---
+
+/// The JSON-RPC 2.0 methods of a program. `@derive(shape.jsonrpc.Methods)` writes
+/// `{T}.JsonRpc.App`, a layer of it.
+pub service App {
+    /// Names of every registered JSON-RPC method.
+    fn methods() -> Vec<str>
+    /// Invoke one method with optional raw JSON `params`. Invalid input returns an error outcome
+    /// with code `-32602` carrying the structured `shape.Error` JSON in `data`, and the method
+    /// does not run. Unknown methods return `-32601`.
+    fn call(method: str, params: Option<str>) -> jsonrpc.Outcome
+}
+
+/// Converts a service operation's error into a JSON-RPC 2.0 error object. Implement it for your
+/// own error types. The message and data leave your program, so keep secrets and internal details
+/// out of them.
+pub trait RpcError {
+    fn to_rpc_error(e: Self) -> jsonrpc.RpcError
+}
+
+impl RpcError for jsonrpc.RpcError {
+    fn to_rpc_error(e: Self) -> jsonrpc.RpcError { e.clone() }
+}
+
+/// Options of one JSON-RPC method: `@shape.jsonrpc.method(name: "math.add")`.
+pub trait method {}
+
+// --- Transport-independent JSON-RPC 2.0 dispatch ---
+
+/// Handles one incoming JSON-RPC 2.0 UTF-8 string payload (single request, notification, or batch).
+/// Returns `.Some(json)` when a response must be sent, or `.None` for notification-only payloads.
+pub fn handle_str(payload: str) -> Option<str> needs { App } {
+    handle_str_with(payload, jsonrpc.Options.default())
+}
+
+/// Handles one incoming JSON-RPC 2.0 UTF-8 string payload with explicit decode limits.
+pub fn handle_str_with(payload: str, options: jsonrpc.Options) -> Option<str> needs { App } {
+    let out = std.bytes.Bytes.new()
+    if !handle_into_with(payload, options, mut out) { return .None }
+    let text = try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => r#"{"jsonrpc":"2.0","error":{"code":-32603,"message":"Internal error"},"id":null}"#
+    }
+    .Some(text)
+}
+
+/// Handles one incoming JSON-RPC 2.0 byte payload (single request, notification, or batch).
+/// Returns `.Some(bytes)` when a response must be sent, or `.None` for notification-only payloads.
+pub fn handle_bytes(payload: [u8]) -> Option<std.bytes.Bytes> needs { App } {
+    handle_bytes_with(payload, jsonrpc.Options.default())
+}
+
+/// Handles one incoming JSON-RPC 2.0 byte payload with explicit decode limits.
+pub fn handle_bytes_with(payload: [u8], options: jsonrpc.Options) -> Option<std.bytes.Bytes> needs { App } {
+    let out = std.bytes.Bytes.new()
+    if !handle_into_with(payload, options, mut out) { return .None }
+    .Some(out)
+}
+
+/// Handles one incoming JSON-RPC 2.0 byte payload, appending the outgoing response bytes to `out`.
+/// Returns `true` if a response was written, or `false` if no response must be sent (leaving `out`
+/// untouched).
+pub fn handle_into(payload: [u8], mut out: std.bytes.Bytes) -> bool needs { App } {
+    handle_into_with(payload, jsonrpc.Options.default(), mut out)
+}
+
+/// Handles one incoming JSON-RPC 2.0 byte payload with explicit decode limits, appending the
+/// outgoing response bytes to `out`.
+pub fn handle_into_with(payload: [u8], options: jsonrpc.Options, mut out: std.bytes.Bytes) -> bool needs { App } {
+    let incoming = try {
+        jsonrpc.parse_incoming_bytes_with(payload, options)?
+    } catch {
+        jsonrpc.Error { kind, .. } => {
+            jsonrpc.encode_error_into(jsonrpc.Id.null(), parse_error_to_rpc(kind), mut out)
+            return true
+        }
+    }
+    match move incoming {
+        .Single { item } => dispatch_single(move item, mut out),
+        .Batch { items } => dispatch_batch(move items, mut out),
+    }
+}
+
+priv fn parse_error_to_rpc(kind: jsonrpc.ErrorKind) -> jsonrpc.RpcError {
+    match kind {
+        .ParseError => jsonrpc.RpcError.parse_error(),
+        .PayloadTooLarge => jsonrpc.RpcError.invalid_request_msg("payload exceeds maximum size"),
+        .BatchTooLarge => jsonrpc.RpcError.invalid_request_msg("batch exceeds maximum length"),
+        _ => jsonrpc.RpcError.invalid_request(),
+    }
+}
+
+priv fn dispatch_single(move item: jsonrpc.IncomingItem, mut out: std.bytes.Bytes) -> bool needs { App } {
+    match move item {
+        .Request { request } => {
+            let outcome = App.call(request.method, request.params)
+            write_outcome(request.id, outcome, mut out)
+            true
+        }
+        .Notification { notification } => {
+            let _ = App.call(notification.method, notification.params)
+            false
+        }
+        .Invalid { id, error } => {
+            jsonrpc.encode_error_into(id, error, mut out)
+            true
+        }
+    }
+}
+
+priv fn dispatch_batch(move items: Vec<jsonrpc.IncomingItem>, mut out: std.bytes.Bytes) -> bool needs { App } {
+    let emitted: u64 = 0
+    for item in items {
+        match item {
+            .Notification { notification } => {
+                let _ = App.call(notification.method, notification.params)
+            }
+            .Request { request } => {
+                if emitted == 0 { out.push_byte('[') } else { out.push_byte(',') }
+                let outcome = App.call(request.method, request.params)
+                write_outcome(request.id, outcome, mut out)
+                emitted += 1
+            }
+            .Invalid { id, error } => {
+                if emitted == 0 { out.push_byte('[') } else { out.push_byte(',') }
+                jsonrpc.encode_error_into(id, error, mut out)
+                emitted += 1
+            }
+        }
+    }
+    if emitted == 0 { return false }
+    out.push_byte(']')
+    true
+}
+
+priv fn write_outcome(id: jsonrpc.Id, outcome: jsonrpc.Outcome, mut out: std.bytes.Bytes) {
+    match outcome {
+        .Result { raw } => {
+            try {
+                jsonrpc.encode_result_raw_into(id, raw, mut out)?
+            } catch {
+                jsonrpc.Error { .. } => {
+                    jsonrpc.encode_error_into(id, jsonrpc.RpcError.internal_error("invalid result JSON"), mut out)
+                }
+            }
+        }
+        .Error { error } => jsonrpc.encode_error_into(id, error, mut out),
+    }
+}
+
+// --- What generated code calls ---
+
+// `shape.jsonrpc.internal` is public only because generated code compiles outside this package.
+// It can change at any time, so never call it by hand.
+
+priv fn invalid_params(bad: shape.Error) -> jsonrpc.RpcError {
+    jsonrpc.RpcError.with_data(jsonrpc.ERR_INVALID_PARAMS, "Invalid params", bad)
+}
+
+priv fn parse_json_value(raw: str) -> std.json.Value fails { jsonrpc.RpcError } {
+    std.json.Value.parse(raw) catch {
+        bad => fail invalid_params(shape.Error.from_json_bad(bad, shape.Limits.default().max_path_bytes))
+    }
+}
+
+priv fn is_record_description(desc: shape.Description) -> bool {
+    match desc.root() {
+        .Named { id } => match desc.find_def(id) {
+            .Some(def) => def.kind is .Record { .. },
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+/// Checks params for a method with no parameters: accepts absent, `null`, or `{}`.
+pub fn shape.jsonrpc.internal.no_params(params: Option<str>) fails { jsonrpc.RpcError } {
+    let .Some(raw) = params else { return }
+    let parsed = parse_json_value(raw)?
+    if parsed.is_null() { return }
+    if parsed is .Object { keys, .. } {
+        if keys.len() == 0 { return }
+        let ctx = shape.Context.new(shape.Limits.default()) catch { err => fail invalid_params(err) }
+        if ctx.push_key(keys[0]) {
+            ctx.record(.Decode, "Unexpected parameter")
+            ctx.pop_segment()
+        }
+        ctx.finish() catch { err => fail invalid_params(err) }
+        return
+    }
+    fail invalid_params(shape.Error.single("", .Decode, "Must be an empty object or null"))
+}
+
+/// The input of an operation with one argument, normalized and checked.
+pub fn shape.jsonrpc.internal.input<T: std.Json + shape.Validate + shape.Describe>(
+    params: Option<str>, name: str, optional: bool,
+) -> T fails { jsonrpc.RpcError } {
+    if (try shape.describe<T>()) is .Ok(desc) {
+        if is_record_description(desc) {
+            let raw = params ?? "{}"
+            return shape.parse<T>(raw) catch { bad => fail invalid_params(bad) }
+        }
+    }
+    shape.jsonrpc.internal.argument<T>(shape.jsonrpc.internal.arguments(params)?, name, optional)?
+}
+
+/// Parses optional `params` as a JSON object (absent `params` becomes an empty object).
+pub fn shape.jsonrpc.internal.arguments(params: Option<str>) -> std.json.Value fails { jsonrpc.RpcError } {
+    let raw = params ?? "{}"
+    let parsed = parse_json_value(raw)?
+    if !parsed.is_object() { fail invalid_params(shape.Error.single("", .Decode, "Must be an object")) }
+    parsed
+}
+
+/// One of several arguments, normalized and checked. The paths of its issues start with its name.
+pub fn shape.jsonrpc.internal.argument<T: std.Json + shape.Validate>(
+    object: std.json.Value, name: str, optional: bool,
+) -> T fails { jsonrpc.RpcError } {
+    let .Object { keys, values } = object else {
+        fail invalid_params(shape.Error.single("", .Decode, "Must be an object"))
+    }
+    let position: Option<u64> = .None
+    for i in 0..keys.len() {
+        if keys[i] != name { continue }
+        if position.is_some() {
+            fail invalid_params(shape.Error.single("/$name", .Decode, "Provide each field only once"))
+        }
+        position = .Some(i)
+    }
+    let field_json = if position is .Some(index) && index < values.len() {
+        std.json.encode(values[index])
+    } else if optional {
+        "null"
+    } else {
+        fail invalid_params(shape.Error.single("/$name", .Missing, "This field is required"))
+    }
+    shape.parse<T>(field_json) catch {
+        err => fail invalid_params(prefix_error_paths(err, name))
+    }
+}
+
+priv fn prefix_error_paths(err: shape.Error, segment: str) -> shape.Error {
+    let prefixed: Vec<shape.Issue> = [
+        shape.Issue { path: "/$segment${issue.path}", ..issue.clone() }
+        for issue in err.issues
+    ]
+    shape.Error { issues: prefixed, truncated: err.truncated }
+}
+
+pub fn shape.jsonrpc.internal.done() -> jsonrpc.Outcome {
+    jsonrpc.Outcome.Result { raw: "null" }
+}
+
+pub fn shape.jsonrpc.internal.json<T: std.Json>(value: T) -> jsonrpc.Outcome {
+    jsonrpc.Outcome.Result { raw: std.json.encode(value) }
+}
+
+pub fn shape.jsonrpc.internal.failed<E: RpcError>(error: E) -> jsonrpc.Outcome {
+    jsonrpc.Outcome.Error { error: E.to_rpc_error(error) }
+}
+
+pub fn shape.jsonrpc.internal.unknown(name: str) -> jsonrpc.Outcome {
+    jsonrpc.Outcome.Error { error: jsonrpc.RpcError.method_not_found_name(name) }
+}
+
+// --- shape.jsonrpc.Methods ---
+
+/// Makes every operation of a service a JSON-RPC 2.0 method. One struct is the whole `params`
+/// object, and other arguments go by their names. Every input is normalized and checked first.
+@deriver(
+    derive_methods,
+    outputs: ["struct {T}.JsonRpc", "layer {T}.JsonRpc.App"],
+    uses: [
+        method, App, jsonrpc.RpcError, jsonrpc.Outcome, std.json.Value,
+        shape.jsonrpc.internal.no_params, shape.jsonrpc.internal.arguments, shape.jsonrpc.internal.argument,
+        shape.jsonrpc.internal.input, shape.jsonrpc.internal.done, shape.jsonrpc.internal.json,
+        shape.jsonrpc.internal.failed, shape.jsonrpc.internal.unknown,
+    ],
+)
+pub trait Methods {}
+
+priv fn derive_methods(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { plan_methods(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn refusal(field: str, move reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason }
+}
+
+priv fn plan_methods(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let .Service { ops, mounts, .. } = info.shape else {
+        fail refusal("", "@derive(shape.jsonrpc.Methods) requires a service")
+    }
+    if mounts.len() > 0 { fail refusal("", "@derive(shape.jsonrpc.Methods) does not support mounted services") }
+    if ops.len() == 0 { fail refusal("", "a service needs at least one operation to expose JSON-RPC methods") }
+
+    let b = std.meta.builder(s)
+    let names: Vec<str> = []
+    let method_items: Vec<std.meta.ListItem> = []
+    let arms: Vec<std.meta.MatchArm> = []
+    for op in ops {
+        check_arguments(s, op)?
+        let rpc_name = method_name(s, op)?
+        if rpc_name.starts_with("rpc.") {
+            fail refusal(op.sig.name, "JSON-RPC reserves names starting with rpc.")
+        }
+        for earlier in names {
+            if earlier == rpc_name {
+                fail refusal(op.sig.name, "duplicate JSON-RPC method name: $rpc_name")
+            }
+        }
+        names.push(rpc_name.clone())
+        method_items.push(.Value { expr: std.meta.str_lit(mut b, rpc_name) })
+        let pat = std.meta.str_pat(mut b, rpc_name)
+        let body = run_method(s, mut b, op)?
+        arms.push(std.meta.arm(mut b, pat, body))
+    }
+
+    let name = std.meta.param(mut b, 0)
+    let unknown = helper(s, mut b, "unknown", [], [std.meta.read_arg(name)])?
+    let other = std.meta.wild_pat(mut b)
+    arms.push(std.meta.arm(mut b, other, unknown))
+
+    let list = std.meta.push_expr(mut b, .List { items: method_items, clause: .None })
+    let call = std.meta.match_expr(mut b, name, arms)
+    let service = std.meta.named_ty(mut b, s.target)
+    std.meta.items(b, [
+        .Struct { name: "${info.name}.JsonRpc", fields: [] },
+        .Layer {
+            name: "${info.name}.JsonRpc.App",
+            params: [],
+            needs: [service],
+            ops: [
+                std.meta.ImplFn { name: "methods", overflow: .Default, body: list },
+                std.meta.ImplFn { name: "call", overflow: .Default, body: call },
+            ],
+            target: .Some(std.meta.declared_use(s, "shape.jsonrpc.App")?),
+        },
+    ])
+}
+
+priv fn check_arguments(s: std.meta.Schema, op: std.meta.OpSig) fails { std.meta.Refused } {
+    for param in op.sig.params {
+        if std.meta.is_inout(param.convention) {
+            fail refusal(param.name, "a JSON-RPC method cannot take a `mut` argument")
+        }
+        if std.meta.instance_item(s, param.ty, "std.FieldPatch").is_some() {
+            fail refusal(param.name, "use `Option` for an optional argument. `std.FieldPatch` works only in a struct")
+        }
+    }
+}
+
+priv fn method_name(s: std.meta.Schema, op: std.meta.OpSig) -> str fails { std.meta.Refused } {
+    let own = std.meta.declared_use(s, "shape.jsonrpc.method")?
+    let chosen: Option<str> = .None
+    for attr in op.attrs {
+        if attr.by.id != own.id { continue }
+        for arg in attr.args {
+            if arg.key != "name" {
+                fail refusal(arg.key, "@shape.jsonrpc.method takes only `name` with a non-empty text")
+            }
+            if chosen.is_some() {
+                fail refusal(arg.key, "@shape.jsonrpc.method has this option twice")
+            }
+            match arg.value {
+                .Str { value } => {
+                    if value == "" {
+                        fail refusal(arg.key, "@shape.jsonrpc.method takes only `name` with a non-empty text")
+                    }
+                    chosen = .Some(value.clone())
+                }
+                _ => fail refusal(arg.key, "@shape.jsonrpc.method takes only `name` with a non-empty text"),
+            }
+        }
+    }
+    chosen ?? op.sig.name.clone()
+}
+
+priv fn helper(
+    s: std.meta.Schema, mut b: std.meta.Builder, name: str, move types: Vec<std.meta.Ty>, move args: Vec<std.meta.CallArg>,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let callee = std.meta.declared_use(s, "shape.jsonrpc.internal.$name")?
+    std.meta.push_expr(mut b, .Call { callee, type_args: types, has_member: false, member: "", args })
+}
+
+priv fn propagate(mut b: std.meta.Builder, value: std.meta.Expr) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .Propagate { value })
+}
+
+priv fn run_method(s: std.meta.Schema, mut b: std.meta.Builder, op: std.meta.OpSig) -> std.meta.Expr fails { std.meta.Refused } {
+    let params = op.sig.params
+    let call_args: Vec<std.meta.CallArg> = []
+    for idx in 0..params.len() {
+        call_args.push(std.meta.CallArg { convention: params[idx].convention, value: std.meta.local(mut b, "rpc_$idx") })
+    }
+    let invoked = std.meta.push_expr(mut b, .Call {
+        callee: s.target, type_args: [], has_member: true, member: op.sig.name.clone(), args: call_args,
+    })
+    if op.sig.fails.len() > 0 { invoked = propagate(mut b, invoked) }
+    let body = answer(s, mut b, op.sig.return_type, invoked)?
+    body = bind_method_params(s, mut b, params, body)?
+    catch_errors(s, mut b, op, body)?
+}
+
+priv fn bind_method_params(
+    s: std.meta.Schema, mut b: std.meta.Builder, params: [std.meta.ParamSig], move body: std.meta.Expr,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let raw = std.meta.param(mut b, 1)
+    if params.len() == 0 {
+        let check = helper(s, mut b, "no_params", [], [std.meta.read_arg(raw)])?
+        return std.meta.block_tail(mut b, [propagate(mut b, check)], body)
+    }
+    let source = if params.len() > 1 { std.meta.local(mut b, "rpc_all") } else { raw }
+    let reader_name = if params.len() > 1 { "argument" } else { "input" }
+    let idx = params.len()
+    while idx > 0 {
+        idx -= 1
+        let p = params[idx]
+        let is_opt = std.meta.instance_item(s, p.ty, "std.Option").is_some()
+        let name_lit = std.meta.str_lit(mut b, p.name)
+        let opt_lit = std.meta.bool_lit(mut b, is_opt)
+        let read_call = helper(s, mut b, reader_name, [p.ty], [
+            std.meta.read_arg(source),
+            std.meta.read_arg(name_lit),
+            std.meta.read_arg(opt_lit),
+        ])?
+        let val_expr = propagate(mut b, read_call)
+        body = std.meta.let_expr(mut b, "rpc_$idx", p.ty, val_expr, body)
+    }
+    if params.len() > 1 {
+        let obj_call = helper(s, mut b, "arguments", [], [std.meta.read_arg(raw)])?
+        let obj_expr = propagate(mut b, obj_call)
+        let value_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "std.json.Value")?)
+        body = std.meta.let_expr(mut b, "rpc_all", value_ty, obj_expr, body)
+    }
+    body
+}
+
+priv fn catch_errors(
+    s: std.meta.Schema, mut b: std.meta.Builder, op: std.meta.OpSig, body: std.meta.Expr,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let own = std.meta.declared_use(s, "jsonrpc.RpcError")?
+    let errors: Vec<std.meta.Def> = []
+    for def in op.sig.fails {
+        if def.id != own.id { errors.push(def) }
+    }
+    errors.push(own)
+    shape.internal.catch_errors(s, mut b, op.sig.name, body, errors, std.meta.declared_use(s, "shape.jsonrpc.internal.failed")?)?
+}
+
+priv fn answer(
+    s: std.meta.Schema, mut b: std.meta.Builder, ty: std.meta.Ty, call: std.meta.Expr,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    match std.meta.ty_node(s, ty) {
+        .Unit => {
+            let done = helper(s, mut b, "done", [], [])?
+            std.meta.block_tail(mut b, [call], done)
+        }
+        .Named { def, .. } => if std.meta.def_info(s, def).path == "jsonrpc.Outcome" {
+            call
+        } else {
+            helper(s, mut b, "json", [ty], [std.meta.read_arg(call)])?
+        },
+        _ => helper(s, mut b, "json", [ty], [std.meta.read_arg(call)])?,
+    }
+}
