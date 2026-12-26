@@ -730,3 +730,36 @@ test "dynamic record validates all 12 new format types and all 6 new string rule
     assert err2.issues[1].path == "/token" && err2.issues[1].code == .Alphanumeric
     assert err2.issues[2].path == "/token" && err2.issues[2].code == .Lowercase
 }
+
+test "rules on enum names apply to both external spellings and aliases" {
+    let role = Model.r#enum("Role").unit("admin").unit("ME").build()?
+    let alias = Model.value("Name", TypeRef.named("Role")).include(role).lowercase().build()?
+    let user = Model.record("User").include(role).field(Field.model("role", "Role").lowercase()).build()?
+    for raw in [r#""ME""#, r#"{"ME":{}}"#] {
+        assert !alias.is_valid_json(raw)
+        let bad = try user.validate_json("{\"role\":$raw}")
+        assert bad is .Err(err) && err.issues[0].code == .Lowercase && err.issues[0].path == "/role"
+    }
+    assert alias.is_valid_json(r#"{"admin":{}}"#)
+    let slug = Model.value("SlugName", TypeRef.named("Role")).include(role).format("slug").build()?
+    assert !slug.is_valid_json(r#"{"ME":{}}"#)
+}
+
+test "alias item rules follow nested maps and retain the full path" {
+    let rules = shape.internal.with_item_constraints(Constraints { min_items: .Some(1) }, Constraints { not_blank: true })
+    let g = GraphBuilder.new()
+    g.add_type(TypeSchema { id: "Rows", name: "Rows", kind: .Value {
+        inner: TypeRef.list(TypeRef.map(.Str)), format: .None, constraints: Constraints {},
+    } })
+    g.add_type(TypeSchema { id: "Outer", name: "Outer", kind: .Value {
+        inner: TypeRef.named("Rows"), format: .None,
+        constraints: shape.internal.with_item_constraints(Constraints {}, rules),
+    } })
+    let d = g.finish(TypeRef.named("Outer"))?
+    assert d.is_valid_json(r#"[{"x":"ok"}]"#)
+    assert !d.is_valid_json("[{}]")
+    let .Err(bad) = try d.validate_json(r#"[{"k/l":"  "},{}]"#) else { assert(false); return }
+    assert bad.issues.len() == 2
+    assert bad.issues[0].path == "/0/k~1l" && bad.issues[0].code == .NotBlank
+    assert bad.issues[1].path == "/1" && bad.issues[1].code == .MinItems
+}

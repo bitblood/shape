@@ -156,14 +156,14 @@ priv fn validate_variant_dyn(
     }
 }
 
-priv fn check_value_format(format: Option<str>, val: std.json.Value, mut ctx: Context) {
-    if format is .Some(fmt) {
-        if val is .Str { value } {
-            if !check_builtin_format_by_name(fmt, value) {
-                ctx.record(.Format, format_message(fmt))
-            }
-        }
+priv fn check_value_format(format: Option<str>, val: std.json.Value, mut ctx: Context, text_enum: bool = false) {
+    let .Some(fmt) = format else { return }
+    let valid = match val {
+        .Str { value } => check_builtin_format_by_name(fmt, value),
+        .Object { keys, .. } if text_enum && keys.len() == 1 => check_builtin_format_by_name(fmt, keys[0]),
+        _ => true,
     }
+    if !valid { ctx.record(.Format, format_message(fmt)) }
 }
 
 // Follow checked aliases iteratively. Recursive records can reach the same
@@ -193,9 +193,9 @@ priv fn validate_named_dyn(
     while n > 0 && !ctx.stopped() && ctx.issue_count() == before {
         n -= 1
         if d.defs[aliases[n]].kind is .Value { constraints, format, .. } {
-            check_ref_siblings(constraints, d.index.targets[pos], val, mut ctx)
+            check_ref_siblings(d, constraints, pos, val, mut ctx)
             if !ctx.stopped() && ctx.issue_count() == before {
-                check_value_format(format, val, mut ctx)
+                check_value_format(format, val, mut ctx, d.index.targets[pos].text_enum)
             }
         }
         pos = aliases[n]
@@ -221,50 +221,74 @@ priv fn item_constraints(c: Constraints) -> Constraints {
 
 // A reference can add constraints to the target. Apply these only after
 // validating the target and without walking its children a second time.
-priv fn check_ref_siblings(c: Constraints, target: ReferenceTarget, val: std.json.Value, mut ctx: Context) {
-    if c == (Constraints {}) {
-        return
-    }
-    match val {
-        .Str { value } => check_str_constraints_dyn(value, c, mut ctx),
-        .Number { value } => {
-            let dec = if target.float_bits > 0 {
-                float_as_decimal(value.text, target.float_bits)
-            } else {
-                (try shape.internal.parse_exact_decimal(value.text)).ok()
-            }
-            if dec is .Some(d) { check_num_constraints_dyn(d, c, mut ctx) }
+priv fn check_ref_siblings(d: Description, c: Constraints, pos: u64, val: std.json.Value, mut ctx: Context) {
+    if !has_rules(c) { return }
+    let target = d.index.targets[pos]
+    if target.text_enum {
+        // Both "Name" and {"Name":{}} carry the same text after decoding.
+        match val {
+            .Str { value } => check_str_constraints_dyn(value, c, mut ctx),
+            .Object { keys, .. } if keys.len() == 1 => check_str_constraints_dyn(keys[0], c, mut ctx),
+            _ => (),
         }
-        .List { items } => {
+    } else if d.defs[target.base].kind is .Value { inner, .. } {
+        check_extra_rules(d, inner, c, val, mut ctx, target.unique)
+    }
+}
+
+// Carry the actual item type down through nested collections. The underlying
+// values have already decoded, so visit only levels with additional rules.
+priv fn check_extra_rules(
+    d: Description, ty: TypeRef, c: Constraints, val: std.json.Value, mut ctx: Context, unique: bool = false,
+) {
+    match ty {
+        .Nullable { inner } => {
+            if !(val is .Null) { check_extra_rules(d, inner.view(), c, val, mut ctx, unique) }
+        }
+        .Named { id } => {
+            if position_of(d, id) is .Some(pos) { check_ref_siblings(d, c, pos, val, mut ctx) }
+        }
+        .Vec { item } => {
+            let .List { items } = val else { return }
             check_items_dyn(items.len(), c, mut ctx)
-            if c.unique_items && !target.unique && ctx.enter_container() {
-                check_unique_values(items.slice(0, items.len()), target.item_float_bits, mut ctx)
+            if c.unique_items && !unique && ctx.enter_container() {
+                check_unique_values(items.slice(0, items.len()), float_bits_of(d, item.view()), mut ctx)
                 ctx.leave_container()
             }
             if c.items is .Some(each) {
                 for i in 0..items.len() {
                     if ctx.stopped() || !ctx.push_index(i) { break }
-                    check_ref_siblings(each.view(), ReferenceTarget { float_bits: target.item_float_bits }, items[i], mut ctx)
+                    check_extra_rules(d, item.view(), each.view(), items[i], mut ctx)
                     ctx.pop_segment()
                 }
             }
         }
-        .Object { keys, values } => {
-            if target.is_map {
-                let replaced = replaced_values(keys.slice(0, keys.len()))
-                let count = keys.len() - replaced.count { gone => gone }
-                check_items_dyn(count, c, mut ctx)
-                if c.items is .Some(each) {
-                    for i in 0..keys.len() {
-                        if !replaced.is_empty() && replaced[i] { continue }
-                        if ctx.stopped() || !ctx.push_key(keys[i]) { break }
-                        check_ref_siblings(each.view(), ReferenceTarget { float_bits: target.item_float_bits }, values[i], mut ctx)
-                        ctx.pop_segment()
-                    }
+        .Map { value } => {
+            let .Object { keys, values } = val else { return }
+            let replaced = replaced_values(keys.slice(0, keys.len()))
+            check_items_dyn(keys.len() - replaced.count { gone => gone }, c, mut ctx)
+            if c.items is .Some(each) {
+                for i in 0..keys.len() {
+                    if !replaced.is_empty() && replaced[i] { continue }
+                    if ctx.stopped() || !ctx.push_key(keys[i]) { break }
+                    check_extra_rules(d, value.view(), each.view(), values[i], mut ctx)
+                    ctx.pop_segment()
                 }
             }
         }
-        _ => {}
+        .Str => {
+            if val is .Str { value } { check_str_constraints_dyn(value, c, mut ctx) }
+        }
+        .Int { .. } | .Float { .. } => {
+            let .Number { value } = val else { return }
+            let dec = if ty is .Float { bits } {
+                float_as_decimal(value.text, bits)
+            } else {
+                (try shape.internal.parse_exact_decimal(value.text)).ok()
+            }
+            if dec is .Some(n) { check_num_constraints_dyn(n, c, mut ctx) }
+        }
+        .Bool => (),
     }
 }
 
@@ -412,7 +436,7 @@ priv fn validate_type_ref_dyn(
             let before = ctx.issue_count()
             validate_named_dyn(d, idx, val, mut ctx)
             if !ctx.stopped() && ctx.issue_count() == before {
-                check_ref_siblings(c, d.index.targets[idx], val, mut ctx)
+                check_ref_siblings(d, c, idx, val, mut ctx)
             }
         }
     }
@@ -1035,10 +1059,11 @@ priv struct DefinitionIndex {
 @derive(Copy, Eq)
 priv struct ReferenceTarget {
     is_map: bool = false
+    text_enum: bool = false
     unique: bool = false
-    // Width of the float this is, or that its items are. Zero means it is no float.
+    // Position of the definition at the end of the alias chain.
+    base: u64 = 0
     float_bits: u8 = 0
-    item_float_bits: u8 = 0
 }
 
 priv fn float_bits_of(d: Description, ty: TypeRef) -> u8 {
@@ -1049,15 +1074,6 @@ priv fn float_bits_of(d: Description, ty: TypeRef) -> u8 {
             .Some(pos) => d.index.targets[pos].float_bits,
             .None => 0,
         },
-        _ => 0,
-    }
-}
-
-priv fn item_float_bits_of(d: Description, ty: TypeRef) -> u8 {
-    match ty {
-        .Vec { item } => float_bits_of(d, item.view()),
-        .Map { value } => float_bits_of(d, value.view()),
-        .Nullable { inner } => item_float_bits_of(d, inner.view()),
         _ => 0,
     }
 }
@@ -1162,16 +1178,12 @@ priv fn index_aliases(mut d: Description) fails { Error } {
             // `inner` ends the chain here, so this needs no other target.
             target.float_bits = float_bits_of(d, inner)
             if constraints.unique_items { target.unique = true }
+        } else if d.defs[pos].kind is .Enum { variants, tag, .. } {
+            target.text_enum = tag.is_none() && all_unit_variants(variants)
         }
+        target.base = pos
         targets.push(target)
     }
     d.index.aliases = aliases
     d.index.targets = targets
-    // Items may refer to any definition, so this needs the facts of all of them.
-    for i in 0..d.defs.len() {
-        let pos = i
-        while d.index.aliases[pos] is .Some(next) { pos = next }
-        let bits = if d.defs[pos].kind is .Value { inner, .. } { item_float_bits_of(d, inner) } else { 0 }
-        d.index.targets[i].item_float_bits = bits
-    }
 }
