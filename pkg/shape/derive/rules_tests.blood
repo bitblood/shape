@@ -497,3 +497,25 @@ test "required text cannot contradict character rules" {
     assert accepts(.Str, T_STR, [text_opt("contains", "1"), bool_opt("lowercase", true), bool_opt("uppercase", true)])
     assert accepts(.Str, T_STR, [text_opt("contains", "é"), int_opt("max_len", 1)])
 }
+
+test "incompatible case transforms and transforms directly on variants are refused" {
+    refuses(.Str, T_STR, [bool_opt("to_lower", true), bool_opt("to_upper", true)], "cannot both be true")
+    let s = sample([], [])
+    let transform = std.meta.AttrArg { key: "transform", value: .Fn { def: std.meta.Def { id: 0 } } }
+    for on_variant in [false, true] {
+        let v = std.meta.Variant {
+            name: "Note", attrs: if on_variant { [transform.clone()] } else { [] },
+            fields: [mk_field("text", T_STR, if on_variant { [] } else { [transform.clone()] })],
+        }
+        s.defs[0].shape = .Enum { linear: false, variants: [v] }
+        let .Err(err) = try parse_target(s) else { assert(false); return }
+        assert err.reason.contains("`transform` is not supported")
+    }
+    for key in ["trim", "to_upper", "to_lower"] {
+        s.defs[0].shape = .Enum {
+            linear: false,
+            variants: [std.meta.Variant { name: "Note", fields: [mk_field("text", T_STR, [bool_opt(key, true)])], attrs: [] }],
+        }
+        assert derive_str(s) is .Refuse { field, reason } && field == "text" && reason.contains("enum variant fields")
+    }
+}

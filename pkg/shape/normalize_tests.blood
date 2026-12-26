@@ -1,0 +1,569 @@
+namespace shape_normalize_tests
+
+// --- 1. @shape.Str(trim, to_lower, to_upper) across str, formats, carriers, and collections ---
+
+@derive(shape.Schema, Eq)
+pub struct StrNormAll {
+    @shape.Str(trim: true)
+    pub trimmed: str
+    @shape.Str(to_lower: true)
+    pub lowered: str
+    @shape.Str(to_upper: true)
+    pub uppered: str
+    @shape.Str(trim: true, to_lower: true)
+    pub email: shape.Email
+    @shape.Str(trim: true, to_lower: true)
+    pub slug: shape.Slug
+    @shape.Str(trim: true, to_upper: true)
+    pub opt_str: Option<str>
+    @shape.Str(trim: true, to_lower: true)
+    pub patch_str: std.FieldPatch<str>
+    @shape.Str(trim: true, to_lower: true)
+    pub tags: Vec<str>
+    @shape.Str(trim: true, to_upper: true)
+    pub labels: Map<str, str>
+    @shape.Str(trim: true, to_lower: true)
+    pub nested_emails: Vec<Option<shape.Email>>
+}
+
+test "Str normalizers trim and case-fold str, formats, Option, FieldPatch, Vec, Map, and nested combos" {
+    let raw = r#"{
+        "trimmed": "  hello world \t\n ",
+        "lowered": "  MiXeD CaSe  ",
+        "uppered": "  miXeD cAsE  ",
+        "email": "  Ada@Example.COM  ",
+        "slug": "  My-Api-V2  ",
+        "opt_str": "  us-east-1  ",
+        "patch_str": "  Updated Value  ",
+        "tags": ["  Rust  ", "\tBlood\n", "  SHAPE "],
+        "labels": {"env": "  prod ", "tier": "\tgold\n"},
+        "nested_emails": ["  One@Example.COM ", null, "\tTWO@Example.ORG\n"]
+    }"#
+
+    let parsed = shape.parse<StrNormAll>(raw)?
+    assert shape.is_valid(parsed)
+    assert parsed.trimmed == "hello world"
+    assert parsed.lowered == "  mixed case  "
+    assert parsed.uppered == "  MIXED CASE  "
+    assert parsed.email == shape.Email { value: "ada@example.com" }
+    assert parsed.slug == shape.Slug { value: "my-api-v2" }
+    assert parsed.opt_str == .Some("US-EAST-1")
+    assert parsed.patch_str == .Set { value: "updated value" }
+    assert parsed.tags == ["rust", "blood", "shape"]
+    assert parsed.labels.get("env")? == "PROD"
+    assert parsed.labels.get("tier")? == "GOLD"
+    assert parsed.nested_emails == [
+        .Some(shape.Email { value: "one@example.com" }),
+        .None,
+        .Some(shape.Email { value: "two@example.org" }),
+    ]
+}
+
+test "Str normalizers leave Option.None, FieldPatch.Clear, and FieldPatch.Unchanged untouched" {
+    let raw_clear = r#"{
+        "trimmed": "ok",
+        "lowered": "ok",
+        "uppered": "OK",
+        "email": "a@b.co",
+        "slug": "ok",
+        "opt_str": null,
+        "patch_str": null,
+        "tags": [],
+        "labels": {},
+        "nested_emails": []
+    }"#
+    let cleared = shape.parse<StrNormAll>(raw_clear)?
+    assert cleared.opt_str.is_none()
+    assert cleared.patch_str == .Clear
+
+    let raw_unchanged = r#"{
+        "trimmed": "ok",
+        "lowered": "ok",
+        "uppered": "OK",
+        "email": "a@b.co",
+        "slug": "ok",
+        "opt_str": null,
+        "tags": [],
+        "labels": {},
+        "nested_emails": []
+    }"#
+    let unchanged = shape.parse<StrNormAll>(raw_unchanged)?
+    assert unchanged.patch_str == .Unchanged
+}
+
+// --- 2. Validation runs after normalization ---
+
+@derive(shape.Schema)
+pub struct PostNormValidated {
+    @shape.Str(trim: true, not_blank: true, min_len: 1)
+    pub title: str
+    @shape.Str(trim: true, to_lower: true, lowercase: true)
+    pub email: shape.Email
+    @shape.Str(trim: true, to_upper: true, uppercase: true, min_len: 3, max_len: 3)
+    pub code: str
+}
+
+test "validation runs after normalization so trimmed blanks fail and normalized emails pass" {
+    let ok = shape.parse<PostNormValidated>(r#"{
+        "title": "  Hello  ",
+        "email": "  Ada@Example.COM  ",
+        "code": "  abc  "
+    }"#)?
+    assert ok.title == "Hello"
+    assert ok.email.value == "ada@example.com"
+    assert ok.code == "ABC"
+    assert shape.is_valid(ok)
+
+    let .Err(err) = try shape.parse<PostNormValidated>(r#"{
+        "title": "   ",
+        "email": "  Ada@Example.COM  ",
+        "code": "  ab  "
+    }"#) else {
+        assert false
+        return
+    }
+    assert err.issues.len() == 3
+    assert err.issues[0].path == "/title" && err.issues[0].code == .MinLen
+    assert err.issues[1].path == "/title" && err.issues[1].code == .NotBlank
+    assert err.issues[2].path == "/code" && err.issues[2].code == .MinLen
+}
+
+// --- 3. Stacking @shape.Str + field transform/check + whole-model transform/check (exact order) ---
+
+pub fn collapse_spaces(mut s: str) {
+    s = std.text.join(std.text.split_whitespace(s), " ")
+}
+
+pub fn is_open(s: str) -> bool {
+    s.starts_with("open ") && !s.contains("  ")
+}
+
+pub fn finalize_ticket(mut t: StackedTicket) {
+    // Runs after nested normalize, field Str normalizers, and field transform.
+    t.audit = "${t.owner.code}|${t.title}|model"
+}
+
+pub fn ticket_audit_matches(t: StackedTicket) -> bool {
+    t.audit == "${t.owner.code}|${t.title}|model" && t.owner.code == "ops"
+}
+
+@derive(shape.Schema)
+pub struct TicketOwner {
+    @shape.Str(trim: true, to_lower: true, not_blank: true)
+    pub code: str
+}
+
+@derive(shape.Schema)
+@shape.Schema(transform: finalize_ticket, check: ticket_audit_matches, message: "audit must match normalized fields")
+pub struct StackedTicket {
+    pub owner: TicketOwner
+    @shape.Str(trim: true, to_lower: true, not_blank: true)
+    @shape.Schema(transform: collapse_spaces, check: is_open, message: "must start with open and have single spaces")
+    pub title: str
+    pub audit: str = ""
+}
+
+test "stacked Str normalizer, field transform, whole-model transform, and checks run in exact order" {
+    let parsed = shape.parse<StackedTicket>(r#"{
+        "owner": {"code": "  OPS  "},
+        "title": "   OPEN    API   SPEC   "
+    }"#)?
+    assert parsed.owner.code == "ops"
+    assert parsed.title == "open api spec"
+    assert parsed.audit == "ops|open api spec|model"
+    assert shape.is_valid(parsed)
+
+    // Field check sees the post-trim, post-to_lower, post-collapse value.
+    let .Err(bad_title) = try shape.parse<StackedTicket>(r#"{
+        "owner": {"code": "ops"},
+        "title": "   CLOSED   TICKET   "
+    }"#) else {
+        assert false
+        return
+    }
+    assert bad_title.issues.len() == 1
+    assert bad_title.issues[0].path == "/title"
+    assert bad_title.issues[0].code == .Custom
+    assert bad_title.issues[0].message == "must start with open and have single spaces"
+
+    // Blank title fails not_blank after trim (built-in failure short-circuits field check).
+    let .Err(blank_title) = try shape.parse<StackedTicket>(r#"{
+        "owner": {"code": "ops"},
+        "title": "   "
+    }"#) else {
+        assert false
+        return
+    }
+    assert blank_title.issues.len() == 1
+    assert blank_title.issues[0].path == "/title" && blank_title.issues[0].code == .NotBlank
+}
+
+// Explicit step-by-step order proof: nested -> Str(trim, to_lower) -> field transform -> model transform -> check.
+pub fn tag_field_step(mut s: str) {
+    // Only appends "+field" if trim and to_lower already ran.
+    if s == "step" {
+        s.push("+field")
+    } else {
+        s.push("+wrong_order")
+    }
+}
+
+pub fn tag_model_step(mut m: OrderChain) {
+    m.trace = "${m.nested.label}->${m.field}->model"
+}
+
+pub fn check_order_chain(m: OrderChain) -> bool {
+    m.trace == "inner->step+field->model"
+}
+
+@derive(shape.Schema)
+pub struct OrderInner {
+    @shape.Str(trim: true, to_lower: true)
+    pub label: str
+}
+
+@derive(shape.Schema)
+@shape.Schema(transform: tag_model_step, check: check_order_chain, message: "unexpected normalization order")
+pub struct OrderChain {
+    pub nested: OrderInner
+    @shape.Str(trim: true, to_lower: true)
+    @shape.Schema(transform: tag_field_step)
+    pub field: str
+    pub trace: str = ""
+}
+
+test "normalization order is strictly nested then Str then field transform then model transform then check" {
+    let ok = shape.parse<OrderChain>(r#"{"nested":{"label":"  INNER  "},"field":"  STEP  "}"#)?
+    assert ok.nested.label == "inner"
+    assert ok.field == "step+field"
+    assert ok.trace == "inner->step+field->model"
+}
+
+// --- 4. Nested structs (Child, Option<Child>, Vec<Child>, Map<str, Child>) ---
+
+@derive(shape.Schema, Eq)
+pub struct Child {
+    @shape.Str(trim: true, to_lower: true, not_blank: true)
+    pub name: str
+    @shape.Str(trim: true, to_lower: true)
+    pub slug: shape.Slug
+}
+
+@derive(shape.Schema, Eq)
+pub struct Parent {
+    pub direct: Child
+    pub opt: Option<Child>
+    pub list: Vec<Child>
+    pub by_key: Map<str, Child>
+}
+
+test "outer shape.parse normalizes nested Child, Option<Child>, Vec<Child>, and Map<str, Child>" {
+    let raw = r#"{
+        "direct": {"name": "  Root  ", "slug": "  Root-Slug  "},
+        "opt": {"name": "  Opt  ", "slug": "  Opt-Slug  "},
+        "list": [
+            {"name": "  First  ", "slug": "  First-1  "},
+            {"name": "  Second  ", "slug": "  Second-2  "}
+        ],
+        "by_key": {
+            "primary": {"name": "  Main  ", "slug": "  Main-Key  "}
+        }
+    }"#
+    let parsed = shape.parse<Parent>(raw)?
+    assert parsed.direct == Child { name: "root", slug: shape.Slug { value: "root-slug" } }
+    assert parsed.opt == .Some(Child { name: "opt", slug: shape.Slug { value: "opt-slug" } })
+    assert parsed.list == [
+        Child { name: "first", slug: shape.Slug { value: "first-1" } },
+        Child { name: "second", slug: shape.Slug { value: "second-2" } },
+    ]
+    assert parsed.by_key.get("primary")? == Child { name: "main", slug: shape.Slug { value: "main-key" } }
+    assert shape.is_valid(parsed)
+}
+
+test "nested normalization runs before validation and reports nested paths on failure" {
+    let raw = r#"{
+        "direct": {"name": "   ", "slug": "ok"},
+        "opt": {"name": "  \t ", "slug": "ok"},
+        "list": [
+            {"name": "  ok  ", "slug": "ok"},
+            {"name": "   ", "slug": "ok"}
+        ],
+        "by_key": {
+            "k1": {"name": "   ", "slug": "ok"}
+        }
+    }"#
+    let .Err(err) = try shape.parse<Parent>(raw) else {
+        assert false
+        return
+    }
+    let paths = [i.path.clone() for i in err.issues]
+    assert paths == ["/direct/name", "/opt/name", "/list/1/name", "/by_key/k1/name"]
+    for issue in err.issues {
+        assert issue.code == .NotBlank
+    }
+}
+
+// --- 5. Transparent structs with @shape.Str and @shape.Schema(transparent: true, transform: ...) ---
+
+@derive(shape.Schema, Eq)
+@shape.Schema(transparent: true)
+pub struct CleanHandle {
+    @shape.Str(trim: true, to_lower: true, not_blank: true, lowercase: true)
+    pub value: str
+}
+
+pub fn ensure_at_prefix(mut h: AtHandle) {
+    if h.value.len() > 0 && !h.value.starts_with("@") {
+        let prefixed = "@"
+        prefixed.push(h.value)
+        h.value = prefixed
+    }
+}
+
+@derive(shape.Schema, Eq)
+@shape.Schema(transparent: true, transform: ensure_at_prefix)
+pub struct AtHandle {
+    @shape.Str(trim: true, to_lower: true, starts_with: "@", min_len: 2)
+    pub value: str
+}
+
+test "transparent structs run Str normalizers and whole-struct transform before validation" {
+    let handle = shape.parse<CleanHandle>(r#""  Ada_Lovelace  ""#)?
+    assert handle == CleanHandle { value: "ada_lovelace" }
+
+    let .Err(blank) = try shape.parse<CleanHandle>(r#""   ""#) else {
+        assert false
+        return
+    }
+    assert blank.issues.len() == 1 && blank.issues[0].code == .NotBlank
+
+    let at = shape.parse<AtHandle>(r#""  Ada  ""#)?
+    assert at == AtHandle { value: "@ada" }
+
+    let already_at = shape.parse<AtHandle>(r#""  @GRACE  ""#)?
+    assert already_at == AtHandle { value: "@grace" }
+
+    let .Err(empty_at) = try shape.parse<AtHandle>(r#""   ""#) else {
+        assert false
+        return
+    }
+    assert empty_at.issues.len() == 2
+    assert empty_at.issues[0].code == .MinLen
+    assert empty_at.issues[1].code == .StartsWith
+}
+
+// --- 6. Whole-enum @shape.Schema(transform: ...) ---
+
+pub fn normalize_target(mut t: Target) {
+    match std.mem.replace(mut t, .Default) {
+        .Default => { t = .Default }
+        .Alias { name } => {
+            let trimmed = std.text.trim_view(name).to_owned()
+            let lower = std.text.ascii_lower_str(trimmed)
+            if lower == "default" {
+                t = .Default
+            } else {
+                t = .Alias { name: lower }
+            }
+        }
+    }
+}
+
+@derive(shape.Schema, Eq)
+@shape.Schema(tag: "kind", transform: normalize_target)
+pub enum Target {
+    Default,
+    Alias {
+        @shape.Str(not_blank: true, lowercase: true)
+        pub name: str
+    },
+}
+
+test "whole-enum transform normalizes enum values on shape.parse before validation" {
+    let alias = shape.parse<Target>(r#"{"kind":"Alias","name":"  Primary  "}"#)?
+    assert alias == .Alias { name: "primary" }
+
+    let collapsed = shape.parse<Target>(r#"{"kind":"Alias","name":"  DEFAULT  "}"#)?
+    assert collapsed == .Default
+
+    let .Err(blank) = try shape.parse<Target>(r#"{"kind":"Alias","name":"   "}"#) else {
+        assert false
+        return
+    }
+    assert blank.issues.len() == 1
+    assert blank.issues[0].path == "/name"
+    assert blank.issues[0].code == .NotBlank
+}
+
+// --- 7. shape.normalize(mut x) and shape.clean(move x) vs read-only shape.is_valid(x) ---
+
+@derive(shape.Schema, Eq)
+pub struct Contact {
+    @shape.Str(trim: true, to_lower: true, not_blank: true, lowercase: true)
+    pub name: str
+    @shape.Str(trim: true, to_lower: true)
+    pub email: shape.Email
+}
+
+test "is_valid and validate are read-only while normalize mutates in place and clean returns cleaned value" {
+    let raw = Contact {
+        name: "  Ada  ",
+        email: shape.Email { value: "  Ada@Example.COM  " },
+    }
+
+    // Read-only checks fail and do not mutate `raw`.
+    assert !shape.is_valid(raw)
+    assert (try shape.Validate.validate(raw)).is_err()
+    assert raw.name == "  Ada  "
+    assert raw.email.value == "  Ada@Example.COM  "
+
+    // `shape.clean` normalizes and validates, returning the cleaned value.
+    let cleaned = shape.clean(Contact {
+        name: "  Ada  ",
+        email: shape.Email { value: "  Ada@Example.COM  " },
+    })?
+    assert cleaned == Contact {
+        name: "ada",
+        email: shape.Email { value: "ada@example.com" },
+    }
+
+    // `shape.clean_with` also normalizes and validates with explicit limits.
+    let cleaned_with = shape.clean_with(
+        Contact {
+            name: "  Grace  ",
+            email: shape.Email { value: "  Grace@Example.COM  " },
+        },
+        shape.Limits.default(),
+    )?
+    assert cleaned_with == Contact {
+        name: "grace",
+        email: shape.Email { value: "grace@example.com" },
+    }
+
+    // `shape.clean` still fails if normalized value is invalid.
+    let .Err(bad_clean) = try shape.clean(Contact {
+        name: "   ",
+        email: shape.Email { value: "not-an-email" },
+    }) else {
+        assert false
+        return
+    }
+    assert bad_clean.issues.len() == 2
+    assert bad_clean.issues[0].path == "/name" && bad_clean.issues[0].code == .NotBlank
+    assert bad_clean.issues[1].path == "/email" && bad_clean.issues[1].code == .Format
+
+    // `shape.normalize` mutates `raw` in place so subsequent `is_valid` passes.
+    shape.normalize(mut raw)
+    assert raw == Contact {
+        name: "ada",
+        email: shape.Email { value: "ada@example.com" },
+    }
+    assert shape.is_valid(raw)
+}
+
+// --- 8. Zero-allocation check on already-normalized struct ---
+
+@derive(shape.Schema)
+pub struct CleanBudgetModel {
+    @shape.Str(trim: true, to_lower: true)
+    pub bio: str
+    @shape.Str(trim: true, to_upper: true)
+    pub code: str
+    @shape.Str(trim: true, to_lower: true)
+    pub email: shape.Email
+    @shape.Str(trim: true, to_lower: true)
+    pub opt: Option<str>
+    @shape.Str(trim: true, to_lower: true)
+    pub tags: Vec<str>
+    @shape.Str(trim: true, to_lower: true)
+    pub meta: Map<str, str>
+}
+
+@budget(max_heap_allocs: 0)
+priv fn normalize_already_clean(mut m: CleanBudgetModel) {
+    shape.normalize(mut m)
+}
+
+test "shape.normalize performs zero heap allocations on an already-normalized struct" {
+    let meta = Map.new<str, str>()
+    meta.insert("region", "us-east-1-production-cluster-alpha")
+    let model = CleanBudgetModel {
+        bio: "already trimmed and all lowercase heap string",
+        code: "ALREADY-TRIMMED-AND-UPPERCASE-CODE",
+        email: shape.Email { value: "already.clean.address@example.com" },
+        opt: .Some("already-clean-optional-heap-string"),
+        tags: ["alpha-tag-already-clean", "beta-tag-already-clean"],
+        meta,
+    }
+    normalize_already_clean(mut model)
+    assert model.bio == "already trimmed and all lowercase heap string"
+    assert model.code == "ALREADY-TRIMMED-AND-UPPERCASE-CODE"
+    assert model.email.value == "already.clean.address@example.com"
+    assert model.opt == .Some("already-clean-optional-heap-string")
+    assert model.tags == ["alpha-tag-already-clean", "beta-tag-already-clean"]
+    assert model.meta.get("region")? == "us-east-1-production-cluster-alpha"
+}
+
+@derive(shape.Schema)
+@shape.Schema(transparent)
+pub struct TaggedStep {
+    @shape.Str(trim: true, to_lower: true, ends_with: "+field")
+    @shape.Schema(transform: tag_field_step)
+    pub value: str
+}
+
+test "transparent inner transforms run after string normalization" {
+    assert shape.parse<TaggedStep>(r#"" STEP ""#)?.value == "step+field"
+}
+
+pub fn mark_event(mut event: Event) {
+    if event is .Add { child, .. } && child.name == "ada" {
+        event = .Ready
+    }
+}
+
+@derive(shape.Schema)
+@shape.Schema(tag: "kind", transform: mark_event)
+pub enum Event {
+    Ready,
+    Add { pub child: Child, pub code: str },
+    Group { pub children: Vec<Child> },
+}
+
+test "enum payloads normalize nested models before the enum transform and checks" {
+    let event = shape.parse<Event>(r#"{"kind":"Add","child":{"name":" ADA ","slug":"ok"},"code":"foo"}"#)?
+    assert event is .Ready
+    let group = shape.parse<Event>(r#"{"kind":"Group","children":[{"name":" B ","slug":" B "} ]}"#)?
+    assert group is .Group { children } && children[0].name == "b" && children[0].slug.value == "b"
+    let bad = try shape.parse<Event>(r#"{"kind":"Group","children":[{"name":" ","slug":"ok"}]}"#)
+    assert bad is .Err(err) && err.issues[0].path == "/children/0/name"
+}
+
+test "derived Core transform runs the model's normalization" {
+    let model = TaggedStep { value: "  STEP " }
+    shape.Core.transform(mut model)
+    assert model.value == "step+field"
+}
+
+// Trimming each string would allocate a fresh buffer. Invalid limits cost
+// only the error itself, regardless of how many tags we would normalize.
+@budget(max_heap_allocs: 6)
+priv fn reject_limits(move value: StrNormAll) -> bool {
+    let bad = try shape.clean_with(move value, shape.Limits { max_depth: 0 })
+    bad is .Err(err) && err.issues[0].code == .InvalidLimits
+}
+
+test "clean_with rejects invalid limits before invoking transforms" {
+    let raw = StrNormAll {
+        trimmed: "", lowered: "", uppered: "", email: shape.Email { value: "a@b" },
+        slug: shape.Slug { value: "ok" }, opt_str: .None, patch_str: .Unchanged,
+        tags: Vec.filled(32, "   more than twenty-three characters   "),
+        labels: Map.new(), nested_emails: [],
+    }
+    assert reject_limits(move raw)
+}
+
+test "the stacked transform preserves non-ASCII text" {
+    let parsed = shape.parse<StackedTicket>(r#"{"owner":{"code":"OPS"},"title":" OPEN  Café   最終 "}"#)?
+    assert parsed.title == "open café 最終"
+}

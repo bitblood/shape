@@ -94,8 +94,10 @@ priv fn derive_core(s: std.meta.Schema) -> std.meta.DerivePlan {
     // impl shape.Core for {T}: fn check(x: Self) -> bool { shape.is_valid(x) }
     let x_p = std.meta.param(mut b, 0)
     let check_body = std.meta.fn_call(mut b, v_uses.is_valid_fn, [std.meta.read_arg(x_p)])
+    let transform_body = std.meta.trait_call(mut b, validate_trait, "normalize", [std.meta.inout_arg(x_p)])
     let core_fns: Vec<std.meta.ImplFn> = [
         std.meta.ImplFn { name: "check", overflow: .Default, body: check_body },
+        std.meta.ImplFn { name: "transform", overflow: .Default, body: transform_body },
     ]
 
     let items: Vec<std.meta.Item> = [
@@ -511,9 +513,108 @@ priv fn build_validate_fns(
         }
     }
 
+    let normalize_body = build_normalize_body(s.target, parsed, mut b, u)
     [
         std.meta.ImplFn { name: "validate_into", overflow: .Default, body: validate_into_body },
+        std.meta.ImplFn { name: "normalize", overflow: .Default, body: normalize_body },
     ]
+}
+
+priv fn field_may_have_str_norm(f: ParsedField) -> bool {
+    match f.target_kind {
+        .Str | .BuiltinFormat { .. } => true,
+        .Vec | .Map => match f.item {
+            .Some(it) => it.kind == .Str || (it.kind is .BuiltinFormat { .. }),
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn field_needs_nested_norm(f: ParsedField) -> bool {
+    if f.custom.is_some() { return false }
+    let kind = if f.item is .Some(item) { item.kind } else { f.target_kind }
+    match kind {
+        .Named | .Vec | .Map => true,
+        _ => false,
+    }
+}
+
+priv fn emit_field_norm(
+    mut b: std.meta.Builder,
+    u: ValidateUses,
+    f: ParsedField,
+    model: std.meta.Expr,
+    mut stmts: Vec<std.meta.Expr>,
+) {
+    let fexpr = std.meta.field_expr(mut b, model, f.name)
+    if field_needs_nested_norm(f) {
+        stmts.push(std.meta.trait_call(mut b, u.validate_trait, "normalize", [std.meta.inout_arg(fexpr)]))
+    }
+    if field_may_have_str_norm(f) {
+        let number = mk_u64_lit(mut b, f.slot)
+        stmts.push(std.meta.trait_call(mut b, u.rules.text, "normalize_slot", [
+            std.meta.inout_arg(model),
+            std.meta.read_arg(number),
+        ]))
+    }
+    if f.transform_fn is .Some(tf) {
+        stmts.push(std.meta.fn_call(mut b, tf, [std.meta.inout_arg(fexpr)]))
+    }
+}
+
+// Move the active payload out and rebuild the same variant. Matching by reference
+// would leave the nested model unchanged or copy its strings and collections.
+priv fn normalize_variants(
+    target: std.meta.Def, variants: Vec<ParsedVariant>, mut b: std.meta.Builder, u: ValidateUses, model: std.meta.Expr,
+) -> std.meta.Expr {
+    let arms: Vec<std.meta.MatchArm> = []
+    let any = false
+    for v in variants {
+        let fields: Vec<std.meta.PatField> = []
+        let values: Vec<std.meta.FieldInit> = []
+        let steps: Vec<std.meta.Expr> = []
+        for field in v.fields {
+            let name = std.meta.numbered("_vf_", field.slot)
+            let value = std.meta.local(mut b, name)
+            fields.push(std.meta.PatField { name: field.name.clone(), pat: std.meta.bind_pat(mut b, name) })
+            if field_needs_nested_norm(field) {
+                steps.push(std.meta.trait_call(mut b, u.validate_trait, "normalize", [std.meta.inout_arg(value)]))
+                any = true
+            }
+            values.push(std.meta.FieldInit { name: field.name.clone(), value })
+        }
+        let pat = std.meta.push_pat(mut b, .Variant { ty: target, variant: v.name.clone(), fields })
+        let rebuilt = std.meta.push_expr(mut b, .EnumInit { ty: target, type_args: [], variant: v.name.clone(), fields: values })
+        arms.push(std.meta.arm(mut b, pat, std.meta.block_tail(mut b, steps, rebuilt)))
+    }
+    if !any { return std.meta.unit(mut b) }
+    let owned = std.meta.push_expr(mut b, .Move { value: model })
+    let value = std.meta.match_expr(mut b, owned, arms)
+    std.meta.push_expr(mut b, .Assign { place: model, value })
+}
+
+priv fn build_normalize_body(
+    target: std.meta.Def,
+    parsed: ParsedTarget,
+    mut b: std.meta.Builder,
+    u: ValidateUses,
+) -> std.meta.Expr {
+    let x_param = std.meta.param(mut b, 0)
+    let stmts: Vec<std.meta.Expr> = []
+    if !parsed.variants.is_empty() {
+        stmts.push(normalize_variants(target, parsed.variants, mut b, u, x_param))
+    }
+    for field in parsed.fields {
+        emit_field_norm(mut b, u, field, x_param, mut stmts)
+    }
+    if parsed.header.transform_fn is .Some(tf) {
+        stmts.push(std.meta.fn_call(mut b, tf, [std.meta.inout_arg(x_param)]))
+    }
+    if stmts.len() == 0 {
+        return std.meta.unit(mut b)
+    }
+    std.meta.block_stmts(mut b, stmts)
 }
 
 // --- shape.Describe ---

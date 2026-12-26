@@ -3,7 +3,7 @@ namespace shape_mcp_test
 @derive(shape.Schema)
 pub struct NewUser {
     /// The full name.
-    @shape.Str(min_len: 2)
+    @shape.Str(trim: true, min_len: 2)
     pub name: str
     @shape.Number(min: 18)
     pub age: u8
@@ -137,7 +137,7 @@ test "serve says why it cannot start" {
 
 @derive(shape.Schema)
 pub struct Edit {
-    @shape.Str(min_len: 2)
+    @shape.Str(trim: true, min_len: 2)
     pub name: str
 }
 
@@ -310,5 +310,18 @@ test "tools without parameters require an object before dispatch" {
             assert bad.is_error() && text_of(bad).contains(r#""code":"decode""#)
         }
         assert !shape.mcp.App.call("reset", " {} ").is_error()
+    }
+}
+
+test "MCP normalizes single and named arguments before checks and dispatch" {
+    provide { Live, Users.Mcp.App } {
+        let created = shape.mcp.App.call("create_user", r#"{"name":" Ada ","age":36}"#)
+        assert text_of(created) == "Welcome, Ada"
+    }
+    provide { EditorLive, Editor.Mcp.App } {
+        let edited = shape.mcp.App.call("edit", r#"{"id":7,"edit":{"name":" Ada "}}"#)
+        assert text_of(edited) == "7 Ada -"
+        let bad = shape.mcp.App.call("edit", r#"{"id":7,"edit":{"name":" A "}}"#)
+        assert bad.is_error() && text_of(bad).contains(r#""path":"/edit/name""#)
     }
 }

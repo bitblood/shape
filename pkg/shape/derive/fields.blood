@@ -60,6 +60,7 @@ priv struct ParsedField {
     pub metadata: Metadata
     pub check_fn: Option<std.meta.Def>
     pub check_message: Option<str>
+    pub transform_fn: Option<std.meta.Def>
 }
 
 priv struct ParsedVariant {
@@ -79,6 +80,7 @@ priv struct ParsedHeader {
     pub metadata: Metadata
     pub check_fn: Option<std.meta.Def>
     pub check_message: Option<str>
+    pub transform_fn: Option<std.meta.Def>
     pub has_patch_field: bool
 }
 
@@ -253,6 +255,13 @@ priv fn parse_field_list(
 
         let metadata = parse_metadata(f.attrs, f.doc, loc)?
         let (check_fn, check_message) = parse_check_and_msg(f.attrs, loc)?
+        let transform_fn = attr_fn(f.attrs, "transform", loc)?
+        if !allow_patch && transform_fn.is_some() {
+            fail std.meta.Refused {
+                field: loc.clone(),
+                reason: "`transform` is not supported on enum variant fields; wrap the payload in a struct or put `transform` on the enum",
+            }
+        }
 
         let item = item_target(s, unwrapped_ty, target_kind, loc)?
         out.push(move ParsedField {
@@ -272,6 +281,7 @@ priv fn parse_field_list(
             metadata: metadata,
             check_fn: check_fn,
             check_message: check_message,
+            transform_fn: transform_fn,
         })
     }
     (out, has_patch)
@@ -330,8 +340,10 @@ priv fn parse_transparent_field(
             }
         }
     }
-    if f0.attrs.len() > 0 {
-        fail std.meta.Refused { field: f0.name.clone(), reason: "put `@shape.Schema` options on the transparent type, not on its inner field" }
+    for attr in f0.attrs {
+        if attr.key != "transform" {
+            fail std.meta.Refused { field: f0.name.clone(), reason: "put `@shape.Schema` options on the transparent type. Only `transform` belongs on its inner field" }
+        }
     }
     let item0 = item_target(s, unwrapped0, kind0, f0.name)?
     ParsedField {
@@ -351,6 +363,7 @@ priv fn parse_transparent_field(
         metadata: Metadata {},
         check_fn: .None,
         check_message: .None,
+        transform_fn: attr_fn(f0.attrs, "transform", f0.name)?,
     }
 }
 
@@ -362,6 +375,9 @@ priv fn parse_variant(
     }
     if attr_fn(v.attrs, "check", v.name)?.is_some() || attr_str(v.attrs, "message", v.name)?.is_some() {
         fail std.meta.Refused { field: v.name.clone(), reason: "`check` and `message` are not supported on an enum variant; put them on a field or on the enum" }
+    }
+    if attr_fn(v.attrs, "transform", v.name)?.is_some() {
+        fail std.meta.Refused { field: v.name.clone(), reason: "`transform` is not supported on an enum variant; put it on the enum or on a struct inside the variant" }
     }
     if attr_str(v.attrs, "format", v.name)?.is_some() {
         fail std.meta.Refused { field: v.name.clone(), reason: "`format` is only allowed on a transparent wrapper type header, not on an enum variant" }
@@ -429,9 +445,10 @@ priv fn parse_target(s: std.meta.Schema) -> ParsedTarget fails { std.meta.Refuse
     let format = attr_str(hattrs, "format", "")?
     let metadata = parse_metadata(hattrs, info.doc, "")?
     let (check_fn, check_message) = parse_check_and_msg(hattrs, "")?
+    let transform_fn = attr_fn(hattrs, "transform", "")?
 
     let header = ParsedHeader {
-        transparent, rename_all, tag, deny_unknown_fields, format, metadata, check_fn, check_message, has_patch_field: false,
+        transparent, rename_all, tag, deny_unknown_fields, format, metadata, check_fn, check_message, transform_fn, has_patch_field: false,
     }
 
     match info.shape {
@@ -760,6 +777,9 @@ priv struct TextBounds {
     alphanumeric: bool = false
     lowercase: bool = false
     uppercase: bool = false
+    trim: bool = false
+    to_lower: bool = false
+    to_upper: bool = false
 }
 
 @derive(Copy)
@@ -808,7 +828,8 @@ priv fn is_rule_option(rule: RuleKind, key: str) -> bool {
     match rule {
         .Str => key == "min_len" || key == "max_len" || key == "starts_with" || key == "ends_with"
             || key == "contains" || key == "not_blank" || key == "ascii"
-            || key == "alphanumeric" || key == "lowercase" || key == "uppercase",
+            || key == "alphanumeric" || key == "lowercase" || key == "uppercase"
+            || key == "trim" || key == "to_lower" || key == "to_upper",
         .Number | .Decimal => key == "min" || key == "gt" || key == "max" || key == "lt" || key == "multiple_of",
         .List => key == "min_items" || key == "max_items" || key == "unique_items",
     }
@@ -913,6 +934,11 @@ priv fn parse_text_rule(attrs: Vec<std.meta.AttrArg>, kind: TargetKind, loc: str
     let min_len = parse_count(attrs, "min_len", loc)?
     let max_len = parse_count(attrs, "max_len", loc)?
     check_count_order(min_len, max_len, "min_len", "max_len", loc)?
+    let to_lower = (attr_bool(attrs, "to_lower", loc)?) ?? false
+    let to_upper = (attr_bool(attrs, "to_upper", loc)?) ?? false
+    if to_lower && to_upper {
+        fail std.meta.Refused { field: loc.clone(), reason: "`to_lower` and `to_upper` cannot both be true" }
+    }
     let text = TextBounds {
         min_len,
         max_len,
@@ -924,6 +950,9 @@ priv fn parse_text_rule(attrs: Vec<std.meta.AttrArg>, kind: TargetKind, loc: str
         alphanumeric: (attr_bool(attrs, "alphanumeric", loc)?) ?? false,
         lowercase: (attr_bool(attrs, "lowercase", loc)?) ?? false,
         uppercase: (attr_bool(attrs, "uppercase", loc)?) ?? false,
+        trim: (attr_bool(attrs, "trim", loc)?) ?? false,
+        to_lower,
+        to_upper,
     }
     refuse_empty_text_rule(text, kind, loc)?
     ParsedBounds { text }

@@ -640,3 +640,41 @@ impl Describe for HexColor {
         describe_builtin_format(mut g, "shape.HexColor")
     }
 }
+
+
+impl shape.internal.TextMut for Time {
+    fn norm_text(mut x: Time, flags: u8) { apply_str_norm(mut x.value, flags) }
+}
+impl shape.internal.TextMut for Duration {
+    fn norm_text(mut x: Duration, flags: u8) { apply_str_norm(mut x.value, flags) }
+}
+impl shape.internal.TextMut for Url {
+    fn norm_text(mut x: Url, flags: u8) { apply_str_norm(mut x.value, flags) }
+}
+impl shape.internal.TextMut for Ip {
+    fn norm_text(mut x: Ip, flags: u8) { apply_str_norm(mut x.value, flags) }
+}
+impl shape.internal.TextMut for Cidr {
+    fn norm_text(mut x: Cidr, flags: u8) { apply_str_norm(mut x.value, flags) }
+}
+impl shape.internal.TextMut for Ulid {
+    fn norm_text(mut x: Ulid, flags: u8) { apply_str_norm(mut x.value, flags) }
+}
+impl shape.internal.TextMut for Slug {
+    fn norm_text(mut x: Slug, flags: u8) { apply_str_norm(mut x.value, flags) }
+}
+impl shape.internal.TextMut for Phone {
+    fn norm_text(mut x: Phone, flags: u8) { apply_str_norm(mut x.value, flags) }
+}
+impl shape.internal.TextMut for Semver {
+    fn norm_text(mut x: Semver, flags: u8) { apply_str_norm(mut x.value, flags) }
+}
+impl shape.internal.TextMut for Hex {
+    fn norm_text(mut x: Hex, flags: u8) { apply_str_norm(mut x.value, flags) }
+}
+impl shape.internal.TextMut for Base64 {
+    fn norm_text(mut x: Base64, flags: u8) { apply_str_norm(mut x.value, flags) }
+}
+impl shape.internal.TextMut for HexColor {
+    fn norm_text(mut x: HexColor, flags: u8) { apply_str_norm(mut x.value, flags) }
+}

@@ -14,6 +14,7 @@ Check your data in Blood. Write your rules on a struct, and Shape tells you what
 - [MCP](#mcp)
 - [Fields and types](#fields-and-types)
 - [Your own checks](#your-own-checks)
+- [Normalize and transform](#normalize-and-transform)
 - [Errors](#errors)
 - [JSON Schema](#json-schema)
 - [Advanced](#advanced)
@@ -88,6 +89,7 @@ Change the values to `"Ada"` and `36`, and it prints `Looks good`.
 | Only ASCII characters | `@shape.Str(ascii: true)` |
 | Only ASCII letters and digits | `@shape.Str(alphanumeric: true)` |
 | Reject uppercase or lowercase ASCII letters | `@shape.Str(lowercase: true)` or `@shape.Str(uppercase: true)` |
+| Trim or change ASCII case before checks | `@shape.Str(trim: true, to_lower: true)` or `to_upper: true` |
 | A number from 1 to 10 | `@shape.Number(min: 1, max: 10)` |
 | A number above 0 | `@shape.Number(gt: 0)` |
 | A price of at least 0.01 | `@shape.Decimal(min: "0.01")` |
@@ -547,6 +549,47 @@ assert shape.is_valid(Booking { room: "kitchen", start: 9, end: 10 })
 assert !shape.is_valid(Booking { room: "studio", start: 9, end: 10 })
 assert !shape.is_valid(Booking { room: "kitchen", start: 10, end: 9 })
 ```
+
+## Normalize and transform
+
+Use `@shape.Str(trim: true)` to remove surrounding ASCII whitespace. You can also choose one ASCII case conversion, `to_lower: true` or `to_upper: true`. Already clean strings need no allocation. These options work on strings and built-in format types, including optional values, patch values, list items and map values.
+
+For custom changes, put `@shape.Schema(transform: my_fn)` on a struct field or a whole struct or enum. The function takes the value by `mut`. On an enum, put field normalizers inside a nested struct or transform the whole enum.
+
+```blood
+@derive(shape.Schema)
+pub struct SignUp {
+    @shape.Str(trim: true, to_lower: true)
+    @shape.Schema(transform: strip_trailing_dot, check: is_allowed_domain, message: "Domain not allowed")
+    pub email: shape.Email
+    @shape.Str(trim: true, min_len: 2)
+    pub name: str
+}
+
+pub fn strip_trailing_dot(mut email: shape.Email) {
+    if (try email.value.strip_suffix(".")) is .Ok(shorter) { email.value = shorter }
+}
+
+pub fn is_allowed_domain(email: shape.Email) -> bool {
+    !email.value.ends_with("@blocked.test")
+}
+```
+
+```blood
+let from_json = shape.parse<SignUp>(r#"{"email":"  Ada@Example.COM. ","name":" Ada "}"#)?
+assert from_json.email.value == "ada@example.com"
+assert from_json.name == "Ada"
+
+// In memory, validate() and shape.is_valid() stay read-only.
+// Use shape.clean(move value) to normalize and validate, or shape.normalize(mut value) in place.
+let raw = SignUp { email: shape.Email { value: "  Ada@Example.COM. " }, name: " Ada " }
+let clean = shape.clean(move raw)?
+assert clean.email.value == "ada@example.com"
+```
+
+`shape.parse`, `shape.parse_with` and the generated HTTP and MCP handlers normalize before validation. Shape processes each field in declaration order. It normalizes nested models, trims text, changes ASCII case, then runs the field transform. Once all fields are ready, it runs the whole-model transform and validates the result.
+
+`Description.validate_json` checks the supplied JSON without running transforms. JSON Schema omits transforms, custom checks and text predicates such as `contains` and `not_blank`.
 
 ## Errors
 

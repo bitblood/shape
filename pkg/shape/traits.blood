@@ -3,7 +3,7 @@ namespace shape
 // --- Traits and entry points ---
 
 /// Options of `@shape.Schema` on a type, an enum variant or a field.
-/// `check` is an option too: it takes a function shaped like `Core.check`.
+/// `check` and `transform` take functions shaped like the corresponding methods on `Core`.
 pub struct SchemaOptions {
     // Wire (std.Json subset; flatten and raw are excluded in v1)
     pub omit_empty: bool = false
@@ -36,6 +36,8 @@ pub trait Schema {}
 /// Core validation trait. `@derive(shape.Schema)` writes it, or implement it by hand.
 pub trait Validate {
     fn validate_into(x: Self, mut ctx: Context);
+    /// Normalize `x` in place before validation. Default is a no-op.
+    fn normalize(mut _x: Self) {}
     fn validate(x: Self) fails { Error } {
         validate_with(x, Limits.default())?
     }
@@ -163,22 +165,44 @@ pub trait Describe {
 )
 pub trait Core {
     fn check(x: Self) -> bool;
+    fn transform(mut x: Self);
 }
 
-/// Decode one complete JSON value and validate it once under default limits.
+/// Decode one complete JSON value, normalize it, and validate it once under default limits.
 pub fn parse<T: std.Json + Validate>(raw: str) -> T fails { Error } {
     parse_with<T>(raw, Limits.default())?
 }
 
-/// Decode one complete JSON value and validate it once under explicit limits.
+/// Decode one complete JSON value, normalize it, and validate it once under explicit limits.
 pub fn parse_with<T: std.Json + Validate>(raw: str, limits: Limits) -> T fails { Error } {
-    Limits.validate(limits)?
+    let ctx = Context.new(limits)?
     if raw.len() > limits.max_input_bytes {
         fail Error.single("", .LimitExceeded, input_size_message(limits.max_input_bytes))
     }
     let decoded = std.json.decode<T>(raw) catch { bad => fail Error.from_json_bad(bad, limits.max_path_bytes) }
-    validate_with(decoded, limits)?
-    decoded
+    clean_in_context(move decoded, move ctx)?
+}
+
+/// Run all `@shape.Str` normalizers and `@shape.Schema(transform: ...)` hooks on `value` in place.
+pub fn normalize<T: Validate>(mut value: T) {
+    Validate.normalize(mut value)
+}
+
+/// Normalize `value` and validate it under default limits, returning the cleaned value.
+pub fn clean<T: Validate>(move value: T) -> T fails { Error } {
+    clean_with(move value, Limits.default())?
+}
+
+/// Normalize `value` and validate it under explicit limits, returning the cleaned value.
+pub fn clean_with<T: Validate>(move value: T, limits: Limits) -> T fails { Error } {
+    clean_in_context(move value, Context.new(limits)?)?
+}
+
+priv fn clean_in_context<T: Validate>(move value: T, move ctx: Context) -> T fails { Error } {
+    Validate.normalize(mut value)
+    Validate.validate_into(value, mut ctx)
+    ctx.finish()?
+    value
 }
 
 /// Validate a borrowed value under explicit limits without mutation.
@@ -275,6 +299,15 @@ impl<T: Validate> Validate for Option<T> {
             Validate.validate_into(v, mut ctx)
         }
     }
+    fn normalize(mut x: Option<T>) {
+        x = match move x {
+            .Some(v) => {
+                Validate.normalize(mut v)
+                .Some(v)
+            }
+            .None => .None,
+        }
+    }
 }
 
 impl<T: Validate> Validate for std.FieldPatch<T> {
@@ -283,17 +316,38 @@ impl<T: Validate> Validate for std.FieldPatch<T> {
             Validate.validate_into(value, mut ctx)
         }
     }
+    fn normalize(mut x: std.FieldPatch<T>) {
+        x = match move x {
+            .Set { value } => {
+                Validate.normalize(mut value)
+                .Set { value }
+            }
+            .Clear => .Clear,
+            .Unchanged => .Unchanged,
+        }
+    }
 }
 
 impl<T: Validate> Validate for Vec<T> {
     fn validate_into(x: Vec<T>, mut ctx: Context) {
         each_list_item(x, mut ctx) { item, _i, mut c => Validate.validate_into(item, mut c) }
     }
+    fn normalize(mut x: Vec<T>) {
+        for item in mut x {
+            Validate.normalize(mut item)
+        }
+    }
 }
 
 impl<T: Validate> Validate for Map<str, T> {
     fn validate_into(x: Map<str, T>, mut ctx: Context) {
         each_map_item(x, mut ctx) { item, _key, mut c => Validate.validate_into(item, mut c) }
+    }
+    fn normalize(mut x: Map<str, T>) {
+        let vals = std.Map.values_view_mut(mut x)
+        for item in mut vals {
+            Validate.normalize(mut item)
+        }
     }
 }
 
@@ -396,6 +450,9 @@ pub struct StrOptions {
     pub alphanumeric: bool = false
     pub lowercase: bool = false
     pub uppercase: bool = false
+    pub trim: bool = false
+    pub to_lower: bool = false
+    pub to_upper: bool = false
 }
 
 /// Options of `@shape.Number`: integer limits for any number field.
@@ -452,12 +509,14 @@ pub struct ListOptions {
         shape.internal.check_str_alphanumeric,
         shape.internal.check_str_lowercase,
         shape.internal.check_str_uppercase,
+        shape.internal.norm_text,
     ]
 )
 pub trait Str {
     fn validate_slot(model: Self, slot: u64, mut ctx: Context)
     fn validate_item(model: Self, slot: u64, index: u64, key: str, mut ctx: Context)
     fn slot_constraints(slot: u64) -> Constraints
+    fn normalize_slot(mut model: Self, slot: u64)
 }
 
 /// Integer limits. `@derive(shape.Schema)` includes this trait.

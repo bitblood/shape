@@ -2,7 +2,7 @@ namespace shape_http_derive_tests
 
 @derive(shape.Schema)
 pub struct Item {
-    @shape.Str(min_len: 2)
+    @shape.Str(trim: true, min_len: 2)
     pub name: str
 }
 
@@ -17,7 +17,7 @@ pub struct Page {
 @derive(http.ParamValue, shape.Schema)
 @shape.Schema(transparent)
 pub struct Term {
-    @shape.Str(min_len: 2)
+    @shape.Str(trim: true, min_len: 2)
     pub value: str
 }
 
@@ -285,4 +285,15 @@ test "operations can be called openapi and contract" {
     let paths = Docs.Http.openapi()?.get("paths")?
     assert paths.get("/openapi.json")?.get("get")?.get("operationId")?.as_str() == .Some("openapi")
     assert Docs.Http.contract().find("openapi").is_some()
+}
+
+test "HTTP normalizes bodies and optional query values before checks and dispatch" {
+    provide { Live, Inventory.Http.App } {
+        let saved = http.call_req(http.TestReq.post("/items").body_json(r#"{"name":"  Book  "}"#))
+        assert saved.status == 201 && saved.body_text()? == "Book:5"
+        let found = http.call_req(http.TestReq.get("/items/local?q=%20abc%20"))
+        assert found.status == 200 && found.body_text()? == "local:abc"
+        let bad = http.call_req(http.TestReq.get("/items/local?q=%20a%20"))
+        assert bad.status == 422 && bad.json<shape.http.ValidationError>()?.parameter == "term"
+    }
 }

@@ -4,7 +4,7 @@ namespace shape.http
 // hand-made schema, and change the code from http.derive_api to a layout it does not know.
 
 priv const USES: [str; 147] = [
-    "shape.http.skip", "shape.http.check", "std.json.Value", "shape.http.internal.body", "shape.http.internal.form", "shape.http.internal.path",
+    "shape.http.skip", "shape.http.internal.prepare", "std.json.Value", "shape.http.internal.body", "shape.http.internal.form", "shape.http.internal.path",
     "shape.http.internal.header", "shape.http.internal.header_optional", "shape.http.internal.cookie", "shape.http.internal.cookie_optional",
     "shape.http.internal.query_pairs", "shape.http.internal.query", "shape.http.internal.query_optional", "shape.http.internal.query_list",
     "shape.http.internal.query_struct", "shape.http.internal.InputTable", "shape.http.internal.openapi", "shape.http.internal.begin_route",

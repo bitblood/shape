@@ -48,6 +48,12 @@ priv fn read_slot_rules(
             }
         }
         let bounds = parse_rule(rule, f.attrs, checked, ord, f.name)?
+        if !allow_patch && rule == .Str && (bounds.text.trim || bounds.text.to_lower || bounds.text.to_upper) {
+            fail std.meta.Refused {
+                field: f.name.clone(),
+                reason: "`trim`, `to_lower` and `to_upper` are not supported on enum variant fields; wrap the payload in a struct or use `transform` on the enum",
+            }
+        }
         if rule == .List {
             if item_target(s, inner, kind, f.name)? is .Some(each) { refuse_empty_list_rule(bounds.list, each, f.name)? }
         }
@@ -382,6 +388,34 @@ priv fn build_check_fns(
     fns
 }
 
+priv fn mk_str_normalize_body(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    groups: Vec<Vec<Option<SlotRule>>>,
+) -> std.meta.Expr {
+    let nothing = std.meta.unit(mut b)
+    if s.defs[s.target.id].shape is .Enum { .. } {
+        return nothing
+    }
+    let model = std.meta.param(mut b, 0)
+    let slot = std.meta.param(mut b, 1)
+    let norm_fn = s.uses[USE_CHECKS + 10]
+    let cases: Vec<(u64, std.meta.Expr)> = []
+    for rule_or_none in groups[0] {
+        let .Some(r) = rule_or_none else { continue }
+        let .Rule { bounds, .. } = r.check else { continue }
+        let flags: u8 = (if bounds.text.trim { NORM_TRIM } else { 0 })
+            | (if bounds.text.to_lower { NORM_TO_LOWER } else { 0 })
+            | (if bounds.text.to_upper { NORM_TO_UPPER } else { 0 })
+        if flags == 0 { continue }
+        let field = std.meta.field_expr(mut b, model, r.name)
+        let flags_lit = std.meta.push_expr(mut b, .Uint { value: flags.to_u64() })
+        let call = std.meta.fn_call(mut b, norm_fn, [std.meta.inout_arg(field), std.meta.read_arg(flags_lit)])
+        cases.push((r.slot, call))
+    }
+    mk_slot_match(mut b, slot, cases, nothing)
+}
+
 priv fn build_rule_plan(s: std.meta.Schema, rule: RuleKind) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let groups = read_rules(s, rule)?
     let b = std.meta.builder(s)
@@ -393,6 +427,13 @@ priv fn build_rule_plan(s: std.meta.Schema, rule: RuleKind) -> std.meta.DerivePl
         no_constraints: s.uses[USE_NO_CONSTRAINTS],
     }
     let fns = build_check_fns(s, mut b, u, groups, rule != .List)
+    if rule == .Str {
+        fns.push(std.meta.ImplFn {
+            name: "normalize_slot",
+            overflow: .Default,
+            body: mk_str_normalize_body(s, mut b, groups),
+        })
+    }
     std.meta.emit(b, fns)
 }
 

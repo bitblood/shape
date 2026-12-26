@@ -371,6 +371,12 @@ pub fn shape.internal.with_item_constraints(collection: Constraints, item: Const
 }
 
 
+// --- Pre-validation text normalization ---
+
+priv const NORM_TRIM: u8 = 1
+priv const NORM_TO_LOWER: u8 = 2
+priv const NORM_TO_UPPER: u8 = 4
+
 priv fn has_ascii_upper(s: str) -> bool {
     for i in 0..s.len() {
         let b = s.byte(i)
@@ -385,4 +391,74 @@ priv fn has_ascii_lower(s: str) -> bool {
         if b >= 0x61 && b <= 0x7a { return true }
     }
     false
+}
+
+priv fn apply_str_norm(mut s: str, flags: u8) {
+    if (flags & NORM_TRIM) != 0 {
+        let trimmed = std.text.trim_view(s)
+        if trimmed.len() < s.len() {
+            s = trimmed.to_owned()
+        }
+    }
+    if (flags & NORM_TO_LOWER) != 0 && has_ascii_upper(s) {
+        s = std.text.ascii_lower_str(s)
+    } else if (flags & NORM_TO_UPPER) != 0 && has_ascii_lower(s) {
+        s = std.text.ascii_upper_str(s)
+    }
+}
+
+/// Internal helper trait for `@shape.Str(trim, to_lower, to_upper)` across strings,
+/// built-in format wrappers, and their carriers/collections.
+pub trait shape.internal.TextMut {
+    fn norm_text(mut x: Self, flags: u8)
+}
+
+pub fn shape.internal.norm_text<T: shape.internal.TextMut>(mut x: T, flags: u8) {
+    shape.internal.TextMut.norm_text(mut x, flags)
+}
+
+impl shape.internal.TextMut for str {
+    fn norm_text(mut x: str, flags: u8) { apply_str_norm(mut x, flags) }
+}
+
+impl<T: shape.internal.TextMut> shape.internal.TextMut for Option<T> {
+    fn norm_text(mut x: Option<T>, flags: u8) {
+        x = match move x {
+            .Some(v) => {
+                shape.internal.TextMut.norm_text(mut v, flags)
+                .Some(v)
+            }
+            .None => .None,
+        }
+    }
+}
+
+impl<T: shape.internal.TextMut> shape.internal.TextMut for std.FieldPatch<T> {
+    fn norm_text(mut x: std.FieldPatch<T>, flags: u8) {
+        x = match move x {
+            .Set { value } => {
+                shape.internal.TextMut.norm_text(mut value, flags)
+                .Set { value }
+            }
+            .Clear => .Clear,
+            .Unchanged => .Unchanged,
+        }
+    }
+}
+
+impl<T: shape.internal.TextMut> shape.internal.TextMut for Vec<T> {
+    fn norm_text(mut x: Vec<T>, flags: u8) {
+        for item in mut x {
+            shape.internal.TextMut.norm_text(mut item, flags)
+        }
+    }
+}
+
+impl<T: shape.internal.TextMut> shape.internal.TextMut for Map<str, T> {
+    fn norm_text(mut x: Map<str, T>, flags: u8) {
+        let vals = std.Map.values_view_mut(mut x)
+        for item in mut vals {
+            shape.internal.TextMut.norm_text(mut item, flags)
+        }
+    }
 }

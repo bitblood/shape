@@ -29,7 +29,7 @@ namespace shape.http
         "const {T}_{op}_no_crashing_default_alias_or_deny_unknown_fields_in_queries_and_forms",
     ],
     uses: [
-        skip, check, std.json.Value,
+        skip, shape.http.internal.prepare, std.json.Value,
         shape.http.internal.body, shape.http.internal.form, shape.http.internal.path,
         shape.http.internal.header, shape.http.internal.header_optional, shape.http.internal.cookie, shape.http.internal.cookie_optional,
         shape.http.internal.query_pairs, shape.http.internal.query, shape.http.internal.query_optional, shape.http.internal.query_list, shape.http.internal.query_struct,
@@ -295,9 +295,9 @@ priv fn check_call(
     let value = std.meta.local(mut b, name.clone())
     let label = std.meta.str_lit(mut b, param.name)
     let call = std.meta.push_expr(mut b, .Call {
-        callee: std.meta.declared_use(s, "shape.http.check")?,
+        callee: std.meta.declared_use(s, "shape.http.internal.prepare")?,
         type_args: [param.ty], has_member: false, member: "",
-        args: [std.meta.read_arg(value), std.meta.read_arg(label)],
+        args: [std.meta.inout_arg(value), std.meta.read_arg(label)],
     })
     std.meta.push_expr(mut b, .Propagate { value: call })
 }
@@ -565,6 +565,12 @@ pub fn shape.http.internal.invalid(parameter: str, move err: shape.Error) -> htt
         truncated: err.truncated,
     }
     http.Answered { answer: http.Response.json(422, detail) }
+}
+
+/// Normalize and check a decoded input before a generated HTTP handler runs.
+pub fn shape.http.internal.prepare<T: shape.Validate>(mut value: T, parameter: str) fails { http.Answered } {
+    shape.Validate.normalize(mut value)
+    check(value, parameter)?
 }
 
 /// Check a value that you decoded yourself, for example in a handwritten service layer.
