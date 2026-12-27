@@ -1,6 +1,6 @@
 ---
 name: shape
-description: Check data in Blood with the shape package. Use when code imports shape, reads JSON from outside, or needs validated HTTP requests, MCP tools, command-line arguments or a JSON Schema.
+description: Check data in Blood with the shape package. Use when code imports shape, reads JSON from outside, or needs validated HTTP requests, MCP tools, command-line arguments, config settings, JSON-RPC methods, gRPC handlers or a JSON Schema.
 ---
 
 # Use shape
@@ -24,9 +24,9 @@ test "read a user" {
 
 ## Look it up, do not guess
 
-- **How to do something:** the README for the version in `package.blood`. With tag `v0.2.0`, read `https://raw.githubusercontent.com/bitblood/shape/v0.2.0/README.md`. It has a working example for every task.
+- **How to do something:** the README for the version in `package.blood`. With tag `v0.3.0`, read `https://raw.githubusercontent.com/bitblood/shape/v0.3.0/README.md`. It has a working example for every task.
 - **Exact names:** `blood map --sig 'shape.*'` and `blood show --docs shape.parse`.
-- **Permissions.** `shape` needs none. Install `shape.cli` separately from `pkg/shape/cli` with `--name shape.cli --caps Env,Stdio`. For `shape.http` and `shape.mcp`, copy the `package.blood` blocks from "Install for HTTP" and "Install for MCP" in the README.
+- **Permissions.** `shape` and `shape.jsonrpc` (`pkg/shape/jsonrpc`) need none. Install `shape.cli` (`pkg/shape/cli`) with `--caps Env,Stdio` and `shape.config` (`pkg/shape/config`, plus `config`) with `--caps Env,Fs`. For `shape.http`, `shape.mcp` and `shape.grpc`, copy the `package.blood` / `grants` blocks from the README.
 
 ## String rules and built-in format types
 
@@ -62,7 +62,7 @@ test "normalize before checking" {
 ```
 
 - For each field, Shape normalizes children, trims text, changes ASCII case and runs the field transform. The model transform runs after the fields and before validation.
-- `shape.parse`, `shape.parse_with` and generated HTTP, MCP and Shape CLI handlers normalize automatically. In memory, `value.validate()` and `shape.is_valid(value)` only check. Use `shape.normalize(mut value)` to mutate in place.
+- `shape.parse`, `shape.parse_with`, `shape.config.load` / `decode`, `shape.grpc.clean` / `handle_unary` / `dispatch_unary`, and generated HTTP, MCP, CLI and JSON-RPC handlers normalize automatically. In memory, `value.validate()` and `shape.is_valid(value)` only check. Use `shape.normalize(mut value)` to mutate in place.
 - `Description.validate_json` checks the supplied JSON without transforms. JSON Schema omits transforms, custom checks and text predicates such as `contains`.
 - `alphanumeric` accepts ASCII letters and digits. Case rules reject the opposite ASCII case. Use `not_blank` to reject empty or whitespace-only text.
 
@@ -71,6 +71,12 @@ test "normalize before checking" {
 Check that `blood show --sig shape.cli.Args` finds the derive in your installed version. For a struct, use `@derive(shape.cli.Args, shape.Schema)` with Blood's `@cli.Command` annotations. For a service, use `@derive(shape.cli.App)`, provide `Users.Cli.App` alongside your `Users` layer and call `shape.cli.run("users", "1.0.0")`.
 
 Nested structs contribute their fields to the same command. Give each field a unique Blood name and each option a unique spelling. To read a custom `cli.Value` struct as one value, annotate that field with `@cli.Command(long: "id")`. Put repeated positional arguments last.
+
+## Config, JSON-RPC and gRPC
+
+- **Config (`shape.config`):** derive `shape.config.Model` alongside `shape.Schema` and call `shape.config.load<T>(move loader)` or `shape.config.decode<T>(snapshot)`. Validation errors (`Error.Validation`) pair each `shape.Issue` with its winning `config.Origin` across `@config.Config(key: ..., env: ...)` aliases and Shape renames. Use `shape.config.Text<shape.Url>` for format types, `shape.config.Json<T>` for JSON values, and `shape.config.Secret` for `<REDACTED>` secrets.
+- **JSON-RPC (`shape.jsonrpc`):** derive `shape.jsonrpc.Methods` on a service, provide your layer plus `{T}.JsonRpc.App`, and call `shape.jsonrpc.handle_str` / `handle_bytes` / `handle_into`. One struct parameter takes the whole `params` object; multiple parameters bind by name. Invalid input returns `-32602` with `shape.Error` in `data` before the method runs. Implement `shape.jsonrpc.RpcError` for custom errors.
+- **gRPC (`shape.grpc`):** use `handle_unary` / `dispatch_unary` / `UnaryServer` to normalize and validate requests as `InvalidArgument` (and optionally responses as `Internal` via `check_response`), `to_status` / `from_status` / `issues_from_status` for `google.rpc.BadRequest` + lossless Shape status details, `check_with` / `decode_and_check_with` for generated Protobuf types, and `StreamValidator` / `ValidatedSink` / `ValidatedDecoder` for streams.
 
 ## Mistakes the compiler does not report
 
