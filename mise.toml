@@ -7,6 +7,112 @@
 [tasks]
 # Add project tasks here. Shared defaults live in .mise/config.toml.
 
+[tasks.sync-version]
+description = "Sync package.blood manifests, README and skill tags to the latest releases/v*.md version"
+run = '''
+python3 - <<'PY'
+import pathlib, re, sys
+
+ver_re = re.compile(r"^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\.md$")
+versions = []
+for p in pathlib.Path("releases").glob("v*.md"):
+    m = ver_re.match(p.name)
+    if m:
+        versions.append((tuple(int(g) for g in m.groups()), ".".join(m.groups())))
+if not versions:
+    sys.exit("error: no releases/vX.Y.Z.md file found")
+ver = max(versions)[1]
+
+changed = []
+pkg_re = re.compile(r'^(\s*version:\s*")(\d+\.\d+\.\d+)(")$', re.M)
+for p in sorted(pathlib.Path("pkg").rglob("package.blood")):
+    text = p.read_text()
+    new, n = pkg_re.subn(rf"\g<1>{ver}\3", text)
+    if n == 0:
+        sys.exit(f"error: {p} has no version field")
+    if new != text:
+        p.write_text(new)
+        changed.append(str(p))
+
+doc_patterns = [
+    re.compile(r'(github:bitblood/shape@v)\d+\.\d+\.\d+'),
+    re.compile(r'(bitblood/shape\.git",\s*tag:\s*"v)\d+\.\d+\.\d+'),
+    re.compile(r'(raw\.githubusercontent\.com/bitblood/shape/v)\d+\.\d+\.\d+'),
+    re.compile(r'(With tag `v)\d+\.\d+\.\d+(`)'),
+]
+for name in ("README.md", "skills/shape/SKILL.md"):
+    p = pathlib.Path(name)
+    text = p.read_text()
+    new = text
+    hits = 0
+    for pat in doc_patterns:
+        repl = rf"\g<1>{ver}\2" if pat.groups == 2 else rf"\g<1>{ver}"
+        new, n = pat.subn(repl, new)
+        hits += n
+    if hits == 0:
+        sys.exit(f"error: no shape version references found in {p}")
+    if new != text:
+        p.write_text(new)
+        changed.append(str(p))
+
+if changed:
+    print(f"synced to v{ver}: " + ", ".join(changed))
+else:
+    print(f"ok: already synced to v{ver}")
+PY
+'''
+
+[tasks.check-version]
+description = "Check that package.blood manifests, README and skill tags match the latest releases/v*.md version"
+run = '''
+python3 - <<'PY'
+import pathlib, re, sys
+
+ver_re = re.compile(r"^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\.md$")
+versions = []
+for p in pathlib.Path("releases").glob("v*.md"):
+    m = ver_re.match(p.name)
+    if m:
+        versions.append((tuple(int(g) for g in m.groups()), ".".join(m.groups())))
+if not versions:
+    sys.exit("error: no releases/vX.Y.Z.md file found")
+ver = max(versions)[1]
+
+errors = []
+pkg_re = re.compile(r'^\s*version:\s*"(\d+\.\d+\.\d+)"$', re.M)
+for p in sorted(pathlib.Path("pkg").rglob("package.blood")):
+    m = pkg_re.search(p.read_text())
+    if not m:
+        errors.append(f"{p}: missing version field")
+    elif m.group(1) != ver:
+        errors.append(f"{p}: version {m.group(1)} != {ver}")
+
+doc_patterns = [
+    re.compile(r'github:bitblood/shape@v(\d+\.\d+\.\d+)'),
+    re.compile(r'bitblood/shape\.git",\s*tag:\s*"v(\d+\.\d+\.\d+)"'),
+    re.compile(r'raw\.githubusercontent\.com/bitblood/shape/v(\d+\.\d+\.\d+)'),
+    re.compile(r'With tag `v(\d+\.\d+\.\d+)`'),
+]
+for name in ("README.md", "skills/shape/SKILL.md"):
+    p = pathlib.Path(name)
+    text = p.read_text()
+    found = []
+    for pat in doc_patterns:
+        found.extend(pat.findall(text))
+    if not found:
+        errors.append(f"{p}: no shape version references found")
+    for got in found:
+        if got != ver:
+            errors.append(f"{p}: v{got} != v{ver}")
+
+if errors:
+    for e in errors:
+        print(e, file=sys.stderr)
+    sys.exit("run `mise run sync-version` to update")
+print(f"ok: all manifests and docs match v{ver}")
+PY
+'''
+
 [tasks.test-install]
 description = "Check core, CLI, config, JSON-RPC and gRPC as a Git consumer of the current commit"
 run = '''
