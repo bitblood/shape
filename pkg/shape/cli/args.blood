@@ -14,7 +14,7 @@ namespace shape.cli
     uses: [
         cli.Command, shape.cli.App, shape.cli.internal.Help, shape.cli.internal.help_for, shape.cli.internal.with_rules, shape.cli.internal.checked,
         shape.cli.internal.RawFormat,
-        cli.Value, cli.Kind, cli.ValueError, cli.arg, cli.sub, cli.sub_aliased, cli.default_sub, cli.texts,
+        cli.Value, cli.Kind, cli.ValueError, cli.arg, cli.sub, cli.sub_aliased, cli.default_sub, cli.hide, cli.texts,
         cli.internal.raw_operands, cli.internal.raw_operand, cli.internal.raw_operand_one,
         cli.internal.os_paths, cli.internal.os_path, cli.internal.os_path_one,
         cli.internal.os_path_pairs, cli.internal.os_path_pair, cli.internal.os_path_pair_one,
