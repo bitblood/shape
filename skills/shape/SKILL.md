@@ -24,7 +24,7 @@ test "read a user" {
 
 ## Look it up, do not guess
 
-- **How to do something:** the README for the version in `package.blood`. With tag `v0.3.0`, read `https://raw.githubusercontent.com/bitblood/shape/v0.3.0/README.md`. It has a working example for every task.
+- **How to do something:** the README for the version in `package.blood`. With tag `v0.3.1`, read `https://raw.githubusercontent.com/bitblood/shape/v0.3.1/README.md`. It has a working example for every task.
 - **Exact names:** `blood map --sig 'shape.*'` and `blood show --docs shape.parse`.
 - **Permissions.** `shape` and `shape.jsonrpc` (`pkg/shape/jsonrpc`) need none. Install `shape.cli` (`pkg/shape/cli`) with `--caps Env,Stdio` and `shape.config` (`pkg/shape/config`, plus `config`) with `--caps Env,Fs`. For `shape.http`, `shape.mcp` and `shape.grpc`, copy the `package.blood` / `grants` blocks from the README.
 

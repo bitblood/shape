@@ -1,6 +1,6 @@
 Package {
     name: "shape.mcp"
-    version: "0.3.0"
+    version: "0.3.1"
     deps: [
         Dep { name: "shape" }
         Dep { name: "mcp", source: .Blood }

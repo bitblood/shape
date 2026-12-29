@@ -29,7 +29,7 @@ Check your data in Blood. Write your rules on a struct, and Shape tells you what
 Run this in your app's folder to install Shape. The core library needs no permissions. The [command line](#command-line), [HTTP](#install-for-http), [MCP](#install-for-mcp), [config](#config), [JSON-RPC](#json-rpc) and [gRPC](#grpc) adapters are separate packages.
 
 ```sh
-blood pkg add github:bitblood/shape@v0.3.0 --path pkg/shape
+blood pkg add github:bitblood/shape@v0.3.1 --path pkg/shape
 ```
 
 ### Use it with a coding agent
@@ -186,10 +186,10 @@ HTTP needs more permissions. Put this in `package.blood` and run `blood pkg lock
 Package {
     name: "example"
     deps: [
-        Dep { name: "shape", source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.3.0", path: "pkg/shape" } }
+        Dep { name: "shape", source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.3.1", path: "pkg/shape" } }
         Dep {
             name: "shape.http"
-            source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.3.0", path: "pkg/shape/http" }
+            source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.3.1", path: "pkg/shape/http" }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
         }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -326,10 +326,10 @@ Package {
     name: "example"
     entry: "example.main"
     deps: [
-        Dep { name: "shape", source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.3.0", path: "pkg/shape" } }
+        Dep { name: "shape", source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.3.1", path: "pkg/shape" } }
         Dep {
             name: "shape.mcp"
-            source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.3.0", path: "pkg/shape/mcp" }
+            source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.3.1", path: "pkg/shape/mcp" }
             caps: [.Stdio]
         }
     ]
@@ -418,8 +418,8 @@ To try it in a new project, run these commands from an empty folder. If you alre
 ```sh
 blood new example
 cd example
-blood pkg add github:bitblood/shape@v0.3.0 --path pkg/shape
-blood pkg add github:bitblood/shape@v0.3.0 --name shape.cli --path pkg/shape/cli --caps Env,Stdio
+blood pkg add github:bitblood/shape@v0.3.1 --path pkg/shape
+blood pkg add github:bitblood/shape@v0.3.1 --name shape.cli --path pkg/shape/cli --caps Env,Stdio
 ```
 
 Replace `main.blood` in `example` with this program.
@@ -534,7 +534,7 @@ Run these commands in your app's folder:
 
 ```sh
 blood pkg add config --caps Env,Fs
-blood pkg add github:bitblood/shape@v0.3.0 --name shape.config --path pkg/shape/config --caps Env,Fs
+blood pkg add github:bitblood/shape@v0.3.1 --name shape.config --path pkg/shape/config --caps Env,Fs
 ```
 
 ```blood
@@ -569,7 +569,7 @@ Already have a snapshot? Call `shape.config.decode<Settings>(snapshot)`. Pass `s
 Run this in your app's folder:
 
 ```sh
-blood pkg add github:bitblood/shape@v0.3.0 --name shape.jsonrpc --path pkg/shape/jsonrpc
+blood pkg add github:bitblood/shape@v0.3.1 --name shape.jsonrpc --path pkg/shape/jsonrpc
 ```
 
 ```blood
@@ -631,7 +631,7 @@ Run these commands in your app's folder. Add `blood pkg add proto` as well if yo
 
 ```sh
 blood pkg add grpc --caps Clock,Fs,Net,Process,Random,Scheduler
-blood pkg add github:bitblood/shape@v0.3.0 --name shape.grpc --path pkg/shape/grpc --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:bitblood/shape@v0.3.1 --name shape.grpc --path pkg/shape/grpc --caps Clock,Fs,Net,Process,Random,Scheduler
 ```
 
 Try a unary handler. Port `8080` reaches the handler; port `80` fails with `InvalidArgument` before the handler runs.
