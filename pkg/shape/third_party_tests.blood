@@ -10,7 +10,7 @@ priv fn found(r: Result<(), shape.Error>) -> str {
 }
 
 // Parsing, validating a decoded value and the runtime description must all report `want`.
-priv fn agree<T: std.Json + shape.Validate + shape.Describe>(
+priv fn agree<T: std.Json + shape.Validate + shape.Describe + std.Storable>(
     raw: str,
     want: str,
 ) needs { std.r#test.Asserts } fails { shape.Error, std.json.Bad } {

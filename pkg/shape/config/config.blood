@@ -101,13 +101,13 @@ pub fn shape.config.internal.renamed_fields<T: shape.Describe>() -> Vec<(str, st
 /// Decoding failures return `Error.Config`; semantic validation failures return
 /// `Error.Validation` with each issue enriched with its winning `config.Origin` when present
 /// in `snap`.
-pub fn decode<T: config.Config + Origins + FieldNames + shape.Validate>(snap: config.Snapshot) -> T fails { Error } {
+pub fn decode<T: config.Config + Origins + FieldNames + shape.Validate + std.Storable>(snap: config.Snapshot) -> T fails { Error } {
     decode_with<T>(snap, shape.Limits.default())?
 }
 
 /// Decodes `T` from `snap`, runs `shape.Validate` normalization and validation under explicit
 /// `limits`, and returns the cleaned value.
-pub fn decode_with<T: config.Config + Origins + FieldNames + shape.Validate>(
+pub fn decode_with<T: config.Config + Origins + FieldNames + shape.Validate + std.Storable>(
     snap: config.Snapshot, limits: shape.Limits,
 ) -> T fails { Error } {
     let decoded = config.Snapshot.decode<T>(snap) catch {
@@ -120,13 +120,13 @@ pub fn decode_with<T: config.Config + Origins + FieldNames + shape.Validate>(
 
 /// Finishes `loader`, decodes `T` from the merged `config.Snapshot`, and runs `shape.Validate`
 /// normalization and validation under default limits.
-pub fn load<T: config.Config + Origins + FieldNames + shape.Validate>(move loader: config.Loader) -> T fails { Error } {
+pub fn load<T: config.Config + Origins + FieldNames + shape.Validate + std.Storable>(move loader: config.Loader) -> T fails { Error } {
     load_with<T>(move loader, shape.Limits.default())?
 }
 
 /// Finishes `loader`, decodes `T` from the merged `config.Snapshot`, and runs `shape.Validate`
 /// normalization and validation under explicit `limits`.
-pub fn load_with<T: config.Config + Origins + FieldNames + shape.Validate>(
+pub fn load_with<T: config.Config + Origins + FieldNames + shape.Validate + std.Storable>(
     move loader: config.Loader, limits: shape.Limits,
 ) -> T fails { Error } {
     let snap = config.Loader.finish(move loader) catch {

@@ -1,8 +1,8 @@
 # This file belongs to the project. Template updates never change it,
 # so add your own tools and tasks here.
 [tools]
-"github:anomalyco/blood" = "0.0.25"
-"github:anveld-dev/bandage" = "0.1.0"
+"github:anomalyco/blood" = "0.0.26"
+"github:anveld-dev/bandage" = "0.2.1"
 
 [tasks]
 # Add project tasks here. Shared defaults live in .mise/config.toml.
@@ -114,7 +114,7 @@ PY
 '''
 
 [tasks.test-install]
-description = "Check core, CLI, config, JSON-RPC and gRPC as a Git consumer of the current commit"
+description = "Check core, CLI, HTTP, MCP, config, JSON-RPC and gRPC as a Git consumer of the current commit"
 run = '''
 set -eu
 source_url="file://$(git rev-parse --show-toplevel)"
@@ -200,6 +200,109 @@ test "installed gRPC validates unary requests and preserves trailer details" {
     let received = grpc.parse_trailers(fields)?.status_or_fallback(200)
     assert received.code is .InvalidArgument
     assert shape.grpc.issues_from_status(received)[0].path == "/listenPort"
+}
+TESTS
+blood check --all-errors
+blood test -k installed
+
+# Check HTTP separately so its grants are verified on their own.
+cd "$scratch"
+blood new --lib http_consumer
+cd http_consumer
+cat > package.blood <<'MANIFEST'
+Package {
+    name: "http_consumer"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+MANIFEST
+http_caps=Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add http --caps "$http_caps"
+blood pkg add "$source_url" --rev "$rev" --name shape --path pkg/shape
+blood pkg add "$source_url" --rev "$rev" --name shape.http --path pkg/shape/http --caps "$http_caps"
+cat > lib_tests.blood <<'TESTS'
+namespace http_consumer
+
+@derive(shape.Schema)
+pub struct User {
+    @shape.Str(min_len: 2)
+    pub name: str
+    @shape.Number(min: 18)
+    pub age: u8
+}
+
+@derive(shape.http.Api)
+pub service Users {
+    @http.post(path: "/users", status: 201)
+    fn create(body: User) -> str
+}
+
+pub layer Live: Users {
+    fn create(body: User) -> str { "Welcome, ${body.name}" }
+}
+
+test "installed HTTP validates requests" {
+    provide { Live, Users.Http.App } {
+        let good = http.call_req(http.TestReq.post("/users").body_json(r#"{"name":"Ada","age":36}"#))
+        assert good.status == 201
+        assert good.body_text()? == "Welcome, Ada"
+        let bad = http.call_req(http.TestReq.post("/users").body_json(r#"{"name":"A","age":36}"#))
+        assert bad.status == 422
+    }
+}
+TESTS
+blood check --all-errors
+blood test -k installed
+
+# Check MCP separately so its Stdio grant is verified on its own.
+cd "$scratch"
+blood new --lib mcp_consumer
+cd mcp_consumer
+cat > package.blood <<MANIFEST
+Package {
+    name: "mcp_consumer"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "shape", source: .Git { url: "$source_url", rev: "$rev", path: "pkg/shape" } }
+        Dep { name: "shape.mcp", source: .Git { url: "$source_url", rev: "$rev", path: "pkg/shape/mcp" }, caps: [.Stdio] }
+    ]
+    grants: [
+        Grant { via: ["shape.mcp", "mcp.stdio"], caps: [.Stdio] }
+    ]
+}
+MANIFEST
+blood pkg lock
+cat > lib_tests.blood <<'TESTS'
+namespace mcp_consumer
+
+@derive(shape.Schema)
+pub struct NewUser {
+    @shape.Str(min_len: 2)
+    pub name: str
+    @shape.Number(min: 18)
+    pub age: u8
+}
+
+@derive(shape.mcp.Tools)
+pub service Users {
+    fn create_user(user: NewUser) -> str
+}
+
+pub layer Live: Users {
+    fn create_user(user: NewUser) -> str { "Welcome, ${user.name}" }
+}
+
+test "installed MCP validates tool calls" {
+    provide { Live, Users.Mcp.App } {
+        let good = shape.mcp.App.call("create_user", r#"{"name":"Ada","age":36}"#)
+        assert !good.is_error()
+        let bad = shape.mcp.App.call("create_user", r#"{"name":"A","age":36}"#)
+        assert bad.is_error()
+    }
 }
 TESTS
 blood check --all-errors

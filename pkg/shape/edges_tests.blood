@@ -9,7 +9,7 @@ priv fn found(r: Result<(), shape.Error>) -> str {
 }
 
 // `parse` and the runtime description must report `want` under the same limits.
-priv fn agree<T: std.Json + shape.Validate + shape.Describe>(
+priv fn agree<T: std.Json + shape.Validate + shape.Describe + std.Storable>(
     raw: str,
     want: str,
     limits: shape.Limits = shape.Limits.default(),
@@ -256,7 +256,7 @@ test "wrappers and formats keep their rules inside every container" {
 // --- Where parsing and the description once disagreed, and limits nothing can meet ---
 
 // Whether parsing and the runtime description accept `raw`, as "typed, described".
-priv fn verdicts<T: std.Json + shape.Validate + shape.Describe>(raw: str) -> (bool, bool) fails { shape.Error } {
+priv fn verdicts<T: std.Json + shape.Validate + shape.Describe + std.Storable>(raw: str) -> (bool, bool) fails { shape.Error } {
     ((try shape.parse<T>(raw)).is_ok(), shape.describe<T>()?.is_valid_json(raw))
 }
 

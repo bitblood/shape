@@ -109,7 +109,7 @@ priv fn run_rule<T>(value: T, limits: shape.Limits, code: grpc.Code, rule: (T, m
 
 /// Decode a Protobuf payload under `max_bytes`, then normalize and validate the result.
 /// Decode and validation failures both map to `InvalidArgument` with structured details.
-pub fn decode_and_clean<T: shape.Validate>(
+pub fn decode_and_clean<T: shape.Validate + std.Storable>(
     data: [u8],
     max_bytes: u64,
     decode: ([u8], proto.Options) -> Result<T, proto.Error>,
@@ -124,7 +124,7 @@ pub fn decode_and_clean<T: shape.Validate>(
 
 /// Decode a Protobuf payload under `max_bytes` and validate it with an external rule closure
 /// without modifying the generated message type.
-pub fn decode_and_check_with<T>(
+pub fn decode_and_check_with<T: std.Storable>(
     data: [u8],
     max_bytes: u64,
     decode: ([u8], proto.Options) -> Result<T, proto.Error>,

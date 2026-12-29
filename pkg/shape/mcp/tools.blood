@@ -127,7 +127,7 @@ pub fn shape.mcp.internal.with_destructive(move t: mcp.Tool, value: bool) -> mcp
 priv fn refuse(bad: shape.Error) -> ToolError { ToolError { message: std.json.encode(bad) } }
 
 /// The input of an operation with one argument, checked.
-pub fn shape.mcp.internal.input<T: std.Json + shape.Validate + shape.Describe>(arguments: str, name: str, optional: bool) -> T fails { ToolError } {
+pub fn shape.mcp.internal.input<T: std.Json + shape.Validate + shape.Describe + std.Storable>(arguments: str, name: str, optional: bool) -> T fails { ToolError } {
     if (try shape.describe<T>()) is .Ok(own) {
         if is_record(own) { return shape.parse<T>(arguments) catch { bad => fail refuse(bad) } }
     }
@@ -141,7 +141,7 @@ pub fn shape.mcp.internal.arguments(raw: str) -> std.json.Value fails { ToolErro
 }
 
 /// One of several arguments, checked. The paths of its issues start with its name.
-pub fn shape.mcp.internal.argument<T: std.Json + shape.Validate>(all: std.json.Value, name: str, optional: bool) -> T fails { ToolError } {
+pub fn shape.mcp.internal.argument<T: std.Json + shape.Validate + std.Storable>(all: std.json.Value, name: str, optional: bool) -> T fails { ToolError } {
     let raw = match all.get_view(name) {
         .Some(value) => std.json.encode(value),
         .None => {

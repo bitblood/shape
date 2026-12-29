@@ -169,12 +169,12 @@ pub trait Core {
 }
 
 /// Decode one complete JSON value, normalize it, and validate it once under default limits.
-pub fn parse<T: std.Json + Validate>(raw: str) -> T fails { Error } {
+pub fn parse<T: std.Json + Validate + std.Storable>(raw: str) -> T fails { Error } {
     parse_with<T>(raw, Limits.default())?
 }
 
 /// Decode one complete JSON value, normalize it, and validate it once under explicit limits.
-pub fn parse_with<T: std.Json + Validate>(raw: str, limits: Limits) -> T fails { Error } {
+pub fn parse_with<T: std.Json + Validate + std.Storable>(raw: str, limits: Limits) -> T fails { Error } {
     let ctx = Context.new(limits)?
     if raw.len() > limits.max_input_bytes {
         fail Error.single("", .LimitExceeded, input_size_message(limits.max_input_bytes))

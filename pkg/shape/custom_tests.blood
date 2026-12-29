@@ -3,7 +3,7 @@ namespace shape_custom_tests
 // Models that use two packages Shape knows nothing about: `shape_fixture_password` in custom_password_tests.blood
 // and `shape_fixture_geo` in custom_geo_tests.blood.
 
-priv fn issues<T: std.Json + shape.Validate>(raw: str, limits: shape.Limits = shape.Limits.default()) -> str {
+priv fn issues<T: std.Json + shape.Validate + std.Storable>(raw: str, limits: shape.Limits = shape.Limits.default()) -> str {
     try {
         let _value = shape.parse_with<T>(raw, limits)?
         "ok"
@@ -16,7 +16,7 @@ priv fn issues<T: std.Json + shape.Validate>(raw: str, limits: shape.Limits = sh
     }
 }
 
-priv fn paths<T: std.Json + shape.Validate>(raw: str) -> str {
+priv fn paths<T: std.Json + shape.Validate + std.Storable>(raw: str) -> str {
     try {
         let _value = shape.parse<T>(raw)?
         "ok"

@@ -3,7 +3,7 @@ namespace shape_defaults
 // A missing key means the same to `std.json`, to a model with a `std.FieldPatch` field and to the
 // description, whatever the kind of field and however the default is written.
 
-priv fn verdicts<T: std.Json + shape.Validate + shape.Describe>(raw: str) -> (bool, bool) fails { shape.Error } {
+priv fn verdicts<T: std.Json + shape.Validate + shape.Describe + std.Storable>(raw: str) -> (bool, bool) fails { shape.Error } {
     ((try shape.parse<T>(raw)).is_ok(), shape.describe<T>()?.is_valid_json(raw))
 }
 
