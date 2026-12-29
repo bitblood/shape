@@ -89,7 +89,7 @@ pub fn shape.cli.internal.add_fields<T: cli.Command>(mut s: cli.Spec, cmd: cli.C
 pub fn shape.cli.internal.chosen(m: cli.Matches) -> cli.CmdId { cli.chosen(m, cli.ROOT_CMD) }
 pub fn shape.cli.internal.chosen_name(m: cli.Matches) -> str { m.spec.command_name(cli.chosen(m, cli.ROOT_CMD)).clone() }
 
-pub fn shape.cli.internal.value<T: cli.Value + shape.Validate>(m: cli.Matches, cmd: cli.CmdId, name: str) -> T fails { cli.Usage } {
+pub fn shape.cli.internal.value<T: cli.Value + shape.Validate + std.Storable>(m: cli.Matches, cmd: cli.CmdId, name: str) -> T fails { cli.Usage } {
     let read = cli.Value.read<T>(cli.texts(m, cmd, name)) catch {
         bad => fail cli.invalid(m, cmd, name, bad.text, bad.expected, bad.detail)
     }
@@ -103,7 +103,7 @@ pub fn shape.cli.internal.value<T: cli.Value + shape.Validate>(m: cli.Matches, c
 }
 
 // `T` can have Blood's own `cli.Command`, which checks no rules.
-pub fn shape.cli.internal.fields<T: cli.Command + shape.Validate + shape.Describe>(
+pub fn shape.cli.internal.fields<T: cli.Command + shape.Validate + shape.Describe + std.Storable>(
     m: cli.Matches, cmd: cli.CmdId, sole_field: str, hints: str,
 ) -> T fails { cli.Usage } {
     shape.cli.internal.checked<T>(cli.Command.decode<T>(m, cmd)?, m, cmd, sole_field, hints)?

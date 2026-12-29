@@ -80,7 +80,7 @@ pub fn StreamValidator.check_response_with<T>(
 }
 
 /// Decode, normalize, and validate the next incoming Protobuf stream item under `/<index>`.
-pub fn StreamValidator.decode_and_clean<T: shape.Validate>(
+pub fn StreamValidator.decode_and_clean<T: shape.Validate + std.Storable>(
     mut v: StreamValidator,
     data: [u8],
     max_bytes: u64,
@@ -233,7 +233,7 @@ pub fn ValidatedDecoder.with_limits<D>(move inner: D, limits: shape.Limits) -> V
     ValidatedDecoder { inner: inner, limits: limits }
 }
 
-impl<T: shape.Validate, D: grpc.Decoder<T>> grpc.Decoder<T> for ValidatedDecoder<D> {
+impl<T: shape.Validate + std.Storable, D: grpc.Decoder<T>> grpc.Decoder<T> for ValidatedDecoder<D> {
     fn decode_message(d: Self, data: [u8], max_bytes: u64) -> T fails { grpc.Status } {
         let decoded = grpc.Decoder.decode_message(d.inner, data, max_bytes)?
         shape.clean_with(move decoded, d.limits) catch {

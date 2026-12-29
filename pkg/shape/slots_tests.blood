@@ -162,7 +162,7 @@ priv fn found(r: Result<(), shape.Error>) -> str {
     std.text.join(out, ", ")
 }
 
-priv fn typed<T: std.Json + shape.Validate>(raw: str) -> str {
+priv fn typed<T: std.Json + shape.Validate + std.Storable>(raw: str) -> str {
     found(try { let _value = shape.parse<T>(raw)? })
 }
 

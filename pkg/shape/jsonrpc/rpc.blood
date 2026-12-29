@@ -195,7 +195,7 @@ pub fn shape.jsonrpc.internal.no_params(params: Option<str>) fails { jsonrpc.Rpc
 }
 
 /// The input of an operation with one argument, normalized and checked.
-pub fn shape.jsonrpc.internal.input<T: std.Json + shape.Validate + shape.Describe>(
+pub fn shape.jsonrpc.internal.input<T: std.Json + shape.Validate + shape.Describe + std.Storable>(
     params: Option<str>, name: str, optional: bool,
 ) -> T fails { jsonrpc.RpcError } {
     if (try shape.describe<T>()) is .Ok(desc) {
@@ -216,7 +216,7 @@ pub fn shape.jsonrpc.internal.arguments(params: Option<str>) -> std.json.Value f
 }
 
 /// One of several arguments, normalized and checked. The paths of its issues start with its name.
-pub fn shape.jsonrpc.internal.argument<T: std.Json + shape.Validate>(
+pub fn shape.jsonrpc.internal.argument<T: std.Json + shape.Validate + std.Storable>(
     object: std.json.Value, name: str, optional: bool,
 ) -> T fails { jsonrpc.RpcError } {
     let .Object { keys, values } = object else {

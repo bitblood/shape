@@ -21,7 +21,7 @@ pub struct Signup {
 }
 
 // Lists every issue as `path code`, so one comparison covers count, order and place.
-priv fn issues_of<T: std.Json + shape.Validate>(raw: str) -> str {
+priv fn issues_of<T: std.Json + shape.Validate + std.Storable>(raw: str) -> str {
     let out = ""
     if (try shape.parse<T>(raw)) is .Err(err) {
         for issue in err.issues {
@@ -828,7 +828,7 @@ priv fn list_issues(err: shape.Error) -> str {
 // Every way to check `raw` must report `want`: typed parse, decode then validate, and the
 // runtime description. A description imported back from the JSON Schema must accept or
 // reject the same input.
-priv fn agree<T: std.Json + shape.Validate + shape.Describe>(
+priv fn agree<T: std.Json + shape.Validate + shape.Describe + std.Storable>(
     raw: str,
     want: str,
 ) needs { std.r#test.Asserts } fails { shape.Error } {

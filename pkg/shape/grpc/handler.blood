@@ -52,7 +52,7 @@ pub fn handle_unary_with_checked<Req, Resp>(
 
 /// Decode one unary request payload from `call`, normalize and validate it, invoke `handler`,
 /// encode the response, queue the response message, and finish `call` with `Ok`.
-pub fn dispatch_unary<Req: shape.Validate, Resp>(
+pub fn dispatch_unary<Req: shape.Validate + std.Storable, Resp>(
     mut call: grpc.ServerCall, payload: [u8],
     decode: ([u8], proto.Options) -> Result<Req, proto.Error>,
     encode: (Resp) -> Vec<u8>,
@@ -64,7 +64,7 @@ pub fn dispatch_unary<Req: shape.Validate, Resp>(
 }
 
 /// Same as `dispatch_unary`, plus validates the outgoing response (`Internal` on violation).
-pub fn dispatch_unary_checked<Req: shape.Validate, Resp: shape.Validate>(
+pub fn dispatch_unary_checked<Req: shape.Validate + std.Storable, Resp: shape.Validate>(
     mut call: grpc.ServerCall, payload: [u8],
     decode: ([u8], proto.Options) -> Result<Req, proto.Error>,
     encode: (Resp) -> Vec<u8>,
@@ -79,7 +79,7 @@ pub fn dispatch_unary_checked<Req: shape.Validate, Resp: shape.Validate>(
 
 /// Decode one unary request payload, validate with external `req_rule`, run `handler`,
 /// encode and send the response, and finish `call` with `Ok`.
-pub fn dispatch_unary_with<Req, Resp>(
+pub fn dispatch_unary_with<Req: std.Storable, Resp>(
     mut call: grpc.ServerCall, payload: [u8],
     decode: ([u8], proto.Options) -> Result<Req, proto.Error>,
     req_rule: (Req, mut shape.Context) -> (),
@@ -92,7 +92,7 @@ pub fn dispatch_unary_with<Req, Resp>(
 }
 
 /// Same as `dispatch_unary_with`, plus validates the outgoing response with `resp_rule` (`Internal`).
-pub fn dispatch_unary_with_checked<Req, Resp>(
+pub fn dispatch_unary_with_checked<Req: std.Storable, Resp>(
     mut call: grpc.ServerCall, payload: [u8],
     decode: ([u8], proto.Options) -> Result<Req, proto.Error>,
     req_rule: (Req, mut shape.Context) -> (),
@@ -154,7 +154,7 @@ pub fn UnaryServer.into_handler<H, Req, Resp>(move s: UnaryServer<H, Req, Resp>)
     handler
 }
 
-impl<H: UnaryMethod<Req, Resp>, Req, Resp> grpc.ServerHandler for UnaryServer<H, Req, Resp> {
+impl<H: UnaryMethod<Req, Resp>, Req: std.Storable, Resp> grpc.ServerHandler for UnaryServer<H, Req, Resp> {
     fn start(mut s: Self, mut call: grpc.ServerCall) fails { grpc.Status } {
         if !call.path_eq(s.path) {
             fail grpc.Status.unimplemented("unknown method: ${call.path()}")
