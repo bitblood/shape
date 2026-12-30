@@ -1,0 +1,695 @@
+namespace shape.migrate
+
+// --- Consistent conversion pipeline, batch preview, checkpoint & resume (Stages F2, F3) ---
+
+/// Result of converting one source record into target type `T` prior to normalization and validation.
+@derive(Eq, Show)
+pub struct Converted<T> {
+    pub value: T
+    pub lossy: bool = false
+    pub loss_path: str = ""
+    pub loss_code: str = ""
+    pub loss_notes: Vec<str> = []
+}
+
+/// One raw input record supplied to preview, on-read conversion, or batch staging.
+@derive(Eq, Show)
+pub struct Input<Raw> {
+    pub position: u64
+    pub record_id: Option<str> = .None
+    pub byte_len: u64
+    pub payload: Raw
+}
+
+/// One normalized, validated target record produced by batch staging.
+@derive(Eq, Show)
+pub struct StagedRecord<T> {
+    pub position: u64
+    pub record_id: Option<str> = .None
+    pub value: T
+    pub lossy: bool = false
+    pub loss_notes: Vec<str> = []
+}
+
+/// Execution options shared across preview, on-read conversion, batch staging, and verification.
+@derive(Eq, Show)
+pub struct Options {
+    pub policy: LossPolicy = .Strict
+    pub limits: Limits = Limits.default()
+    pub validation_limits: shape.Limits = shape.Limits.default()
+    /// When `true`, `preview` inspects at most one bounded batch and sets
+    /// `is_complete = false` if additional records remain.
+    pub sample_only: bool = false
+}
+
+/// One bounded diagnostic sample captured during preview or batch processing.
+/// Never embeds raw user records.
+@derive(Eq, Show)
+pub struct IssueSample {
+    pub position: u64
+    pub record_id: Option<str> = .None
+    pub path: str
+    pub code: str
+    pub message: str
+    pub is_loss_warning: bool = false
+}
+
+/// Read-only preview summary produced without modifying storage or writing any staged output.
+@derive(Eq, Show)
+pub struct PreviewReport {
+    pub model_name: str
+    pub route_id: str
+    pub policy: LossPolicy
+    pub scanned: u64 = 0
+    pub convertible: u64 = 0
+    pub failed: u64 = 0
+    pub lossy: u64 = 0
+    pub samples: Vec<IssueSample> = []
+    pub samples_truncated: bool = false
+    pub is_complete: bool = false
+}
+
+/// Immutable identity binding a staged migration run and its checkpoints to a pinned source
+/// snapshot, target version, resolved route, converter revision, and provisional output ID.
+@derive(Eq, Show)
+pub struct Binding {
+    pub model_name: str
+    pub source_snapshot_id: str
+    pub target_version: u32
+    pub route_id: str
+    pub converter_revision: str
+    pub output_id: str
+    pub source_version: u32 = 0
+    pub is_lossy: bool = false
+}
+
+/// Durable resume checkpoint bound to `(model_name, source_snapshot_id, target_version,
+/// route_id, converter_revision, output_id, last_position)`.
+@derive(Eq, Show, std.Json)
+pub struct Checkpoint {
+    pub model_name: str
+    pub source_snapshot_id: str
+    pub target_version: u32
+    pub route_id: str
+    pub converter_revision: str
+    pub output_id: str
+    pub last_position: u64 = 0
+    pub written_count: u64 = 0
+    pub lossy_count: u64 = 0
+}
+
+/// Summary returned when all batches in a staged migration run complete without error or cancellation.
+@derive(Eq, Show)
+pub struct StageSummary {
+    pub binding: Binding
+    pub final_checkpoint: Checkpoint
+    pub batches_committed: u64
+    pub total_written: u64
+    pub total_lossy: u64
+}
+
+// --- Constructors & helpers ---
+
+pub fn Converted.exact<T>(move value: T) -> Converted<T> {
+    Converted { value }
+}
+
+pub fn Converted.lossy<T>(move value: T, path: str, code: str, note: str) -> Converted<T> {
+    Converted {
+        value,
+        lossy: true,
+        loss_path: bound_str(path, DEFAULT_PATH_BYTES),
+        loss_code: bound_str(code, 64),
+        loss_notes: [bound_str(note, DEFAULT_MESSAGE_BYTES)],
+    }
+}
+
+pub fn Converted.with_loss<T>(move c: Converted<T>, path: str, code: str, note: str) -> Converted<T> {
+    c.lossy = true
+    if c.loss_path.is_empty() {
+        c.loss_path = bound_str(path, DEFAULT_PATH_BYTES)
+    }
+    if c.loss_code.is_empty() {
+        c.loss_code = bound_str(code, 64)
+    }
+    c.loss_notes.push(bound_str(note, DEFAULT_MESSAGE_BYTES))
+    c
+}
+
+pub fn Input.from_str(position: u64, raw: str) -> Input<str> {
+    Input {
+        position,
+        byte_len: raw.len(),
+        payload: raw.clone(),
+    }
+}
+
+pub fn Input.from_bytes(position: u64, move bytes: Vec<u8>) -> Input<Vec<u8>> {
+    let byte_len = bytes.len()
+    Input {
+        position,
+        byte_len,
+        payload: bytes,
+    }
+}
+
+pub fn Options.default() -> Options {
+    Options {}
+}
+
+/// Return `true` iff `r` scanned the full input with zero blocking failures under `r.policy`.
+pub fn PreviewReport.can_publish(r: PreviewReport) -> bool {
+    if !r.is_complete || r.failed > 0 {
+        return false
+    }
+    if r.policy == .Strict && r.lossy > 0 {
+        return false
+    }
+    true
+}
+
+/// Build a `Binding` from a resolved `Route`, source snapshot ID, and provisional output ID.
+pub fn Binding.from_route(
+    route: Route,
+    source_snapshot_id: str,
+    output_id: str,
+) -> Binding {
+    Binding {
+        model_name: route.model_name.clone(),
+        source_snapshot_id: source_snapshot_id.clone(),
+        source_version: route.from_version,
+        target_version: route.to_version,
+        is_lossy: route.is_lossy,
+        route_id: route.route_id.clone(),
+        converter_revision: route.converter_revision.clone(),
+        output_id: output_id.clone(),
+    }
+}
+
+/// Override the converter revision recorded in `b`.
+pub fn Binding.with_converter_revision(move b: Binding, revision: str) -> Binding {
+    b.converter_revision = revision.clone()
+    b
+}
+
+/// Construct the initial position-0 checkpoint bound to `binding`.
+pub fn Checkpoint.initial(binding: Binding) -> Checkpoint {
+    Checkpoint {
+        model_name: binding.model_name.clone(),
+        source_snapshot_id: binding.source_snapshot_id.clone(),
+        target_version: binding.target_version,
+        route_id: binding.route_id.clone(),
+        converter_revision: binding.converter_revision.clone(),
+        output_id: binding.output_id.clone(),
+        last_position: 0,
+        written_count: 0,
+        lossy_count: 0,
+    }
+}
+
+/// Verify that `cp` matches every identity component of `binding`.
+/// Rejects any mismatch with `Error.CheckpointMismatch` before touching any record.
+pub fn Checkpoint.verify_binding(cp: Checkpoint, binding: Binding) fails { Error } {
+    if cp.model_name != binding.model_name {
+        fail Error.checkpoint_mismatch("model_name", binding.model_name, cp.model_name)
+    }
+    if cp.source_snapshot_id != binding.source_snapshot_id {
+        fail Error.checkpoint_mismatch(
+            "source_snapshot_id",
+            binding.source_snapshot_id,
+            cp.source_snapshot_id,
+        )
+    }
+    if cp.target_version != binding.target_version {
+        fail Error.checkpoint_mismatch(
+            "target_version",
+            "${binding.target_version}",
+            "${cp.target_version}",
+        )
+    }
+    if cp.route_id != binding.route_id {
+        fail Error.checkpoint_mismatch("route_id", binding.route_id, cp.route_id)
+    }
+    if cp.converter_revision != binding.converter_revision {
+        fail Error.checkpoint_mismatch(
+            "converter_revision",
+            binding.converter_revision,
+            cp.converter_revision,
+        )
+    }
+    if cp.output_id != binding.output_id {
+        fail Error.checkpoint_mismatch("output_id", binding.output_id, cp.output_id)
+    }
+}
+
+/// Produce a new checkpoint advanced to `next_position` after a durable batch commit.
+pub fn Checkpoint.advance(
+    cp: Checkpoint,
+    next_position: u64,
+    batch_written: u64,
+    batch_lossy: u64,
+) -> Checkpoint {
+    Checkpoint {
+        model_name: cp.model_name.clone(),
+        source_snapshot_id: cp.source_snapshot_id.clone(),
+        target_version: cp.target_version,
+        route_id: cp.route_id.clone(),
+        converter_revision: cp.converter_revision.clone(),
+        output_id: cp.output_id.clone(),
+        last_position: next_position,
+        written_count: cp.written_count + batch_written,
+        lossy_count: cp.lossy_count + batch_lossy,
+    }
+}
+
+// --- Built-in source decoding & non-transforming reopen verification helpers ---
+
+/// Decode one JSON source record WITHOUT running target normalization or validation.
+pub fn decode_json_source<T: std.Json + std.Storable>(
+    raw: str,
+    limits: Limits,
+) -> Result<T, Error> {
+    let res = try std.json.decode<T>(raw)
+    match res {
+        .Ok(val) => .Ok(val),
+        .Err(bad) => {
+            let err = shape.Error.from_json_bad(bad, limits.max_path_bytes)
+            if err.issues.len() > 0 {
+                let first = err.issues[0]
+                let path = match first.field {
+                    .Some(f) => bound_str("/$f", limits.max_path_bytes),
+                    .None => bound_str(first.path, limits.max_path_bytes),
+                }
+                let code = issue_code_name(first.code)
+                .Err(Error.conversion_failed(path, code, first.message).bounded(limits))
+            } else {
+                .Err(Error.conversion_failed("", "decode", "failed to decode JSON source").bounded(limits))
+            }
+        }
+    }
+}
+
+/// Decode one Shape Wire v1 source record after verifying its header matches `(expected_model, expected_version)`.
+/// Never runs target normalization.
+pub fn decode_wire_source<T: shape.WireCodec>(
+    bytes: [u8],
+    expected_model: str,
+    expected_version: u32,
+    limits: Limits,
+) -> Result<T, Error> {
+    let wire_limits = shape.WireLimits {
+        max_input_bytes: limits.max_batch_bytes,
+        max_path_bytes: limits.max_path_bytes,
+    }
+    let opts = shape.WireOptions { limits: wire_limits }
+    let reader = match try shape.WireReader.new(bytes, opts) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(Error.from_wire_error(e, limits)),
+    }
+    let hdr = match try reader.read_header() {
+        .Ok(h) => h,
+        .Err(e) => return .Err(Error.from_wire_error(e, limits)),
+    }
+    if !expected_model.is_empty() && hdr.schema_name != expected_model {
+        return .Err(Error.wrong_family(
+            expected_model,
+            hdr.schema_name,
+            "wire source model '${hdr.schema_name}' does not match expected '$expected_model'",
+        ))
+    }
+    if expected_version > 0 && hdr.schema_version != expected_version {
+        return .Err(Error.unknown_version(
+            expected_model,
+            hdr.schema_version,
+            "wire source version v${hdr.schema_version} does not match expected v$expected_version",
+        ))
+    }
+    let val = match try shape.WireCodec.wire_decode_value<T>(mut reader) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(Error.from_wire_error(e, limits)),
+    }
+    if (try reader.expect_end()) is .Err(e) {
+        return .Err(Error.from_wire_error(e, limits))
+    }
+    .Ok(val)
+}
+
+/// Verify a reopened target value WITHOUT re-running `shape.Validate.normalize` or any transforms.
+pub fn verify_reopened_value<T: shape.Validate + Eq>(
+    reopened: T,
+    expected: T,
+    options: Options,
+) fails { Error } {
+    let vres = try shape.validate_with(reopened, options.validation_limits)
+    if vres is .Err(shape_err) {
+        let me = Error.from_shape_error(shape_err, options.limits)
+        fail Error.verification_failed(
+            me.path(),
+            "reopened target failed validation (${me.error_code()}): ${me.message()}",
+        )
+    }
+    if reopened != expected {
+        fail Error.verification_failed("", "reopened target value does not match staged value")
+    }
+}
+
+/// Reopen staged JSON target bytes WITHOUT re-running transforms, validate, and assert value equivalence.
+pub fn verify_reopened_json<T: std.Json + shape.Validate + Eq + std.Storable>(
+    raw: str,
+    expected: T,
+    options: Options,
+) -> T fails { Error } {
+    let reopened = match decode_json_source<T>(raw, options.limits) {
+        .Ok(v) => v,
+        .Err(e) => fail Error.verification_failed(e.path(), "reopen JSON decode failed: ${e.message()}"),
+    }
+    verify_reopened_value(reopened, expected, options)?
+    reopened
+}
+
+/// Reopen staged Shape Wire v1 bytes WITHOUT re-running transforms, validate, and assert value equivalence.
+pub fn verify_reopened_wire<T: shape.WireCodec + shape.Validate + Eq>(
+    bytes: [u8],
+    expected: T,
+    options: Options,
+) -> T fails { Error } {
+    let wire_limits = shape.WireLimits {
+        max_input_bytes: options.limits.max_batch_bytes,
+        max_path_bytes: options.limits.max_path_bytes,
+    }
+    let reopened = match try shape.decode_with<T>(bytes, wire_limits) {
+        .Ok(v) => v,
+        .Err(e) => {
+            let me = Error.from_wire_error(e, options.limits)
+            fail Error.verification_failed(me.path(), "reopen wire decode failed: ${me.message()}")
+        }
+    }
+    verify_reopened_value(reopened, expected, options)?
+    reopened
+}
+
+// --- Single shared conversion core (F2) ---
+
+priv fn validate_options(options: Options) fails { Error } {
+    Limits.validate(options.limits)?
+    let vlim = try shape.Limits.validate(options.validation_limits)
+    if vlim is .Err(e) {
+        fail Error.from_shape_error(e, options.limits)
+    }
+}
+
+priv fn run_conversion_core<Raw, Src: std.Storable, Dst: shape.Validate + std.Storable>(
+    options: Options,
+    payload: Raw,
+    decode_source: (Raw) -> Result<Src, Error>,
+    resolve_historical: (mut Src) -> Result<(), Error>,
+    convert: (Src) -> Result<Converted<Dst>, Error>,
+) -> Result<Converted<Dst>, Error> {
+    // 1. Decode under the source contract.
+    let src = match decode_source(payload) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.bounded(options.limits)),
+    }
+    // 2. Resolve pinned historical missing values in place.
+    if resolve_historical(mut src) is .Err(e) {
+        return .Err(e.bounded(options.limits))
+    }
+    // 3. Convert source value into target value.
+    let converted = match convert(src) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.bounded(options.limits)),
+    }
+    // Enforce loss policy before normalization or staging.
+    if options.policy == .Strict && converted.lossy {
+        let code = if converted.loss_code.is_empty() { "lossy_conversion" } else { converted.loss_code }
+        let msg = if converted.loss_notes.len() > 0 {
+            converted.loss_notes[0].clone()
+        } else {
+            "lossy conversion rejected under Strict policy"
+        }
+        return .Err(Error.conversion_failed(converted.loss_path, code, msg).bounded(options.limits))
+    }
+    // 4. Apply target normalization ONCE in Shape's exact cleaning order.
+    let target = converted.value
+    shape.Validate.normalize(mut target)
+    // 5. Validate the resulting target value without re-applying transforms.
+    if (try shape.validate_with(target, options.validation_limits)) is .Err(shape_err) {
+        return .Err(Error.from_shape_error(shape_err, options.limits))
+    }
+    .Ok(Converted {
+        value: target,
+        lossy: converted.lossy,
+        loss_path: converted.loss_path,
+        loss_code: converted.loss_code,
+        loss_notes: converted.loss_notes,
+    })
+}
+
+priv fn push_issue_sample<Raw>(
+    mut report: PreviewReport,
+    limits: Limits,
+    item: Input<Raw>,
+    path: str,
+    code: str,
+    message: str,
+    is_loss_warning: bool,
+) {
+    if report.samples.len() >= limits.max_issue_samples {
+        report.samples_truncated = true
+        return
+    }
+    let record_id: Option<str> = match item.record_id {
+        .Some(id) => .Some(bound_str(id, limits.max_message_bytes)),
+        .None => .None,
+    }
+    report.samples.push(IssueSample {
+        position: item.position,
+        record_id,
+        path: bound_str(path, limits.max_path_bytes),
+        code: bound_str(code, 64),
+        message: bound_str(message, limits.max_message_bytes),
+        is_loss_warning,
+    })
+}
+
+// --- Public pipeline entry points: on-read, preview, batch staging ---
+
+/// Convert a single record on read using the canonical conversion sequence:
+/// decode source -> resolve historical defaults -> convert -> normalize ONCE -> validate target.
+/// Returns the final validated target value without writing or publishing anything.
+pub fn convert_one<Raw, Src: std.Storable, Dst: shape.Validate + std.Storable>(
+    route: Route,
+    payload: Raw,
+    options: Options,
+    decode_source: (Raw) -> Result<Src, Error>,
+    resolve_historical: (mut Src) -> Result<(), Error>,
+    convert: (Src) -> Result<Converted<Dst>, Error>,
+) -> Converted<Dst> fails { Error } {
+    validate_options(options)?
+    route.check_policy(options.policy)?
+    match run_conversion_core(options, payload, decode_source, resolve_historical, convert) {
+        .Ok(c) => c,
+        .Err(e) => fail e,
+    }
+}
+
+/// Evaluate a batch of records through final validation without writing or publishing anything.
+/// Counts `scanned`, `convertible`, `failed`, and `lossy` accurately while capping diagnostic
+/// `samples` at `options.limits.max_issue_samples`.
+pub fn preview<Raw, Src: std.Storable, Dst: shape.Validate + std.Storable>(
+    route: Route,
+    inputs: [Input<Raw>],
+    options: Options,
+    decode_source: (Raw) -> Result<Src, Error>,
+    resolve_historical: (mut Src) -> Result<(), Error>,
+    convert: (Src) -> Result<Converted<Dst>, Error>,
+) -> PreviewReport fails { Error } {
+    validate_options(options)?
+    route.check_policy(options.policy)?
+    let report = PreviewReport {
+        model_name: route.model_name.clone(),
+        route_id: route.route_id.clone(),
+        policy: options.policy,
+    }
+    let batch_bytes: u64 = 0
+    for item in inputs {
+        if options.sample_only {
+            if report.scanned >= options.limits.max_batch_records {
+                report.is_complete = false
+                return report
+            }
+            if report.scanned > 0 && batch_bytes + item.byte_len > options.limits.max_batch_bytes {
+                report.is_complete = false
+                return report
+            }
+        }
+        report.scanned += 1
+        batch_bytes += item.byte_len
+        if item.byte_len > options.limits.max_batch_bytes {
+            report.failed += 1
+            push_issue_sample(
+                mut report, options.limits, item, "", "limit_exceeded",
+                "record size (${item.byte_len} bytes) exceeds max_batch_bytes (${options.limits.max_batch_bytes})",
+                false,
+            )
+            continue
+        }
+        match run_conversion_core(options, item.payload, decode_source, resolve_historical, convert) {
+            .Ok(converted) => {
+                report.convertible += 1
+                if converted.lossy {
+                    report.lossy += 1
+                    let note = if converted.loss_notes.len() > 0 {
+                        converted.loss_notes[0].clone()
+                    } else {
+                        "documented lossy conversion"
+                    }
+                    let code = if converted.loss_code.is_empty() { "lossy_conversion" } else { converted.loss_code }
+                    push_issue_sample(mut report, options.limits, item, converted.loss_path, code, note, true)
+                }
+            }
+            .Err(err) => {
+                report.failed += 1
+                push_issue_sample(mut report, options.limits, item, err.path(), err.error_code(), err.message(), false)
+            }
+        }
+    }
+    report.is_complete = true
+    report
+}
+
+priv fn init_stage_checkpoint(
+    binding: Binding,
+    resume_from: Option<Checkpoint>,
+    total_inputs: u64,
+    policy: LossPolicy,
+) -> Checkpoint fails { Error } {
+    let .Some(cp) = resume_from else {
+        return Checkpoint.initial(binding)
+    }
+    cp.verify_binding(binding)?
+    if cp.last_position > total_inputs {
+        fail Error.checkpoint_mismatch(
+            "last_position",
+            "<=$total_inputs",
+            "${cp.last_position}",
+        )
+    }
+    // Every committed input produces one record. Never skip an unwritten
+    // position or carry a lossy batch into a strict resume.
+    if cp.written_count != cp.last_position {
+        fail Error.checkpoint_mismatch("written_count", "${cp.last_position}", "${cp.written_count}")
+    }
+    let allowed_loss = if policy == .Strict { 0 } else { cp.written_count }
+    if cp.lossy_count > allowed_loss {
+        fail Error.checkpoint_mismatch("lossy_count", "<=$allowed_loss", "${cp.lossy_count}")
+    }
+    cp.clone()
+}
+
+priv fn collect_one_batch<Raw, Src: std.Storable, Dst: shape.Validate + std.Storable>(
+    inputs: [Input<Raw>],
+    start: u64,
+    options: Options,
+    decode_source: (Raw) -> Result<Src, Error>,
+    resolve_historical: (mut Src) -> Result<(), Error>,
+    convert: (Src) -> Result<Converted<Dst>, Error>,
+) -> (Vec<StagedRecord<Dst>>, u64, u64) fails { Error } {
+    let batch: Vec<StagedRecord<Dst>> = []
+    let batch_bytes: u64 = 0
+    let batch_lossy: u64 = 0
+    let idx = start
+    while idx < inputs.len() && batch.len() < options.limits.max_batch_records {
+        let item = inputs[idx]
+        if item.byte_len > options.limits.max_batch_bytes {
+            fail Error.limit_exceeded(
+                "",
+                options.limits.max_batch_bytes,
+                item.byte_len,
+                "record at position ${item.position} exceeds max_batch_bytes",
+            )
+        }
+        if batch.len() > 0 && batch_bytes + item.byte_len > options.limits.max_batch_bytes {
+            break
+        }
+        let converted = match run_conversion_core(
+            options,
+            item.payload,
+            decode_source,
+            resolve_historical,
+            convert,
+        ) {
+            .Ok(c) => c,
+            .Err(err) => fail err,
+        }
+        if converted.lossy {
+            batch_lossy += 1
+        }
+        batch.push(StagedRecord {
+            position: item.position,
+            record_id: item.record_id.clone(),
+            value: converted.value,
+            lossy: converted.lossy,
+            loss_notes: converted.loss_notes,
+        })
+        batch_bytes += item.byte_len
+        idx += 1
+    }
+    (batch, idx, batch_lossy)
+}
+
+/// Convert and validate records in bounded batches, checkpointing only after each batch is
+/// durably accepted by `on_batch_ready`.
+/// Checks `should_cancel(position)` at every batch boundary and resumes cleanly from a matching
+/// `Checkpoint` with zero duplicates; rejects mismatched checkpoints with `CheckpointMismatch`.
+pub fn stage<Raw, Src: std.Storable, Dst: shape.Validate + std.Storable>(
+    binding: Binding,
+    inputs: [Input<Raw>],
+    resume_from: Option<Checkpoint>,
+    options: Options,
+    should_cancel: (u64) -> bool,
+    decode_source: (Raw) -> Result<Src, Error>,
+    resolve_historical: (mut Src) -> Result<(), Error>,
+    convert: (Src) -> Result<Converted<Dst>, Error>,
+    on_batch_ready: (Vec<StagedRecord<Dst>>, Checkpoint) -> Result<(), Error>,
+) -> StageSummary fails { Error } {
+    validate_options(options)?
+    check_route_policy(
+        binding.model_name,
+        binding.source_version,
+        binding.target_version,
+        binding.is_lossy,
+        options.policy,
+    )?
+    let cp = init_stage_checkpoint(binding, resume_from, inputs.len(), options.policy)?
+    let pos = cp.last_position
+    let batches_committed: u64 = 0
+    while pos < inputs.len() {
+        if should_cancel(pos) {
+            fail Error.cancelled(pos, "migration cancelled at batch boundary position $pos")
+        }
+        let (batch, next_pos, batch_lossy) = collect_one_batch(
+            inputs,
+            pos,
+            options,
+            decode_source,
+            resolve_historical,
+            convert,
+        )?
+        let batch_len = batch.len()
+        let next_cp = cp.advance(next_pos, batch_len, batch_lossy)
+        if on_batch_ready(batch, next_cp) is .Err(err) {
+            fail err.bounded(options.limits)
+        }
+        cp = next_cp
+        pos = next_pos
+        batches_committed += 1
+    }
+    StageSummary {
+        binding: binding.clone(),
+        final_checkpoint: cp.clone(),
+        batches_committed,
+        total_written: cp.written_count,
+        total_lossy: cp.lossy_count,
+    }
+}

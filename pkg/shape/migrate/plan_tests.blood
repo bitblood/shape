@@ -1,0 +1,248 @@
+namespace shape_migrate_plan_tests
+
+// =========================================================================
+// F1: Error types, limits, route planning, ambiguity, cycles, downgrades
+// =========================================================================
+
+test "F1: resolves a two-step route 1 -> 2 -> 3 and identity route 2 -> 2" {
+    let plan = shape.migrate.Plan.new("directory.contact")
+        .step(1, 2, "split_name")
+        .step(2, 3, "convert_timestamp")
+
+    let route = plan.resolve(1, 3)?
+    assert route.model_name == "directory.contact"
+    assert route.from_version == 1
+    assert route.to_version == 3
+    assert route.direction == .Upgrade
+    assert route.step_count() == 2
+    assert route.steps[0].name == "split_name"
+    assert route.steps[1].name == "convert_timestamp"
+    assert !route.is_lossy
+    assert route.loss_notes.is_empty()
+    assert route.converter_revision == "split_name@r1;convert_timestamp@r1"
+
+    let id_route = plan.resolve(2, 2)?
+    assert id_route.direction == .Identity
+    assert id_route.step_count() == 0
+    assert !id_route.is_lossy
+
+    // Custom revisions on lossless and lossy steps propagate into converter_revision and loss_notes.
+    let rev_plan = shape.migrate.Plan.new("directory.contact")
+        .step_rev(1, 2, "split_name", 2)
+        .lossy_step_rev(2, 3, "convert_timestamp", 3, "truncates sub-microsecond precision")
+    let rev_route = rev_plan.resolve(1, 3)?
+    assert rev_route.converter_revision == "split_name@r2;convert_timestamp@r3"
+    assert rev_route.is_lossy
+    assert rev_route.loss_notes == ["truncates sub-microsecond precision"]
+}
+
+test "F1: direct route vs stepwise route requires deliberate preference when both exist" {
+    let plan = shape.migrate.Plan.new("directory.contact")
+        .step(1, 2, "split_name")
+        .step(2, 3, "convert_timestamp")
+        .step(1, 3, "direct_v1_to_v3")
+
+    // Without preference, multiple paths between 1 and 3 fail with AmbiguousRoute.
+    let ambig = try plan.resolve(1, 3)
+    assert ambig is .Err(.AmbiguousRoute { from: 1, to: 3, .. })
+
+    // PreferDirect selects the direct shortcut 1 -> 3.
+    let direct = plan.resolve_with(1, 3, .PreferDirect)?
+    assert direct.step_count() == 1
+    assert direct.steps[0].name == "direct_v1_to_v3"
+
+    // Shortest also picks the single-hop direct route.
+    let shortest = plan.resolve_with(1, 3, .Shortest)?
+    assert shortest.step_count() == 1
+    assert shortest.steps[0].name == "direct_v1_to_v3"
+
+    // PreferStepwise picks the multi-step 1 -> 2 -> 3 path.
+    let stepwise = plan.resolve_with(1, 3, .PreferStepwise)?
+    assert stepwise.step_count() == 2
+    assert stepwise.steps[0].name == "split_name"
+    assert stepwise.steps[1].name == "convert_timestamp"
+    assert direct.route_id != stepwise.route_id
+}
+
+test "F1: diamond routes remain ambiguous under every RoutePreference" {
+    let diamond = shape.migrate.Plan.new("billing.invoice")
+        .step(1, 2, "path_a1")
+        .step(2, 4, "path_a2")
+        .step(1, 3, "path_b1")
+        .step(3, 4, "path_b2")
+
+    assert (try diamond.resolve(1, 4)) is .Err(.AmbiguousRoute { from: 1, to: 4, .. })
+    assert (try diamond.resolve_with(1, 4, .Shortest)) is .Err(.AmbiguousRoute { .. })
+    assert (try diamond.resolve_with(1, 4, .PreferDirect)) is .Err(.AmbiguousRoute { .. })
+    assert (try diamond.resolve_with(1, 4, .PreferStepwise)) is .Err(.AmbiguousRoute { .. })
+}
+
+test "F1: rejects wrong family, unknown version, missing step, duplicate edge, and cycles before any work" {
+    let plan = shape.migrate.Plan.new("directory.contact")
+        .step(1, 2, "split_name")
+        .step(3, 4, "add_region")
+
+    // Wrong model family via resolve_for, snapshots, and WireHeader
+    assert (try plan.resolve_for("billing.invoice", 1, 2)) is .Err(.WrongFamily {
+        expected: "directory.contact",
+        actual: "billing.invoice",
+        ..,
+    })
+
+    let other_snap = shape.compat.Snapshot.from_description(
+        shape.Model.record("billing.invoice").version(1).field(shape.Field.str("id")).build()?,
+    )
+    let right_snap = shape.compat.Snapshot.from_description(
+        shape.Model.record("directory.contact").version(2).field(shape.Field.str("name")).build()?,
+    )
+    assert (try plan.resolve_snapshots(other_snap, right_snap, .None, .Strict, shape.migrate.Limits.default()))
+        is .Err(.WrongFamily { .. })
+
+    let bad_hdr = shape.WireHeader {
+        format_version: 1,
+        schema_name: "other.model",
+        schema_version: 1,
+        required_features: 0,
+    }
+    assert (try plan.resolve_wire_header(bad_hdr, 2, .None)) is .Err(.WrongFamily { .. })
+
+    // Unknown version
+    assert (try plan.resolve(1, 99)) is .Err(.UnknownVersion { version: 99, .. })
+    assert (try plan.resolve(0, 2)) is .Err(.UnknownVersion { version: 0, .. })
+    assert (try plan.resolve(5, 2)) is .Err(.UnknownVersion { version: 5, .. })
+
+    // Missing intermediate step (1 -> 2 and 3 -> 4 exist, no 2 -> 3)
+    assert (try plan.resolve(1, 4)) is .Err(.MissingStep { from: 1, to: 4, .. })
+
+    // Duplicate conflicting edge
+    let dup = shape.migrate.Plan.new("directory.contact")
+        .step(1, 2, "split_a")
+        .step(1, 2, "split_b")
+    assert (try dup.resolve(1, 2)) is .Err(.DuplicateEdge { from: 1, to: 2, .. })
+
+    // Cyclic upgrade routes (3-cycle and self-loop)
+    let cyclic = shape.migrate.Plan.new("directory.contact")
+        .step(1, 2, "s12")
+        .step(2, 3, "s23")
+        .step(3, 1, "s31")
+    assert (try cyclic.resolve(1, 3)) is .Err(.CycleDetected { .. })
+
+    let self_loop = shape.migrate.Plan.new("directory.contact")
+        .step(1, 1, "noop")
+    assert (try self_loop.resolve(1, 1)) is .Err(.CycleDetected { version: 1, .. })
+}
+
+test "F1: separates downgrades from upgrades and enforces LossPolicy" {
+    let upgrade_only = shape.migrate.Plan.new("directory.contact")
+        .step(1, 2, "split_name")
+        .step(2, 3, "convert_timestamp")
+
+    // Undeclared downgrade is refused immediately
+    assert (try upgrade_only.resolve(3, 1)) is .Err(.UnsupportedDowngrade { from: 3, to: 1, .. })
+    assert (try upgrade_only.resolve(2, 1)) is .Err(.UnsupportedDowngrade { from: 2, to: 1, .. })
+
+    // Inverted edge registered via step() instead of downgrade() is refused
+    let misregistered = shape.migrate.Plan.new("directory.contact")
+        .step(2, 1, "bad_upgrade")
+    assert (try misregistered.resolve(2, 1)) is .Err(.UnsupportedDowngrade { .. })
+
+    // Explicit downgrade path works separately and carries documented loss notes
+    let with_down = shape.migrate.Plan.new("directory.contact")
+        .step(1, 2, "split_name")
+        .lossy_step(2, 3, "convert_timestamp", "nanosecond precision truncated to microseconds")
+        .downgrade(3, 2, "expand_timestamp", "microsecond rounding cannot recover lost nanoseconds")
+        .downgrade(2, 1, "join_name", "joins first and last name with single space")
+
+    let down = with_down.resolve(3, 1)?
+    assert down.direction == .Downgrade
+    assert down.step_count() == 2
+    assert down.is_lossy
+    assert down.loss_notes.len() == 2
+
+    // Strict policy refuses lossy downgrade and lossy upgrade; AllowDocumentedLoss permits them
+    let strict_down = try with_down.resolve_checked(3, 1, .None, .Strict, shape.migrate.Limits.default())
+    assert strict_down is .Err(.UnsupportedDowngrade { .. })
+
+    let strict_up = try with_down.resolve_checked(1, 3, .None, .Strict, shape.migrate.Limits.default())
+    assert strict_up is .Err(.ConversionFailed { code: "lossy_route", .. })
+
+    let allowed_down = with_down.resolve_checked(3, 1, .None, .AllowDocumentedLoss, shape.migrate.Limits.default())?
+    assert allowed_down.is_lossy
+    assert allowed_down.step_count() == 2
+}
+
+test "F1: enforces max_steps limit and bounds error diagnostics" {
+    let chain = shape.migrate.Plan.new("ledger.entry")
+        .step(1, 2, "s1")
+        .step(2, 3, "s2")
+        .step(3, 4, "s3")
+
+    // Just below, at, and above max_steps boundary (route has 3 steps)
+    let lim_ok = shape.migrate.Limits { max_steps: 3 }
+    let ok_route = chain.resolve_checked(1, 4, .None, .Strict, lim_ok)?
+    assert ok_route.step_count() == 3
+
+    let lim_short = shape.migrate.Limits { max_steps: 2 }
+    assert (try chain.resolve_checked(1, 4, .None, .Strict, lim_short))
+        is .Err(.LimitExceeded { limit: 2, actual: 3, .. })
+
+    // Zero limits rejected
+    assert (try shape.migrate.Limits.validate(shape.migrate.Limits { max_batch_bytes: 0 }))
+        is .Err(.LimitExceeded { .. })
+    assert (try shape.migrate.Limits.validate(shape.migrate.Limits { max_batch_records: 0 }))
+        is .Err(.LimitExceeded { .. })
+    assert (try shape.migrate.Limits.validate(shape.migrate.Limits { max_steps: 0 }))
+        is .Err(.LimitExceeded { .. })
+
+    // Bounded diagnostics truncate long paths/messages cleanly on UTF-8 boundary
+    let long_msg = ""
+    for _ in 0..400 {
+        long_msg.push("x")
+    }
+    let err = shape.migrate.Error.conversion_failed(long_msg, "custom_err", long_msg)
+    assert err.message().len() <= shape.migrate.DEFAULT_MESSAGE_BYTES
+    assert err.path().len() <= shape.migrate.DEFAULT_PATH_BYTES
+    assert err.error_code() == "custom_err"
+}
+
+test "migration preferences consider routes beyond the first 64 paths" {
+    let plan = shape.migrate.Plan.new("directory.contact")
+    for n in 2..66 {
+        plan = plan.step(1, n.to_u32(), "split").step(n.to_u32(), 66, "join")
+    }
+    plan = plan.step(1, 66, "direct")
+    assert (try plan.resolve(1, 66)) is .Err(.AmbiguousRoute { .. })
+    let direct = try plan.resolve_with(1, 66, .PreferDirect)
+    assert direct.is_ok()
+    if direct is .Ok(route) { assert route.step_count() == 1 }
+    assert plan.resolve_with(1, 66, .Shortest)?.step_count() == 1
+    assert (try plan.resolve_with(1, 66, .PreferStepwise)) is .Err(.AmbiguousRoute { .. })
+    let longer = plan.step(2, 3, "extra")
+    assert longer.resolve_with(1, 66, .PreferStepwise)?.step_count() == 3
+}
+
+test "snapshot plan distinguishes unknown, disconnected and wrong-family versions before route selection" {
+    let source = shape.compat.Snapshot.from_description(
+        shape.Model.record("accounts.user").version(1).field(shape.Field.str("name")).build()?,
+    )
+    let other = shape.compat.Snapshot.from_description(
+        shape.Model.record("accounts.admin").version(1).field(shape.Field.str("name")).build()?,
+    )
+    let plan = shape.migrate.Plan.new("accounts.user").snapshot(source).version(2)
+    assert plan.resolve(1, 1)?.direction == .Identity
+    assert (try plan.resolve(1, 2)) is .Err(.MissingStep { from: 1, to: 2, .. })
+    assert (try plan.resolve(1, 3)) is .Err(.UnknownVersion { version: 3, .. })
+
+    let connected = plan.step(1, 2, "copy").step(2, 3, "update").lossy_step(1, 3, "shortcut", "drops label")
+    let limits = shape.migrate.Limits.default()
+    let route = connected.resolve_for_with("accounts.user", 1, 3, .PreferStepwise, .Strict, limits)?
+    route.check_family("accounts.user")?
+    assert route.step_count() == 2 && !route.is_lossy
+    assert (try route.check_family("accounts.admin")) is .Err(.WrongFamily { actual: "accounts.admin", .. })
+    assert (try connected.resolve_for_with("accounts.admin", 1, 3, .Shortest, .Strict, limits))
+        is .Err(.WrongFamily { .. })
+    assert (try connected.resolve_for_with("accounts.user", 1, 3, .Shortest, .Strict, limits))
+        is .Err(.ConversionFailed { code: "lossy_route", .. })
+    let mixed = connected.snapshot(other)
+    assert (try mixed.resolve(1, 1)) is .Err(.WrongFamily { expected: "accounts.user", actual: "accounts.admin", .. })
+}

@@ -1,0 +1,383 @@
+namespace shape.migrate
+
+// --- Migration errors, limits, policies, and bounded diagnostics (Stage F1) ---
+
+/// Default byte cap applied to diagnostic field paths in `shape.migrate.Error`.
+pub const DEFAULT_PATH_BYTES: u64 = 512
+
+/// Default byte cap applied to diagnostic messages and identifiers in `shape.migrate.Error`.
+pub const DEFAULT_MESSAGE_BYTES: u64 = 256
+
+/// Policy governing whether documented lossy conversions and downgrades are permitted.
+@derive(Copy, Eq, Show)
+pub enum LossPolicy {
+    /// Reject any lossy step or unresolved/lossy record; block publication on any failure.
+    Strict,
+    /// Permit conversions with explicitly documented loss notes while still recording loss counts.
+    AllowDocumentedLoss,
+}
+
+/// Caller preference when a migration plan offers multiple valid routes between two versions.
+@derive(Copy, Eq, Show)
+pub enum RoutePreference {
+    /// Choose the unique route with the fewest steps; reject ties as `AmbiguousRoute`.
+    Shortest,
+    /// Prefer a single-step direct route `from -> to` when present; otherwise fall back to `Shortest`.
+    PreferDirect,
+    /// Prefer a multi-step route over a direct shortcut; reject ties among multi-step routes.
+    PreferStepwise,
+}
+
+/// Direction of a resolved migration route.
+@derive(Copy, Eq, Show)
+pub enum Direction {
+    Upgrade,
+    Downgrade,
+    Identity,
+}
+
+/// Cumulative resource budgets enforced during route planning, preview, staging, and verification.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub max_batch_bytes: u64 = 4_194_304
+    pub max_batch_records: u64 = 1_024
+    pub max_issue_samples: u64 = 32
+    pub max_steps: u32 = 16
+    pub max_path_bytes: u64 = DEFAULT_PATH_BYTES
+    pub max_message_bytes: u64 = DEFAULT_MESSAGE_BYTES
+}
+
+/// Typed error returned by migration planning, conversion, checkpointing, verification, and publication.
+/// Every variant carries bounded metadata and never embeds raw user records.
+@derive(Eq, Show)
+pub enum Error {
+    WrongFamily { expected: str, actual: str, message: str },
+    UnknownVersion { model: str, version: u32, message: str },
+    MissingStep { model: str, from: u32, to: u32, message: str },
+    DuplicateEdge { model: str, from: u32, to: u32, message: str },
+    CycleDetected { model: str, version: u32, message: str },
+    AmbiguousRoute { model: str, from: u32, to: u32, message: str },
+    UnsupportedDowngrade { model: str, from: u32, to: u32, message: str },
+    ConversionFailed { path: str, code: str, message: str },
+    ValidationFailed { path: str, code: shape.IssueCode, message: str },
+    LimitExceeded { path: str, limit: u64, actual: u64, message: str },
+    CheckpointMismatch { field: str, expected: str, actual: str, message: str },
+    Cancelled { position: u64, message: str },
+    SourceChanged { expected_rev: str, actual_rev: str, message: str },
+    VerificationFailed { path: str, message: str },
+    PublishFailed { output_id: str, message: str },
+}
+
+/// Return default finite resource limits for migrations.
+pub fn Limits.default() -> Limits {
+    Limits {}
+}
+
+/// Validate that all mandatory finite limits in `l` are greater than zero.
+pub fn Limits.validate(l: Limits) fails { Error } {
+    if l.max_batch_bytes == 0 {
+        fail Error.limit_exceeded("", 1, 0, "max_batch_bytes must be greater than zero")
+    }
+    if l.max_batch_records == 0 {
+        fail Error.limit_exceeded("", 1, 0, "max_batch_records must be greater than zero")
+    }
+    if l.max_steps == 0 {
+        fail Error.limit_exceeded("", 1, 0, "max_steps must be greater than zero")
+    }
+    if l.max_path_bytes == 0 {
+        fail Error.limit_exceeded("", 1, 0, "max_path_bytes must be greater than zero")
+    }
+    if l.max_message_bytes == 0 {
+        fail Error.limit_exceeded("", 1, 0, "max_message_bytes must be greater than zero")
+    }
+}
+
+/// Truncate `text` on a valid UTF-8 boundary to at most `max_bytes`.
+pub fn bound_str(text: str, max_bytes: u64) -> str {
+    let limit = if max_bytes == 0 { DEFAULT_MESSAGE_BYTES } else { max_bytes }
+    if text.len() <= limit {
+        return text.clone()
+    }
+    let cut = text.floor_char_boundary(limit)
+    text[0..cut].clone()
+}
+
+/// Map a `shape.IssueCode` to its canonical snake_case code string.
+pub fn issue_code_name(code: shape.IssueCode) -> str {
+    match code {
+        .Decode => "decode",
+        .Missing => "missing",
+        .Min => "min",
+        .Gt => "gt",
+        .Max => "max",
+        .Lt => "lt",
+        .MultipleOf => "multiple_of",
+        .Finite => "finite",
+        .MinLen => "min_len",
+        .MaxLen => "max_len",
+        .StartsWith => "starts_with",
+        .EndsWith => "ends_with",
+        .Contains => "contains",
+        .NotBlank => "not_blank",
+        .Ascii => "ascii",
+        .Alphanumeric => "alphanumeric",
+        .Lowercase => "lowercase",
+        .Uppercase => "uppercase",
+        .MinItems => "min_items",
+        .MaxItems => "max_items",
+        .UniqueItems => "unique_items",
+        .Format => "format",
+        .Custom => "custom",
+        .InvalidLimits => "invalid_limits",
+        .LimitExceeded => "limit_exceeded",
+        .UnsupportedProfile => "unsupported_profile",
+    }
+}
+
+// --- Bounded constructors ---
+
+pub fn Error.wrong_family(expected: str, actual: str, message: str) -> Error {
+    .WrongFamily {
+        expected: bound_str(expected, DEFAULT_MESSAGE_BYTES),
+        actual: bound_str(actual, DEFAULT_MESSAGE_BYTES),
+        message: bound_str(message, DEFAULT_MESSAGE_BYTES),
+    }
+}
+
+pub fn Error.unknown_version(model: str, version: u32, message: str) -> Error {
+    .UnknownVersion {
+        model: bound_str(model, DEFAULT_MESSAGE_BYTES),
+        version,
+        message: bound_str(message, DEFAULT_MESSAGE_BYTES),
+    }
+}
+
+pub fn Error.missing_step(model: str, from: u32, to: u32, message: str) -> Error {
+    .MissingStep {
+        model: bound_str(model, DEFAULT_MESSAGE_BYTES),
+        from,
+        to,
+        message: bound_str(message, DEFAULT_MESSAGE_BYTES),
+    }
+}
+
+pub fn Error.duplicate_edge(model: str, from: u32, to: u32, message: str) -> Error {
+    .DuplicateEdge {
+        model: bound_str(model, DEFAULT_MESSAGE_BYTES),
+        from,
+        to,
+        message: bound_str(message, DEFAULT_MESSAGE_BYTES),
+    }
+}
+
+pub fn Error.cycle_detected(model: str, version: u32, message: str) -> Error {
+    .CycleDetected {
+        model: bound_str(model, DEFAULT_MESSAGE_BYTES),
+        version,
+        message: bound_str(message, DEFAULT_MESSAGE_BYTES),
+    }
+}
+
+pub fn Error.ambiguous_route(model: str, from: u32, to: u32, message: str) -> Error {
+    .AmbiguousRoute {
+        model: bound_str(model, DEFAULT_MESSAGE_BYTES),
+        from,
+        to,
+        message: bound_str(message, DEFAULT_MESSAGE_BYTES),
+    }
+}
+
+pub fn Error.unsupported_downgrade(model: str, from: u32, to: u32, message: str) -> Error {
+    .UnsupportedDowngrade {
+        model: bound_str(model, DEFAULT_MESSAGE_BYTES),
+        from,
+        to,
+        message: bound_str(message, DEFAULT_MESSAGE_BYTES),
+    }
+}
+
+pub fn Error.conversion_failed(path: str, code: str, message: str) -> Error {
+    .ConversionFailed {
+        path: bound_str(path, DEFAULT_PATH_BYTES),
+        code: bound_str(code, 64),
+        message: bound_str(message, DEFAULT_MESSAGE_BYTES),
+    }
+}
+
+pub fn Error.validation_failed(path: str, code: shape.IssueCode, message: str) -> Error {
+    .ValidationFailed {
+        path: bound_str(path, DEFAULT_PATH_BYTES),
+        code,
+        message: bound_str(message, DEFAULT_MESSAGE_BYTES),
+    }
+}
+
+pub fn Error.limit_exceeded(path: str, limit: u64, actual: u64, message: str) -> Error {
+    .LimitExceeded {
+        path: bound_str(path, DEFAULT_PATH_BYTES),
+        limit,
+        actual,
+        message: bound_str(message, DEFAULT_MESSAGE_BYTES),
+    }
+}
+
+pub fn Error.checkpoint_mismatch(
+    field: str,
+    expected: str,
+    actual: str,
+) -> Error {
+    let f = bound_str(field, 64)
+    let exp = bound_str(expected, DEFAULT_MESSAGE_BYTES)
+    let act = bound_str(actual, DEFAULT_MESSAGE_BYTES)
+    .CheckpointMismatch {
+        field: f.clone(),
+        expected: exp.clone(),
+        actual: act.clone(),
+        message: bound_str(
+            "checkpoint mismatch on '$f': expected '$exp', got '$act'",
+            DEFAULT_MESSAGE_BYTES,
+        ),
+    }
+}
+
+pub fn Error.cancelled(position: u64, message: str) -> Error {
+    .Cancelled {
+        position,
+        message: bound_str(message, DEFAULT_MESSAGE_BYTES),
+    }
+}
+
+pub fn Error.source_changed(expected_rev: str, actual_rev: str, message: str) -> Error {
+    .SourceChanged {
+        expected_rev: bound_str(expected_rev, DEFAULT_MESSAGE_BYTES),
+        actual_rev: bound_str(actual_rev, DEFAULT_MESSAGE_BYTES),
+        message: bound_str(message, DEFAULT_MESSAGE_BYTES),
+    }
+}
+
+pub fn Error.verification_failed(path: str, message: str) -> Error {
+    .VerificationFailed {
+        path: bound_str(path, DEFAULT_PATH_BYTES),
+        message: bound_str(message, DEFAULT_MESSAGE_BYTES),
+    }
+}
+
+pub fn Error.publish_failed(output_id: str, message: str) -> Error {
+    .PublishFailed {
+        output_id: bound_str(output_id, DEFAULT_MESSAGE_BYTES),
+        message: bound_str(message, DEFAULT_MESSAGE_BYTES),
+    }
+}
+
+/// Convert a `shape.Error` into a bounded `shape.migrate.Error.ValidationFailed`.
+pub fn Error.from_shape_error(err: shape.Error, limits: Limits) -> Error {
+    if err.issues.len() > 0 {
+        let first = err.issues[0]
+        let path = bound_str(first.path, limits.max_path_bytes)
+        let msg = bound_str(first.message, limits.max_message_bytes)
+        return .ValidationFailed { path, code: first.code, message: msg }
+    }
+    .ValidationFailed {
+        path: "",
+        code: .Custom,
+        message: bound_str("target validation failed", limits.max_message_bytes),
+    }
+}
+
+/// Convert a `shape.WireError` into a bounded `shape.migrate.Error`.
+pub fn Error.from_wire_error(err: shape.WireError, limits: Limits) -> Error {
+    let path = bound_str(shape.WireError.path(err), limits.max_path_bytes)
+    let msg = bound_str(shape.WireError.message(err), limits.max_message_bytes)
+    match err {
+        .LimitExceeded { .. } => .LimitExceeded { path, limit: 0, actual: 0, message: msg },
+        .UnsupportedVersion { .. } => .ConversionFailed { path, code: "unsupported_version", message: msg },
+        .IncompatibleSchema { .. } => .ConversionFailed { path, code: "incompatible_schema", message: msg },
+        .UnknownRequiredFeature { .. } => .ConversionFailed { path, code: "unknown_required_feature", message: msg },
+        _ => .ConversionFailed { path, code: "wire_decode", message: msg },
+    }
+}
+
+// --- Accessors ---
+
+/// Return the bounded RFC 6901 / field path associated with `e`, or `""` for non-record errors.
+pub fn Error.path(e: Error) -> str {
+    match e {
+        .ConversionFailed { path, .. } => path.clone(),
+        .ValidationFailed { path, .. } => path.clone(),
+        .LimitExceeded { path, .. } => path.clone(),
+        .VerificationFailed { path, .. } => path.clone(),
+        .CheckpointMismatch { field, .. } => "/$field",
+        _ => "",
+    }
+}
+
+/// Return a stable machine-readable error code for `e`.
+pub fn Error.error_code(e: Error) -> str {
+    match e {
+        .WrongFamily { .. } => "wrong_family",
+        .UnknownVersion { .. } => "unknown_version",
+        .MissingStep { .. } => "missing_step",
+        .DuplicateEdge { .. } => "duplicate_edge",
+        .CycleDetected { .. } => "cycle_detected",
+        .AmbiguousRoute { .. } => "ambiguous_route",
+        .UnsupportedDowngrade { .. } => "unsupported_downgrade",
+        .ConversionFailed { code, .. } => code.clone(),
+        .ValidationFailed { code, .. } => issue_code_name(code),
+        .LimitExceeded { .. } => "limit_exceeded",
+        .CheckpointMismatch { .. } => "checkpoint_mismatch",
+        .Cancelled { .. } => "cancelled",
+        .SourceChanged { .. } => "source_changed",
+        .VerificationFailed { .. } => "verification_failed",
+        .PublishFailed { .. } => "publish_failed",
+    }
+}
+
+/// Return the bounded human-readable diagnostic message for `e`.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .WrongFamily { message, .. } => message.clone(),
+        .UnknownVersion { message, .. } => message.clone(),
+        .MissingStep { message, .. } => message.clone(),
+        .DuplicateEdge { message, .. } => message.clone(),
+        .CycleDetected { message, .. } => message.clone(),
+        .AmbiguousRoute { message, .. } => message.clone(),
+        .UnsupportedDowngrade { message, .. } => message.clone(),
+        .ConversionFailed { message, .. } => message.clone(),
+        .ValidationFailed { message, .. } => message.clone(),
+        .LimitExceeded { message, .. } => message.clone(),
+        .CheckpointMismatch { message, .. } => message.clone(),
+        .Cancelled { message, .. } => message.clone(),
+        .SourceChanged { message, .. } => message.clone(),
+        .VerificationFailed { message, .. } => message.clone(),
+        .PublishFailed { message, .. } => message.clone(),
+    }
+}
+
+/// Apply `limits` bounds to `e` so error paths and messages never exceed configured budgets.
+pub fn Error.bounded(e: Error, limits: Limits) -> Error {
+    let mp = limits.max_path_bytes
+    let mm = limits.max_message_bytes
+    match e {
+        .ConversionFailed { path, code, message } => .ConversionFailed {
+            path: bound_str(path, mp),
+            code: bound_str(code, 64),
+            message: bound_str(message, mm),
+        },
+        .ValidationFailed { path, code, message } => .ValidationFailed {
+            path: bound_str(path, mp),
+            code,
+            message: bound_str(message, mm),
+        },
+        .LimitExceeded { path, limit, actual, message } => .LimitExceeded {
+            path: bound_str(path, mp),
+            limit,
+            actual,
+            message: bound_str(message, mm),
+        },
+        .VerificationFailed { path, message } => .VerificationFailed {
+            path: bound_str(path, mp),
+            message: bound_str(message, mm),
+        },
+        _ => e,
+    }
+}

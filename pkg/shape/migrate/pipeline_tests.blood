@@ -1,0 +1,853 @@
+namespace shape_migrate_pipeline_tests
+
+// =========================================================================
+// F2, F3, H3, H5: Conversion order, whitespace controls, non-idempotent
+// transforms, directory.contact V1->V2->V3, preview, strict blocking,
+// cancellation, checkpoint & resume, and resource limit boundaries
+// =========================================================================
+
+// --- Whitespace control target models (F2) ---
+
+@derive(shape.Schema, Eq, Show)
+@shape.Schema(name: "test.trim_min", version: 2)
+pub struct TrimMinTarget {
+    @shape.str(trim: true, min_len: 1)
+    pub name: str
+}
+
+@derive(shape.Schema, Eq, Show)
+@shape.Schema(name: "test.trim_max", version: 2)
+pub struct TrimMaxTarget {
+    @shape.str(trim: true, max_len: 3)
+    pub name: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RawNameV1 {
+    pub name: str
+}
+
+// --- Observable non-idempotent transform model (F2) ---
+
+pub fn append_tag_once(mut s: str) {
+    s.push("#1")
+}
+
+pub fn bump_transform_count(mut m: StampedTarget) {
+    m.transform_runs += 1
+}
+
+@derive(shape.Schema, shape.Codec, Eq, Show)
+@shape.Schema(name: "test.stamped", version: 2, transform: bump_transform_count)
+@shape.Codec(name: "test.stamped", version: 2)
+pub struct StampedTarget {
+    @shape.field(id: 1, transform: append_tag_once)
+    @shape.str(trim: true, min_len: 1)
+    pub label: str
+
+    @shape.field(id: 2)
+    pub transform_runs: u32 = 0
+}
+
+@derive(std.Json, shape.Codec, Eq, Show)
+@shape.Codec(name: "test.stamped", version: 1)
+pub struct StampedV1 {
+    @shape.field(id: 1)
+    pub label: str
+}
+
+// --- Historical missing value resolution model (F2) ---
+
+@derive(std.Json, Eq, Show)
+pub struct LegacyProfileV1 {
+    pub handle: str
+    pub zone: Option<str> = .None
+}
+
+@derive(shape.Schema, Eq, Show)
+@shape.Schema(name: "accounts.profile", version: 2)
+pub struct ProfileV2 {
+    @shape.str(trim: true, to_lower: true, min_len: 2)
+    pub handle: str
+
+    @shape.str(trim: true, min_len: 1)
+    pub zone: str = "global"
+}
+
+// --- directory.contact V1 -> V2 -> V3 models (F2, F3) ---
+
+@derive(std.Json, shape.Codec, Eq, Show)
+@shape.Codec(name: "directory.contact", version: 1)
+pub struct ContactV1 {
+    @shape.field(id: 1)
+    pub display_name: str
+
+    @shape.field(id: 2)
+    pub score: i64
+
+    @shape.field(id: 3)
+    pub updated_ns: i64
+}
+
+@derive(Eq, Show)
+pub struct ContactV2 {
+    pub first_name: str
+    pub last_name: str
+    pub score: u16
+    pub updated_ns: i64
+}
+
+@derive(shape.Schema, shape.Codec, Eq, Show)
+@shape.Schema(name: "directory.contact", version: 3)
+@shape.Codec(name: "directory.contact", version: 3)
+pub struct ContactV3 {
+    @shape.field(id: 1)
+    @shape.str(trim: true, min_len: 1)
+    pub first_name: str
+
+    @shape.field(id: 2)
+    @shape.str(trim: true, min_len: 1)
+    pub last_name: str
+
+    @shape.field(id: 3)
+    pub score: u16
+
+    @shape.field(id: 4)
+    pub updated_us: i64
+}
+
+priv fn contact_route_v1_to_v3() -> shape.migrate.Route fails { shape.migrate.Error } {
+    let plan = shape.migrate.Plan.new("directory.contact")
+        .step(1, 2, "split_name")
+        .step(2, 3, "convert_timestamp")
+    plan.resolve(1, 3)?
+}
+
+priv fn step_split_name(v1: ContactV1) -> Result<ContactV2, shape.migrate.Error> {
+    let tokens = std.text.split_whitespace(v1.display_name)
+    if tokens.len() != 2 {
+        return .Err(shape.migrate.Error.conversion_failed(
+            "/display_name",
+            "ambiguous_name",
+            "display name cannot be split unambiguously into first and last name",
+        ))
+    }
+    if v1.score < 0 || v1.score > 65_535 {
+        return .Err(shape.migrate.Error.conversion_failed(
+            "/score",
+            "integer_overflow",
+            "score overflows target u16 range 0..=65535",
+        ))
+    }
+    .Ok(ContactV2 {
+        first_name: tokens[0].clone(),
+        last_name: tokens[1].clone(),
+        score: v1.score.to_u16(),
+        updated_ns: v1.updated_ns,
+    })
+}
+
+priv fn step_convert_timestamp(v2: ContactV2) -> Result<shape.migrate.Converted<ContactV3>, shape.migrate.Error> {
+    let us = v2.updated_ns / 1_000
+    let rem = v2.updated_ns % 1_000
+    let v3 = ContactV3 {
+        first_name: v2.first_name.clone(),
+        last_name: v2.last_name.clone(),
+        score: v2.score,
+        updated_us: us,
+    }
+    if rem != 0 {
+        return .Ok(shape.migrate.Converted.lossy(
+            move v3,
+            "/updated_us",
+            "lossy_timestamp",
+            "nanosecond timestamp truncated to microsecond precision",
+        ))
+    }
+    .Ok(shape.migrate.Converted.exact(move v3))
+}
+
+priv fn convert_contact_v1_to_v3(v1: ContactV1) -> Result<shape.migrate.Converted<ContactV3>, shape.migrate.Error> {
+    let v2 = match step_split_name(v1) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    step_convert_timestamp(v2)
+}
+
+// =========================================================================
+// F2 Tests
+// =========================================================================
+
+test "F2: whitespace controls match identically across preview, on-read, and stage" {
+    let min_route = shape.migrate.Plan.new("test.trim_min").step(1, 2, "copy").resolve(1, 2)?
+    let max_route = shape.migrate.Plan.new("test.trim_max").step(1, 2, "copy").resolve(1, 2)?
+    let opts = shape.migrate.Options.default()
+
+    // Control 1: min_len: 1 + trim rejects "  " BEFORE staging
+    let blank_raw = r#"{"name":"  "}"#
+    let blank_inputs: Vec<shape.migrate.Input<str>> = [shape.migrate.Input.from_str(0, blank_raw)]
+
+    let on_read_blank = try shape.migrate.convert_one(
+        min_route,
+        blank_raw,
+        opts,
+        { r => shape.migrate.decode_json_source<RawNameV1>(r, opts.limits) },
+        { mut _ => .Ok(()) },
+        { s => .Ok(shape.migrate.Converted.exact(TrimMinTarget { name: s.name.clone() })) },
+    )
+    let .Err(read_err) = on_read_blank else { assert false; return }
+    assert read_err is .ValidationFailed { path: "/name", code: .MinLen, .. }
+
+    let prev_blank = shape.migrate.preview(
+        min_route,
+        blank_inputs.view_of(),
+        opts,
+        { r => shape.migrate.decode_json_source<RawNameV1>(r, opts.limits) },
+        { mut _ => .Ok(()) },
+        { s => .Ok(shape.migrate.Converted.exact(TrimMinTarget { name: s.name.clone() })) },
+    )?
+    assert prev_blank.scanned == 1 && prev_blank.convertible == 0 && prev_blank.failed == 1
+    assert !prev_blank.can_publish()
+    assert prev_blank.samples.len() == 1
+    assert prev_blank.samples[0].path == read_err.path()
+    assert prev_blank.samples[0].code == read_err.error_code()
+
+    let staged_writes: u64 = 0
+    let min_binding = shape.migrate.Binding.from_route(min_route, "snap-1", "out-1")
+    let stage_blank = try shape.migrate.stage(
+        min_binding,
+        blank_inputs.view_of(),
+        .None,
+        opts,
+        { _ => false },
+        { r => shape.migrate.decode_json_source<RawNameV1>(r, opts.limits) },
+        { mut _ => .Ok(()) },
+        { s => .Ok(shape.migrate.Converted.exact(TrimMinTarget { name: s.name.clone() })) },
+        { _batch, _cp => { staged_writes += 1; .Ok(()) } },
+    )
+    assert stage_blank == .Err(read_err)
+    assert staged_writes == 0
+
+    // Control 2: max_len: 3 + trim turns " Ada " into "Ada" and passes everywhere
+    let ada_raw = r#"{"name":" Ada "}"#
+    let ada_inputs: Vec<shape.migrate.Input<str>> = [shape.migrate.Input.from_str(0, ada_raw)]
+
+    let on_read_ada = shape.migrate.convert_one(
+        max_route,
+        ada_raw,
+        opts,
+        { r => shape.migrate.decode_json_source<RawNameV1>(r, opts.limits) },
+        { mut _ => .Ok(()) },
+        { s => .Ok(shape.migrate.Converted.exact(TrimMaxTarget { name: s.name.clone() })) },
+    )?
+    assert on_read_ada.value == TrimMaxTarget { name: "Ada" }
+
+    let prev_ada = shape.migrate.preview(
+        max_route,
+        ada_inputs.view_of(),
+        opts,
+        { r => shape.migrate.decode_json_source<RawNameV1>(r, opts.limits) },
+        { mut _ => .Ok(()) },
+        { s => .Ok(shape.migrate.Converted.exact(TrimMaxTarget { name: s.name.clone() })) },
+    )?
+    assert prev_ada.scanned == 1 && prev_ada.convertible == 1 && prev_ada.failed == 0 && prev_ada.can_publish()
+
+    let staged_vals: Vec<TrimMaxTarget> = []
+    let max_binding = shape.migrate.Binding.from_route(max_route, "snap-1", "out-2")
+    let _sum = shape.migrate.stage(
+        max_binding,
+        ada_inputs.view_of(),
+        .None,
+        opts,
+        { _ => false },
+        { r => shape.migrate.decode_json_source<RawNameV1>(r, opts.limits) },
+        { mut _ => .Ok(()) },
+        { s => .Ok(shape.migrate.Converted.exact(TrimMaxTarget { name: s.name.clone() })) },
+        { batch, _cp => { for rec in batch { staged_vals.push(rec.value.clone()) }; .Ok(()) } },
+    )?
+    assert staged_vals.len() == 1
+    assert staged_vals[0] == on_read_ada.value
+    let encoded_ada = std.json.encode(staged_vals[0])
+    let reopened = shape.migrate.verify_reopened_json<TrimMaxTarget>(encoded_ada, on_read_ada.value, opts)?
+    assert reopened == TrimMaxTarget { name: "Ada" }
+}
+
+test "F2: non-idempotent transform runs ONCE per conversion and ZERO times during verification" {
+    let route = shape.migrate.Plan.new("test.stamped").step(1, 2, "upgrade").resolve(1, 2)?
+    let opts = shape.migrate.Options.default()
+    let raw = r#"{"label":"  ada  "}"#
+
+    // On-read runs field trim + non-idempotent field transform + non-idempotent model transform ONCE.
+    let on_read = shape.migrate.convert_one(
+        route,
+        raw,
+        opts,
+        { r => shape.migrate.decode_json_source<StampedV1>(r, opts.limits) },
+        { mut _ => .Ok(()) },
+        { s => .Ok(shape.migrate.Converted.exact(StampedTarget { label: s.label.clone() })) },
+    )?
+    assert on_read.value.label == "ada#1"
+    assert on_read.value.transform_runs == 1
+
+    // Stage produces the exact same single-transform value.
+    let binding = shape.migrate.Binding.from_route(route, "snap-stamped", "out-stamped")
+    let staged_vals: Vec<StampedTarget> = []
+    let stamped_inputs: Vec<shape.migrate.Input<str>> = [shape.migrate.Input.from_str(0, raw)]
+    let _summary = shape.migrate.stage(
+        binding,
+        stamped_inputs.view_of(),
+        .None,
+        opts,
+        { _ => false },
+        { r => shape.migrate.decode_json_source<StampedV1>(r, opts.limits) },
+        { mut _ => .Ok(()) },
+        { s => .Ok(shape.migrate.Converted.exact(StampedTarget { label: s.label.clone() })) },
+        { batch, _cp => { for rec in batch { staged_vals.push(rec.value.clone()) }; .Ok(()) } },
+    )?
+    assert staged_vals.len() == 1
+    assert staged_vals[0] == on_read.value
+    assert staged_vals[0].label == "ada#1"
+    assert staged_vals[0].transform_runs == 1
+
+    // Reopen & verify over BOTH JSON and Shape Wire v1: transform_runs MUST stay 1, label MUST stay "ada#1"!
+    let json_bytes = std.json.encode(staged_vals[0])
+    let reopened_json = shape.migrate.verify_reopened_json<StampedTarget>(json_bytes, staged_vals[0], opts)?
+    assert reopened_json.label == "ada#1"
+    assert reopened_json.transform_runs == 1
+
+    let wire_bytes = shape.encode(staged_vals[0])?
+    let reopened_wire = shape.migrate.verify_reopened_wire<StampedTarget>(wire_bytes, staged_vals[0], opts)?
+    assert reopened_wire.label == "ada#1"
+    assert reopened_wire.transform_runs == 1
+}
+
+test "F2: resolves historical missing values before conversion and target normalization" {
+    let route = shape.migrate.Plan.new("accounts.profile").step(1, 2, "upgrade").resolve(1, 2)?
+    let opts = shape.migrate.Options.default()
+    let raw = r#"{"handle":"  Ada_01  "}"#
+
+    // Historical V1 records with absent zone meant "us-legacy" (distinct from V2 default "global").
+    let out = shape.migrate.convert_one(
+        route,
+        raw,
+        opts,
+        { r => shape.migrate.decode_json_source<LegacyProfileV1>(r, opts.limits) },
+        { mut s => {
+            if s.zone.is_none() {
+                s.zone = .Some("us-legacy")
+            }
+            .Ok(())
+        } },
+        { s => .Ok(shape.migrate.Converted.exact(ProfileV2 {
+            handle: s.handle.clone(),
+            zone: match s.zone {
+                .Some(z) => z.clone(),
+                .None => "global",
+            },
+        })) },
+    )?
+    assert out.value == ProfileV2 { handle: "ada_01", zone: "us-legacy" }
+}
+
+priv fn assert_contact_error_agrees(
+    route: shape.migrate.Route,
+    raw: str,
+    opts: shape.migrate.Options,
+    expected_path: str,
+    expected_code: str,
+) needs { std.r#test.Asserts } {
+    let read_res = try shape.migrate.convert_one(
+        route,
+        raw,
+        opts,
+        { r => shape.migrate.decode_json_source<ContactV1>(r, opts.limits) },
+        { mut _ => .Ok(()) },
+        { s => convert_contact_v1_to_v3(s) },
+    )
+    let .Err(read_err) = read_res else { assert false; return }
+    assert read_err.path() == expected_path
+    assert read_err.error_code() == expected_code
+
+    let inputs: Vec<shape.migrate.Input<str>> = [shape.migrate.Input.from_str(0, raw)]
+    let prev = shape.migrate.preview(
+        route,
+        inputs.view_of(),
+        opts,
+        { r => shape.migrate.decode_json_source<ContactV1>(r, opts.limits) },
+        { mut _ => .Ok(()) },
+        { s => convert_contact_v1_to_v3(s) },
+    ) catch { _ => { assert false; return } }
+    assert prev.scanned == 1 && prev.convertible == 0 && prev.failed == 1
+    assert prev.samples.len() == 1
+    assert prev.samples[0].path == expected_path
+    assert prev.samples[0].code == expected_code
+
+    let writes: u64 = 0
+    let binding = shape.migrate.Binding.from_route(route, "snap-contact", "out-contact")
+    let stage_res = try shape.migrate.stage(
+        binding,
+        inputs.view_of(),
+        .None,
+        opts,
+        { _ => false },
+        { r => shape.migrate.decode_json_source<ContactV1>(r, opts.limits) },
+        { mut _ => .Ok(()) },
+        { s => convert_contact_v1_to_v3(s) },
+        { _b, _c => { writes += 1; .Ok(()) } },
+    )
+    assert stage_res == .Err(read_err)
+    assert writes == 0
+}
+
+test "F2: directory.contact V1->V2->V3 exact, ambiguous name, integer overflow, and lossy 1001ns timestamp" {
+    let route = contact_route_v1_to_v3()?
+    let strict_opts = shape.migrate.Options { policy: .Strict }
+    let lossy_opts = shape.migrate.Options { policy: .AllowDocumentedLoss }
+
+    // 1. Exact conversion succeeds identically across preview, on-read, and stage
+    let ok_raw = r#"{"display_name":"  Ada   Lovelace ","score":42,"updated_ns":2000}"#
+    let ok_read = shape.migrate.convert_one(
+        route,
+        ok_raw,
+        strict_opts,
+        { r => shape.migrate.decode_json_source<ContactV1>(r, strict_opts.limits) },
+        { mut _ => .Ok(()) },
+        { s => convert_contact_v1_to_v3(s) },
+    )?
+    let expected_ok = ContactV3 { first_name: "Ada", last_name: "Lovelace", score: 42, updated_us: 2 }
+    assert ok_read.value == expected_ok
+    assert !ok_read.lossy
+
+    let staged_ok: Vec<ContactV3> = []
+    let ok_inputs: Vec<shape.migrate.Input<str>> = [shape.migrate.Input.from_str(0, ok_raw)]
+    let _s = shape.migrate.stage(
+        shape.migrate.Binding.from_route(route, "snap-ok", "out-ok"),
+        ok_inputs.view_of(),
+        .None,
+        strict_opts,
+        { _ => false },
+        { r => shape.migrate.decode_json_source<ContactV1>(r, strict_opts.limits) },
+        { mut _ => .Ok(()) },
+        { s => convert_contact_v1_to_v3(s) },
+        { b, _c => { for rec in b { staged_ok.push(rec.value.clone()) }; .Ok(()) } },
+    )?
+    assert staged_ok == [expected_ok]
+
+    // 2. Ambiguous name (single token and three tokens)
+    assert_contact_error_agrees(
+        route,
+        r#"{"display_name":"Madonna","score":10,"updated_ns":2000}"#,
+        strict_opts,
+        "/display_name",
+        "ambiguous_name",
+    )
+    assert_contact_error_agrees(
+        route,
+        r#"{"display_name":"Mary Jane Watson","score":10,"updated_ns":2000}"#,
+        strict_opts,
+        "/display_name",
+        "ambiguous_name",
+    )
+
+    // 3. Integer overflow (above u16 max and negative)
+    assert_contact_error_agrees(
+        route,
+        r#"{"display_name":"Ada Lovelace","score":70000,"updated_ns":2000}"#,
+        strict_opts,
+        "/score",
+        "integer_overflow",
+    )
+    assert_contact_error_agrees(
+        route,
+        r#"{"display_name":"Ada Lovelace","score":-5,"updated_ns":2000}"#,
+        strict_opts,
+        "/score",
+        "integer_overflow",
+    )
+
+    // 4. Lossy timestamp (1,001 ns -> 1 us): rejected under Strict, accepted & flagged under AllowDocumentedLoss
+    let lossy_raw = r#"{"display_name":"Grace Hopper","score":99,"updated_ns":1001}"#
+    assert_contact_error_agrees(route, lossy_raw, strict_opts, "/updated_us", "lossy_timestamp")
+
+    let lossy_read = shape.migrate.convert_one(
+        route,
+        lossy_raw,
+        lossy_opts,
+        { r => shape.migrate.decode_json_source<ContactV1>(r, lossy_opts.limits) },
+        { mut _ => .Ok(()) },
+        { s => convert_contact_v1_to_v3(s) },
+    )?
+    assert lossy_read.value == ContactV3 { first_name: "Grace", last_name: "Hopper", score: 99, updated_us: 1 }
+    assert lossy_read.lossy
+    assert lossy_read.loss_notes.len() == 1
+
+    let lossy_inputs: Vec<shape.migrate.Input<str>> = [shape.migrate.Input.from_str(0, lossy_raw)]
+    let lossy_prev = shape.migrate.preview(
+        route,
+        lossy_inputs.view_of(),
+        lossy_opts,
+        { r => shape.migrate.decode_json_source<ContactV1>(r, lossy_opts.limits) },
+        { mut _ => .Ok(()) },
+        { s => convert_contact_v1_to_v3(s) },
+    )?
+    assert lossy_prev.scanned == 1 && lossy_prev.convertible == 1 && lossy_prev.failed == 0 && lossy_prev.lossy == 1
+    assert lossy_prev.can_publish()
+}
+
+// =========================================================================
+// F3 + H3 + H5 Tests
+// =========================================================================
+
+test "F3/H3: mixed batch preview reports exact totals, bounded samples, zero writes, and strict blocking" {
+    let route = contact_route_v1_to_v3()?
+    let inputs: Vec<shape.migrate.Input<str>> = [
+        shape.migrate.Input.from_str(0, r#"{"display_name":"Ada Lovelace","score":1,"updated_ns":1000}"#),
+        shape.migrate.Input.from_str(1, r#"{"display_name":"SecretSingleName","score":2,"updated_ns":2000}"#),
+        shape.migrate.Input.from_str(2, r#"{"display_name":"Grace Hopper","score":3,"updated_ns":1001}"#),
+        shape.migrate.Input.from_str(3, r#"{"display_name":"Alan Turing","score":99999,"updated_ns":3000}"#),
+        shape.migrate.Input.from_str(4, r#"{"display_name":"Linus Torvalds","score":5,"updated_ns":5000}"#),
+        shape.migrate.Input.from_str(5, r#"{"display_name":"One Two Three","score":6,"updated_ns":6000}"#),
+    ]
+
+    let strict_opts = shape.migrate.Options {
+        policy: .Strict,
+        limits: shape.migrate.Limits { max_issue_samples: 2 },
+    }
+    let strict_prev = shape.migrate.preview(
+        route,
+        inputs.view_of(),
+        strict_opts,
+        { r => shape.migrate.decode_json_source<ContactV1>(r, strict_opts.limits) },
+        { mut _ => .Ok(()) },
+        { s => convert_contact_v1_to_v3(s) },
+    )?
+    assert strict_prev.is_complete
+    assert strict_prev.scanned == 6
+    assert strict_prev.convertible == 2
+    assert strict_prev.failed == 4
+    assert strict_prev.lossy == 0
+    assert strict_prev.samples.len() == 2
+    assert strict_prev.samples_truncated
+    assert !strict_prev.can_publish()
+    // Diagnostics must never embed raw user record values.
+    for sample in strict_prev.samples {
+        assert !sample.message.contains("SecretSingleName")
+        assert !sample.path.contains("SecretSingleName")
+    }
+
+    // Under AllowDocumentedLoss, the 1001ns record converts as lossy; the 3 invalid records still fail.
+    let allow_opts = shape.migrate.Options {
+        policy: .AllowDocumentedLoss,
+        limits: shape.migrate.Limits { max_issue_samples: 2 },
+    }
+    let allow_prev = shape.migrate.preview(
+        route,
+        inputs.view_of(),
+        allow_opts,
+        { r => shape.migrate.decode_json_source<ContactV1>(r, allow_opts.limits) },
+        { mut _ => .Ok(()) },
+        { s => convert_contact_v1_to_v3(s) },
+    )?
+    assert allow_prev.is_complete
+    assert allow_prev.scanned == 6
+    assert allow_prev.convertible == 3
+    assert allow_prev.failed == 3
+    assert allow_prev.lossy == 1
+    assert allow_prev.samples.len() == 2
+    assert allow_prev.samples_truncated
+    assert !allow_prev.can_publish()
+
+    // Sample-only preview distinguishes sample from complete scan.
+    let sample_opts = shape.migrate.Options {
+        policy: .Strict,
+        limits: shape.migrate.Limits { max_batch_records: 2, max_issue_samples: 4 },
+        sample_only: true,
+    }
+    let sample_prev = shape.migrate.preview(
+        route,
+        inputs.view_of(),
+        sample_opts,
+        { r => shape.migrate.decode_json_source<ContactV1>(r, sample_opts.limits) },
+        { mut _ => .Ok(()) },
+        { s => convert_contact_v1_to_v3(s) },
+    )?
+    assert !sample_prev.is_complete
+    assert sample_prev.scanned == 2
+    assert !sample_prev.can_publish()
+
+    // Strict blocking: one unresolved record in a multi-batch run blocks batch 2 & publication.
+    let multi_with_bad: Vec<shape.migrate.Input<str>> = [
+        shape.migrate.Input.from_str(0, r#"{"display_name":"Ada Lovelace","score":1,"updated_ns":1000}"#),
+        shape.migrate.Input.from_str(1, r#"{"display_name":"Grace Hopper","score":2,"updated_ns":2000}"#),
+        shape.migrate.Input.from_str(2, r#"{"display_name":"Alan Turing","score":3,"updated_ns":3000}"#),
+        shape.migrate.Input.from_str(3, r#"{"display_name":"Unresolved","score":4,"updated_ns":4000}"#),
+    ]
+    let strict_batched = shape.migrate.Options {
+        policy: .Strict,
+        limits: shape.migrate.Limits { max_batch_records: 2, max_issue_samples: 2 },
+    }
+    let committed_records: u64 = 0
+    let last_cp_pos: u64 = 0
+    let binding = shape.migrate.Binding.from_route(route, "snap-strict", "out-strict")
+    let res = try shape.migrate.stage(
+        binding,
+        multi_with_bad.view_of(),
+        .None,
+        strict_batched,
+        { _ => false },
+        { r => shape.migrate.decode_json_source<ContactV1>(r, strict_batched.limits) },
+        { mut _ => .Ok(()) },
+        { s => convert_contact_v1_to_v3(s) },
+        { b, c => { committed_records += b.len(); last_cp_pos = c.last_position; .Ok(()) } },
+    )
+    assert res is .Err(.ConversionFailed { path: "/display_name", code: "ambiguous_name", .. })
+    // Batch 1 (2 records) succeeded, batch 2 (1 valid + 1 unresolved) was NOT partially written!
+    assert committed_records == 2
+    assert last_cp_pos == 2
+}
+
+test "F3: cancel at batch boundary, resume from matching checkpoint with zero duplicates, reject mismatches" {
+    let route = contact_route_v1_to_v3()?
+    let inputs: Vec<shape.migrate.Input<str>> = [
+        shape.migrate.Input.from_str(0, r#"{"display_name":"Ada Lovelace","score":1,"updated_ns":1000}"#),
+        shape.migrate.Input.from_str(1, r#"{"display_name":"Grace Hopper","score":2,"updated_ns":2000}"#),
+        shape.migrate.Input.from_str(2, r#"{"display_name":"Alan Turing","score":3,"updated_ns":3000}"#),
+        shape.migrate.Input.from_str(3, r#"{"display_name":"Barbara Liskov","score":4,"updated_ns":4000}"#),
+        shape.migrate.Input.from_str(4, r#"{"display_name":"Donald Knuth","score":5,"updated_ns":5000}"#),
+        shape.migrate.Input.from_str(5, r#"{"display_name":"Ken Thompson","score":6,"updated_ns":6000}"#),
+        shape.migrate.Input.from_str(6, r#"{"display_name":"Dennis Ritchie","score":7,"updated_ns":7000}"#),
+    ]
+    let opts = shape.migrate.Options {
+        policy: .Strict,
+        limits: shape.migrate.Limits { max_batch_records: 2 },
+    }
+    let binding = shape.migrate.Binding.from_route(route, "snap-rev-1", "out-batch-1")
+    let staged: Vec<shape.migrate.StagedRecord<ContactV3>> = []
+    let saved_cp: Option<shape.migrate.Checkpoint> = .None
+
+    // Run 1: cancel at batch boundary once position reaches 4 (after 2 durable batches of 2).
+    let run1 = try shape.migrate.stage(
+        binding,
+        inputs.view_of(),
+        .None,
+        opts,
+        { pos => pos >= 4 },
+        { r => shape.migrate.decode_json_source<ContactV1>(r, opts.limits) },
+        { mut _ => .Ok(()) },
+        { s => convert_contact_v1_to_v3(s) },
+        { batch, cp => {
+            for rec in batch { staged.push(rec.clone()) }
+            saved_cp = .Some(cp.clone())
+            .Ok(())
+        } },
+    )
+    assert run1 is .Err(.Cancelled { position: 4, .. })
+    assert staged.len() == 4
+    let .Some(cp) = saved_cp else { assert false; return }
+    assert cp.last_position == 4
+    assert cp.written_count == 4
+
+    // Checkpoint survives JSON persistence round-trip.
+    let cp_reloaded = std.json.decode<shape.migrate.Checkpoint>(std.json.encode(cp))?
+    assert cp_reloaded == cp
+
+    // Reject EVERY mismatched checkpoint binding field before touching any record.
+    let bad_snap = shape.migrate.Binding { source_snapshot_id: "snap-rev-2", ..binding.clone() }
+    let bad_out = shape.migrate.Binding { output_id: "out-batch-other", ..binding.clone() }
+    let bad_route = shape.migrate.Binding { route_id: "directory.contact:v1->v3(direct@r1)", ..binding.clone() }
+    let bad_rev = binding.clone().with_converter_revision("split_name@r2;convert_timestamp@r1")
+    let bad_ver = shape.migrate.Binding { target_version: 4, ..binding.clone() }
+    let bad_model = shape.migrate.Binding { model_name: "other.contact", ..binding.clone() }
+    let bad_pos_cp = shape.migrate.Checkpoint { last_position: 99, ..cp.clone() }
+
+    let rejected_writes: u64 = 0
+    let mismatches: Vec<(shape.migrate.Binding, shape.migrate.Checkpoint, str)> = [
+        (bad_snap, cp.clone(), "source_snapshot_id"),
+        (bad_out, cp.clone(), "output_id"),
+        (bad_route, cp.clone(), "route_id"),
+        (bad_rev, cp.clone(), "converter_revision"),
+        (bad_ver, cp.clone(), "target_version"),
+        (bad_model, cp.clone(), "model_name"),
+        (binding.clone(), bad_pos_cp, "last_position"),
+    ]
+    for item in mismatches {
+        let res = try shape.migrate.stage(
+            item.0,
+            inputs.view_of(),
+            .Some(item.1.clone()),
+            opts,
+            { _ => false },
+            { r => shape.migrate.decode_json_source<ContactV1>(r, opts.limits) },
+            { mut _ => .Ok(()) },
+            { s => convert_contact_v1_to_v3(s) },
+            { _b, _c => { rejected_writes += 1; .Ok(()) } },
+        )
+        let .Err(.CheckpointMismatch { field, .. }) = res else { assert false; return }
+        assert field == item.2
+    }
+    assert rejected_writes == 0
+
+    // Run 2: resume from reloaded matching checkpoint -> completes remaining 3 records with ZERO duplicates.
+    let summary = shape.migrate.stage(
+        binding,
+        inputs.view_of(),
+        .Some(cp_reloaded),
+        opts,
+        { _ => false },
+        { r => shape.migrate.decode_json_source<ContactV1>(r, opts.limits) },
+        { mut _ => .Ok(()) },
+        { s => convert_contact_v1_to_v3(s) },
+        { batch, next_cp => {
+            for rec in batch { staged.push(rec.clone()) }
+            saved_cp = .Some(next_cp.clone())
+            .Ok(())
+        } },
+    )?
+    assert summary.batches_committed == 2
+    assert summary.total_written == 7
+    assert summary.final_checkpoint.last_position == 7
+    assert staged.len() == 7
+    for i in 0..7 {
+        assert staged[i].position == i
+        assert staged[i].value.score == (i + 1).to_u16()
+    }
+}
+
+test "H5: batch byte limits (below, at, above) and Shape Wire v1 source family/version checks" {
+    let route = contact_route_v1_to_v3()?
+    let rec_str = r#"{"display_name":"Ada Lovelace","score":1,"updated_ns":1000}"#
+    let exact_len = rec_str.len()
+
+    // At exact max_batch_bytes succeeds; 1 byte below fails LimitExceeded.
+    let opts_at = shape.migrate.Options {
+        policy: .Strict,
+        limits: shape.migrate.Limits { max_batch_bytes: exact_len },
+    }
+    let lim_inputs: Vec<shape.migrate.Input<str>> = [shape.migrate.Input.from_str(0, rec_str)]
+    let prev_at = shape.migrate.preview(
+        route,
+        lim_inputs.view_of(),
+        opts_at,
+        { r => shape.migrate.decode_json_source<ContactV1>(r, opts_at.limits) },
+        { mut _ => .Ok(()) },
+        { s => convert_contact_v1_to_v3(s) },
+    )?
+    assert prev_at.convertible == 1 && prev_at.failed == 0
+
+    let opts_under = shape.migrate.Options {
+        policy: .Strict,
+        limits: shape.migrate.Limits { max_batch_bytes: exact_len - 1 },
+    }
+    let prev_under = shape.migrate.preview(
+        route,
+        lim_inputs.view_of(),
+        opts_under,
+        { r => shape.migrate.decode_json_source<ContactV1>(r, opts_under.limits) },
+        { mut _ => .Ok(()) },
+        { s => convert_contact_v1_to_v3(s) },
+    )?
+    assert prev_under.convertible == 0 && prev_under.failed == 1
+    assert prev_under.samples[0].code == "limit_exceeded"
+
+    // Wire source checks family & version before decoding.
+    let wire_v1 = shape.encode(ContactV1 { display_name: "Ada Lovelace", score: 7, updated_ns: 4000 })?
+    let ok_wire = shape.migrate.decode_wire_source<ContactV1>(
+        wire_v1,
+        "directory.contact",
+        1,
+        shape.migrate.Limits.default(),
+    )
+    assert ok_wire is .Ok(_)
+
+    let wrong_fam = shape.migrate.decode_wire_source<ContactV1>(
+        wire_v1,
+        "other.family",
+        1,
+        shape.migrate.Limits.default(),
+    )
+    assert wrong_fam is .Err(.WrongFamily { .. })
+
+    let wrong_ver = shape.migrate.decode_wire_source<ContactV1>(
+        wire_v1,
+        "directory.contact",
+        2,
+        shape.migrate.Limits.default(),
+    )
+    assert wrong_ver is .Err(.UnknownVersion { version: 1, .. })
+}
+
+test "strict migration rejects declared loss before preview or staging callbacks" {
+    let route = shape.migrate.Plan.new("directory.contact")
+        .lossy_step(1, 3, "round", "truncates nanoseconds")
+        .resolve(1, 3)?
+    let opts = shape.migrate.Options.default()
+    let inputs = [shape.migrate.Input.from_str(0, r#"{"display_name":"Ada Lovelace","score":1,"updated_ns":1000}"#)]
+    let binding = shape.migrate.Binding.from_route(route, "R1", "out")
+    let calls: u64 = 0
+    let preview = try shape.migrate.preview(
+        route, inputs, opts,
+        { r => { calls += 1; shape.migrate.decode_json_source<ContactV1>(r, opts.limits) } },
+        { mut _ => .Ok(()) },
+        { src => convert_contact_v1_to_v3(src) },
+    )
+    let staged = try shape.migrate.stage(
+        binding, inputs, .None, opts,
+        { _ => false },
+        { r => { calls += 1; shape.migrate.decode_json_source<ContactV1>(r, opts.limits) } },
+        { mut _ => .Ok(()) },
+        { src => convert_contact_v1_to_v3(src) },
+        { _, _ => .Ok(()) },
+    )
+    assert calls == 0
+    assert preview is .Err(.ConversionFailed { code: "lossy_route", .. })
+    assert staged is .Err(.ConversionFailed { code: "lossy_route", .. })
+}
+
+test "migration resume rejects inconsistent counters and loss under strict policy" {
+    let binding = shape.migrate.Binding.from_route(contact_route_v1_to_v3()?, "R1", "out")
+    let inputs = [shape.migrate.Input.from_str(0, r#"{"display_name":"Ada Lovelace","score":1,"updated_ns":1001}"#)]
+    let opts = shape.migrate.Options.default()
+    let initial = shape.migrate.Checkpoint.initial(binding)
+    let checkpoints = [
+        initial.advance(1, 0, 0),
+        initial.advance(1, 1, 2),
+        initial.advance(1, 1, 1),
+    ]
+    for cp in checkpoints {
+        let staged = try shape.migrate.stage(
+            binding, inputs, .Some(cp.clone()), opts,
+            { _ => false },
+            { r => shape.migrate.decode_json_source<ContactV1>(r, opts.limits) },
+            { mut _ => .Ok(()) },
+            { src => convert_contact_v1_to_v3(src) },
+            { _, _ => .Ok(()) },
+        )
+        assert staged is .Err(.CheckpointMismatch { .. })
+    }
+}
+
+test "preview of multiple losses preserves the first diagnostic within caller budgets" {
+    let route = shape.migrate.Plan.new("test.trim_min").step(1, 2, "shorten").resolve(1, 2)?
+    let input = shape.migrate.Input.from_str(0, r#"{"name":"Ada Lovelace"}"#)
+    input.record_id = .Some("profile-1234")
+    let opts = shape.migrate.Options {
+        policy: .AllowDocumentedLoss,
+        limits: shape.migrate.Limits { max_path_bytes: 5, max_message_bytes: 7 },
+    }
+    let report = shape.migrate.preview(
+        route, [input], opts,
+        { raw => shape.migrate.decode_json_source<RawNameV1>(raw, opts.limits) },
+        { mut _ => .Ok(()) },
+        { src => .Ok(shape.migrate.Converted.exact(TrimMinTarget { name: src.name.replace(" Lovelace", "") })
+            .with_loss("/name/suffix", "shorten", "trimmed surname")
+            .with_loss("/display", "alias", "removed alias")) },
+    )?
+    assert report.can_publish() && report.lossy == 1
+    assert report.samples.len() == 1
+    let sample = report.samples[0]
+    assert sample.is_loss_warning && sample.code == "shorten"
+    assert sample.message == "trimmed"
+    assert sample.record_id == .Some("profile")
+    assert sample.path == "/name"
+}

@@ -1,0 +1,384 @@
+namespace shape.migrate
+
+// --- Caller-owned physical rewrite, crash recovery, lost-ack & CAS publication (Stages F4, F5) ---
+
+/// Lifecycle state of a provisional staged migration output.
+@derive(Copy, Eq, Show)
+pub enum PublishState {
+    /// Staged provisionally; not yet reopened/verified and invisible to readers.
+    Staged,
+    /// Reopened independently and verified against expected values/invariants; still provisional.
+    Verified,
+    /// Atomically published and now visible to readers.
+    Published,
+    /// Publication acknowledgement was lost or failed ambiguously; inspect published state before retrying.
+    PublishUncertain,
+    /// Aborted or rejected due to conflict (`SourceChanged`); unpublished output discarded and invisible.
+    Aborted,
+}
+
+/// Metadata describing one provisional staged physical rewrite output.
+@derive(Eq, Show)
+pub struct StagedOutput {
+    pub model_name: str
+    pub output_id: str
+    pub expected_source_rev: str
+    pub target_version: u32
+    pub route_id: str
+    pub converter_revision: str
+    pub record_count: u64
+    pub content_digest: str
+    pub state: PublishState = .Staged
+    pub published_rev: Option<str> = .None
+}
+
+/// Outcome returned when `publish_staged` confirms publication.
+@derive(Eq, Show)
+pub struct PublishOutcome {
+    pub staged: StagedOutput
+    pub new_revision: str
+    /// `true` when retry resolved an already-committed revision via `inspect_published()`
+    /// without issuing a duplicate `publish_if_current` call.
+    pub resolved_via_inspect: bool
+}
+
+/// One physical file or object entry referenced by a `FileSetManifest`.
+@derive(Eq, Show, std.Json)
+pub struct ManifestEntry {
+    pub path: str
+    pub digest: str
+    pub byte_len: u64
+    pub record_count: u64
+}
+
+/// Atomic manifest referencing a multi-file physical dataset revision and preserved object metadata.
+@derive(Eq, Show, std.Json)
+pub struct FileSetManifest {
+    pub manifest_id: str
+    pub model_name: str
+    pub schema_version: u32
+    pub revision: str
+    pub output_id: str
+    pub entries: Vec<ManifestEntry>
+    pub metadata: Map<str, str> = Map.new()
+}
+
+/// Caller-owned storage host for staged physical rewrites, independent reopen verification,
+/// lost-acknowledgement inspection, and atomic compare-and-swap publication.
+pub trait Host {
+    /// Return the currently published revision identifier (e.g. `"R1"`, `"R2"`), if any.
+    fn current_revision(host: Self) -> Option<str>;
+
+    /// Return the `output_id` of the currently published revision, if any.
+    /// Inspected first before retrying an uncertain publish.
+    fn inspect_published(host: Self) -> Option<str>;
+
+    /// Stage encoded output bytes under provisional `output_id`.
+    /// Must keep staged bytes invisible to active readers until `publish_if_current` succeeds.
+    fn stage_write(mut host: Self, output_id: str, payload: [u8]) fails { Error };
+
+    /// Independently reopen durably staged bytes for `output_id` and verify `expected_digest`.
+    fn reopen_verify(host: Self, output_id: str, expected_digest: str) -> Vec<u8> fails { Error };
+
+    /// Atomically publish `output_id` iff the active revision equals `expected_rev`.
+    /// Returns `.Ok(new_revision)`, `.Err(Error.SourceChanged { .. })`, or `.Err(Error.PublishFailed { .. })`.
+    fn publish_if_current(
+        mut host: Self,
+        expected_rev: str,
+        output_id: str,
+    ) -> Result<str, Error>;
+
+    /// Discard an unpublished staged output on abort or conflict.
+    fn discard_staged(mut host: Self, output_id: str) {}
+}
+
+// --- Digests & deterministic staged record framing ---
+
+/// Compute a deterministic BLAKE3 content digest formatted as `"blake3:<hex>"`.
+pub fn digest(bytes: [u8]) -> str {
+    let h = std.hash.Blake3.new()
+    h.update(bytes)
+    let hex = std.enc.hex_32(h.finish())
+    "blake3:$hex"
+}
+
+priv fn manifest_count(m: FileSetManifest) -> Option<u64> {
+    let total: u64 = 0
+    for e in m.entries {
+        if e.record_count > std.u64.MAX - total { return .None }
+        total += e.record_count
+    }
+    .Some(total)
+}
+
+/// Count records across files. The count saturates for oversized in-memory manifests.
+/// Decoding and staged verification reject such manifests before using the count.
+pub fn FileSetManifest.total_records(m: FileSetManifest) -> u64 {
+    manifest_count(m) ?? std.u64.MAX
+}
+
+/// Encode `m` deterministically into UTF-8 JSON bytes for staging and verification.
+pub fn FileSetManifest.encode_bytes(m: FileSetManifest) -> Vec<u8> {
+    std.bytes.of_str(std.json.encode(m))
+}
+
+/// Decode a `FileSetManifest` from staged UTF-8 JSON bytes.
+pub fn FileSetManifest.decode_bytes(bytes: [u8]) -> FileSetManifest fails { Error } {
+    let text = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => fail Error.verification_failed("", "staged manifest is not valid UTF-8"),
+    }
+    let m = std.json.decode<FileSetManifest>(text) catch {
+        _ => fail Error.verification_failed("", "staged manifest JSON failed to decode"),
+    }
+    if manifest_count(m).is_none() {
+        fail Error.verification_failed("", "manifest record count exceeds u64")
+    }
+    m
+}
+
+/// Compute a deterministic digest over `m`'s encoded manifest payload.
+pub fn FileSetManifest.digest(m: FileSetManifest) -> str {
+    let raw = m.encode_bytes()
+    digest(raw)
+}
+
+// Each count and length prefix is a u32. The sum of at most u32.MAX lengths fits in u64.
+priv fn check_frame_count(count: u64, limits: Limits) fails { Error } {
+    let max_count = std.num.min(limits.max_batch_records, std.u32.MAX.to_u64())
+    if count > max_count {
+        fail Error.limit_exceeded("", max_count, count, "too many staged records")
+    }
+}
+
+priv fn add_frame_bytes(total: u64, len: u64, limits: Limits) -> u64 fails { Error } {
+    if len > std.u32.MAX.to_u64() {
+        fail Error.limit_exceeded("", std.u32.MAX.to_u64(), len, "staged record exceeds u32 length")
+    }
+    if total + len > limits.max_batch_bytes {
+        fail Error.limit_exceeded("", limits.max_batch_bytes, total + len, "staged payloads exceed max_batch_bytes")
+    }
+    total + len
+}
+
+/// Pack one bounded batch. The byte limit covers record payloads, excluding the u32 prefixes.
+pub fn pack_staged_frames(records: [Vec<u8>], limits: Limits) -> Vec<u8> fails { Error } {
+    Limits.validate(limits)?
+    check_frame_count(records.len(), limits)?
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(records.len().to_u32())
+    let total: u64 = 0
+    for rec in records {
+        total = add_frame_bytes(total, rec.len(), limits)?
+        out.push_u32_le(rec.len().to_u32())
+        out.push_bytes(rec)
+    }
+    out.into_vec()
+}
+
+priv fn read_u32_le_checked(payload: [u8], pos: u64) -> u64 fails { Error } {
+    if pos + 4 > payload.len() {
+        fail Error.verification_failed("", "truncated length prefix in staged payload")
+    }
+    let b0 = payload[pos].to_u64()
+    let b1 = payload[pos + 1].to_u64() << 8
+    let b2 = payload[pos + 2].to_u64() << 16
+    let b3 = payload[pos + 3].to_u64() << 24
+    b0 | b1 | b2 | b3
+}
+
+/// Unpack a length-prefixed binary staged payload, rejecting truncation, oversized frames, and trailing bytes.
+pub fn unpack_staged_frames(payload: [u8], limits: Limits) -> Vec<Vec<u8>> fails { Error } {
+    Limits.validate(limits)?
+    let count = read_u32_le_checked(payload, 0)?
+    check_frame_count(count, limits)?
+    let pos: u64 = 4
+    let total: u64 = 0
+    let out: Vec<Vec<u8>> = []
+    for _ in 0..count {
+        let len = read_u32_le_checked(payload, pos)?
+        pos += 4
+        total = add_frame_bytes(total, len, limits)?
+        if pos + len > payload.len() {
+            fail Error.verification_failed("", "truncated frame body in staged payload")
+        }
+        out.push(payload[pos..(pos + len)].to_vec())
+        pos += len
+    }
+    if pos != payload.len() {
+        fail Error.verification_failed("", "unexpected trailing bytes in staged payload")
+    }
+    out
+}
+
+// --- Stage, Reopen-Verify, CAS Publish & Lost-Ack Recovery (F4, F5) ---
+
+/// Stage encoded migration bytes provisionally via `host.stage_write`.
+/// The output starts in `PublishState.Staged` and remains invisible until verified and published.
+pub fn stage_output<H: Host>(
+    mut host: H,
+    binding: Binding,
+    expected_source_rev: str,
+    payload: [u8],
+    record_count: u64,
+) -> StagedOutput fails { Error } {
+    let content_digest = digest(payload)
+    Host.stage_write(mut host, binding.output_id, payload)?
+    StagedOutput {
+        model_name: binding.model_name.clone(),
+        output_id: binding.output_id.clone(),
+        expected_source_rev: expected_source_rev.clone(),
+        target_version: binding.target_version,
+        route_id: binding.route_id.clone(),
+        converter_revision: binding.converter_revision.clone(),
+        record_count,
+        content_digest,
+        state: .Staged,
+        published_rev: .None,
+    }
+}
+
+/// Independently reopen staged bytes from `host`, verify digest, decode records WITHOUT
+/// re-applying transforms, validate each record, assert value equivalence with `expected_values`,
+/// and run caller-supplied `check_invariants`. Transitions `staged.state` to `PublishState.Verified`.
+pub fn verify_staged_output<H: Host, T: shape.Validate + Eq>(
+    host: H,
+    move staged: StagedOutput,
+    expected_values: [T],
+    options: Options,
+    decode_target: ([u8]) -> Result<T, Error>,
+    check_invariants: ([T]) -> Result<(), Error>,
+) -> StagedOutput fails { Error } {
+    let reopened_bytes = Host.reopen_verify(host, staged.output_id, staged.content_digest)?
+    let actual_digest = digest(reopened_bytes)
+    if actual_digest != staged.content_digest {
+        fail Error.verification_failed(
+            "",
+            "staged digest mismatch: expected '${staged.content_digest}', got '$actual_digest'",
+        )
+    }
+    let frames = unpack_staged_frames(reopened_bytes, options.limits)?
+    if frames.len() != staged.record_count || frames.len() != expected_values.len() {
+        fail Error.verification_failed(
+            "",
+            "reopened record count (${frames.len()}) does not match expected (${expected_values.len()})",
+        )
+    }
+    let reopened_values: Vec<T> = []
+    for i in 0..frames.len() {
+        let val = match decode_target(frames[i]) {
+            .Ok(v) => v,
+            .Err(e) => fail Error.verification_failed(e.path(), "reopen decode failed: ${e.message()}"),
+        }
+        verify_reopened_value(val, expected_values[i], options)?
+        reopened_values.push(move val)
+    }
+    if check_invariants(reopened_values.view_of()) is .Err(e) {
+        fail e.bounded(options.limits)
+    }
+    staged.state = .Verified
+    staged
+}
+
+/// Independently reopen and verify a staged multi-file `FileSetManifest` and every file entry
+/// it references. Transitions `staged.state` to `PublishState.Verified`.
+pub fn verify_staged_manifest<H: Host>(
+    host: H,
+    move staged: StagedOutput,
+    expected_manifest: FileSetManifest,
+    verify_entry_file: (ManifestEntry) -> Result<(), Error>,
+) -> StagedOutput fails { Error } {
+    let reopened_bytes = Host.reopen_verify(host, staged.output_id, staged.content_digest)?
+    let actual_digest = digest(reopened_bytes)
+    if actual_digest != staged.content_digest {
+        fail Error.verification_failed(
+            "",
+            "staged manifest digest mismatch: expected '${staged.content_digest}', got '$actual_digest'",
+        )
+    }
+    let manifest = FileSetManifest.decode_bytes(reopened_bytes)?
+    if manifest != expected_manifest {
+        fail Error.verification_failed("", "reopened manifest does not match expected manifest")
+    }
+    if manifest.model_name != staged.model_name || manifest.schema_version != staged.target_version
+        || manifest.output_id != staged.output_id {
+        fail Error.verification_failed("", "manifest does not match the staged model, version or output ID")
+    }
+    let count = manifest.total_records()
+    if count != staged.record_count {
+        fail Error.verification_failed(
+            "",
+            "manifest record count ($count) does not match staged count (${staged.record_count})",
+        )
+    }
+    for entry in manifest.entries {
+        if verify_entry_file(entry) is .Err(e) {
+            fail e
+        }
+    }
+    staged.state = .Verified
+    staged
+}
+
+/// Atomically publish a verified staged output using compare-and-swap against `staged.expected_source_rev`.
+///
+/// Protocol guarantees:
+/// 1. Refuses to publish unverified or aborted staged outputs.
+/// 2. Inspects `host.inspect_published()` FIRST to resolve lost acknowledgements without blind retries.
+/// 3. On `SourceChanged`, marks `staged.state = .Aborted`, discards unpublished output, and propagates `SourceChanged`.
+/// 4. On `PublishFailed`, marks `staged.state = .PublishUncertain` so a subsequent retry inspects published state first.
+pub fn publish_staged<H: Host>(
+    mut host: H,
+    mut staged: StagedOutput,
+) -> PublishOutcome fails { Error } {
+    if staged.state != .Verified && staged.state != .PublishUncertain {
+        fail Error.verification_failed(
+            "",
+            "refused to publish unverified staged output '${staged.output_id}'",
+        )
+    }
+    // Inspect published state FIRST so a lost acknowledgement resolves without a blind retry.
+    if Host.inspect_published(host) is .Some(pub_out_id) {
+        if pub_out_id == staged.output_id {
+            let .Some(rev) = Host.current_revision(host) else {
+                staged.state = .PublishUncertain
+                fail Error.publish_failed(staged.output_id, "published output has no visible revision")
+            }
+            staged.state = .Published
+            staged.published_rev = .Some(rev.clone())
+            return PublishOutcome {
+                staged: staged.clone(),
+                new_revision: rev,
+                resolved_via_inspect: true,
+            }
+        }
+    }
+    match Host.publish_if_current(mut host, staged.expected_source_rev, staged.output_id) {
+        .Ok(new_rev) => {
+            staged.state = .Published
+            staged.published_rev = .Some(new_rev.clone())
+            PublishOutcome {
+                staged: staged.clone(),
+                new_revision: new_rev,
+                resolved_via_inspect: false,
+            }
+        }
+        .Err(err) => match err {
+            .PublishFailed { .. } => {
+                staged.state = .PublishUncertain
+                fail err
+            }
+            _ => {
+                staged.state = .Aborted
+                Host.discard_staged(mut host, staged.output_id)
+                fail err
+            }
+        },
+    }
+}
+
+/// Discard only provisional output. Resolve an uncertain publication via `publish_staged` first.
+pub fn abort_staged<H: Host>(mut host: H, mut staged: StagedOutput) {
+    if staged.state != .Staged && staged.state != .Verified { return }
+    staged.state = .Aborted
+    Host.discard_staged(mut host, staged.output_id)
+}

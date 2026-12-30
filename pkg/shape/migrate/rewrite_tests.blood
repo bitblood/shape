@@ -1,0 +1,702 @@
+namespace shape_migrate_rewrite_tests
+
+// =========================================================================
+// F4 & F5: Caller-owned physical rewrite, interruption before publication,
+// lost acknowledgement recovery, competing writer CAS conflicts (single
+// object & multi-file manifest), and fresh run recovery against R2
+// =========================================================================
+
+// --- Test models (including non-idempotent transform check across reopen) ---
+
+pub fn mark_migrated_once(mut s: str) {
+    s.push("!v3")
+}
+
+@derive(shape.Codec, Eq, Show)
+@shape.Codec(name: "vault.record", version: 1)
+pub struct VaultV1 {
+    @shape.field(id: 1)
+    pub id: str
+
+    @shape.field(id: 2)
+    pub label: str
+
+    @shape.field(id: 3)
+    pub cents: i64
+}
+
+@derive(shape.Schema, shape.Codec, Eq, Show)
+@shape.Schema(name: "vault.record", version: 3)
+@shape.Codec(name: "vault.record", version: 3)
+pub struct VaultV3 {
+    @shape.field(id: 1)
+    @shape.str(trim: true, min_len: 1)
+    pub id: str
+
+    @shape.field(id: 2, transform: mark_migrated_once)
+    @shape.str(trim: true, min_len: 1)
+    pub label: str
+
+    @shape.field(id: 3)
+    pub cents: u64
+}
+
+// --- Caller-owned fault-injecting storage host implementing shape.migrate.Host ---
+
+pub struct TestRewriteStore {
+    pub active_rev: Option<str> = .None
+    pub active_output_id: Option<str> = .None
+    pub next_rev_num: u64 = 1
+    pub rev_prefix: str = "R"
+    pub published_blobs: Map<str, Vec<u8>> = Map.new()
+    pub staged_blobs: Map<str, Vec<u8>> = Map.new()
+    pub physical_files: Map<str, Vec<u8>> = Map.new()
+    pub publish_attempts: u64 = 0
+    pub discards: u64 = 0
+    pub lose_next_ack: bool = false
+    pub fail_before_commit: bool = false
+    pub corrupt_next_reopen: bool = false
+}
+
+pub fn TestRewriteStore.new(rev_prefix: str) -> TestRewriteStore {
+    TestRewriteStore { rev_prefix: rev_prefix.clone() }
+}
+
+pub fn TestRewriteStore.seed_published(
+    mut store: TestRewriteStore,
+    rev: str,
+    output_id: str,
+    payload: [u8],
+) {
+    store.active_rev = .Some(rev.clone())
+    store.active_output_id = .Some(output_id.clone())
+    store.published_blobs.insert(rev.clone(), payload.to_vec())
+    store.next_rev_num += 1
+}
+
+pub fn TestRewriteStore.read_active_payload(store: TestRewriteStore) -> Option<Vec<u8>> {
+    let .Some(rev) = store.active_rev else { return .None }
+    store.published_blobs.lookup(rev)
+}
+
+pub fn TestRewriteStore.commit_external_writer(
+    mut store: TestRewriteStore,
+    new_rev: str,
+    output_id: str,
+    payload: [u8],
+) {
+    store.active_rev = .Some(new_rev.clone())
+    store.active_output_id = .Some(output_id.clone())
+    store.published_blobs.insert(new_rev.clone(), payload.to_vec())
+    store.next_rev_num += 1
+}
+
+impl shape.migrate.Host for TestRewriteStore {
+    fn current_revision(host: TestRewriteStore) -> Option<str> {
+        host.active_rev.clone()
+    }
+
+    fn inspect_published(host: TestRewriteStore) -> Option<str> {
+        host.active_output_id.clone()
+    }
+
+    fn stage_write(mut host: TestRewriteStore, output_id: str, payload: [u8]) fails { shape.migrate.Error } {
+        host.staged_blobs.insert(output_id.clone(), payload.to_vec())
+    }
+
+    fn reopen_verify(
+        host: TestRewriteStore,
+        output_id: str,
+        expected_digest: str,
+    ) -> Vec<u8> fails { shape.migrate.Error } {
+        let .Some(raw) = host.staged_blobs.lookup(output_id) else {
+            fail shape.migrate.Error.verification_failed("", "staged output '$output_id' not found")
+        }
+        let data = raw.clone()
+        if host.corrupt_next_reopen && data.len() > 0 {
+            data[data.len() - 1] = data[data.len() - 1] ^ 0xff
+        }
+        let actual = shape.migrate.digest(data.view_of())
+        if actual != expected_digest {
+            fail shape.migrate.Error.verification_failed(
+                "",
+                "storage reopen digest mismatch for '$output_id'",
+            )
+        }
+        data
+    }
+
+    fn publish_if_current(
+        mut host: TestRewriteStore,
+        expected_rev: str,
+        output_id: str,
+    ) -> Result<str, shape.migrate.Error> {
+        host.publish_attempts += 1
+        if host.fail_before_commit {
+            host.fail_before_commit = false
+            return .Err(shape.migrate.Error.publish_failed(
+                output_id,
+                "simulated transient transport failure before commit",
+            ))
+        }
+        let current = host.active_rev ?? ""
+        if current != expected_rev {
+            return .Err(shape.migrate.Error.source_changed(
+                expected_rev,
+                current,
+                "source revision changed from '$expected_rev' to '$current'",
+            ))
+        }
+        let .Some(staged_payload) = host.staged_blobs.lookup(output_id) else {
+            return .Err(shape.migrate.Error.publish_failed(output_id, "missing staged output for publish"))
+        }
+        let new_rev = "${host.rev_prefix}${host.next_rev_num}"
+        host.next_rev_num += 1
+        host.published_blobs.insert(new_rev.clone(), staged_payload.clone())
+        host.active_rev = .Some(new_rev.clone())
+        host.active_output_id = .Some(output_id.clone())
+        let _removed = host.staged_blobs.remove(output_id)
+        if host.lose_next_ack {
+            host.lose_next_ack = false
+            return .Err(shape.migrate.Error.publish_failed(
+                output_id,
+                "simulated lost acknowledgement after durable commit",
+            ))
+        }
+        .Ok(new_rev)
+    }
+
+    fn discard_staged(mut host: TestRewriteStore, output_id: str) {
+        host.discards += 1
+        let _removed = host.staged_blobs.remove(output_id)
+    }
+}
+
+// --- Helpers to encode/convert VaultV1 batches into staged VaultV3 payloads ---
+
+priv fn vault_route() -> shape.migrate.Route fails { shape.migrate.Error } {
+    shape.migrate.Plan.new("vault.record")
+        .step(1, 2, "normalize_cents")
+        .step(2, 3, "tag_label")
+        .resolve(1, 3)?
+}
+
+priv fn pack_v1_records(items: [VaultV1]) -> Vec<u8> fails { shape.WireError, shape.migrate.Error } {
+    let frames: Vec<Vec<u8>> = []
+    for item in items {
+        frames.push(shape.encode(item)?)
+    }
+    shape.migrate.pack_staged_frames(frames.view_of(), shape.migrate.Limits.default())?
+}
+
+priv fn convert_vault_v1(v1: VaultV1) -> Result<shape.migrate.Converted<VaultV3>, shape.migrate.Error> {
+    if v1.cents < 0 {
+        return .Err(shape.migrate.Error.conversion_failed("/cents", "negative_amount", "negative cents"))
+    }
+    .Ok(shape.migrate.Converted.exact(VaultV3 {
+        id: v1.id.clone(),
+        label: v1.label.clone(),
+        cents: v1.cents.to_u64(),
+    }))
+}
+
+priv fn migrate_and_stage_from_payload(
+    mut store: TestRewriteStore,
+    source_rev: str,
+    output_id: str,
+    raw_payload: [u8],
+) -> (shape.migrate.StagedOutput, Vec<VaultV3>) fails { shape.migrate.Error } {
+    let route = vault_route()?
+    let opts = shape.migrate.Options.default()
+    let frames = shape.migrate.unpack_staged_frames(raw_payload, opts.limits)?
+    let inputs: Vec<shape.migrate.Input<Vec<u8>>> = []
+    for i in 0..frames.len() {
+        inputs.push(shape.migrate.Input.from_bytes(i, frames[i].clone()))
+    }
+    let converted_vals: Vec<VaultV3> = []
+    let out_frames: Vec<Vec<u8>> = []
+    let binding = shape.migrate.Binding.from_route(route, source_rev, output_id)
+    let _sum = shape.migrate.stage(
+        binding,
+        inputs.view_of(),
+        .None,
+        opts,
+        { _ => false },
+        { raw => shape.migrate.decode_wire_source<VaultV1>(raw.view_of(), "vault.record", 1, opts.limits) },
+        { mut _ => .Ok(()) },
+        { s => convert_vault_v1(s) },
+        { batch, _cp => {
+            for rec in batch {
+                let enc = match try shape.encode(rec.value) {
+                    .Ok(b) => b,
+                    .Err(we) => return .Err(shape.migrate.Error.from_wire_error(we, opts.limits)),
+                }
+                out_frames.push(move enc)
+                converted_vals.push(rec.value.clone())
+            }
+            .Ok(())
+        } },
+    )?
+    let packed = shape.migrate.pack_staged_frames(out_frames.view_of(), opts.limits)?
+    let staged = shape.migrate.stage_output(
+        mut store,
+        binding,
+        source_rev,
+        packed.view_of(),
+        converted_vals.len(),
+    )?
+    (staged, converted_vals)
+}
+
+priv fn verify_vault_staged(
+    store: TestRewriteStore,
+    move staged: shape.migrate.StagedOutput,
+    expected: [VaultV3],
+) -> shape.migrate.StagedOutput fails { shape.migrate.Error } {
+    let opts = shape.migrate.Options.default()
+    shape.migrate.verify_staged_output(
+        store,
+        move staged,
+        expected,
+        opts,
+        { raw => match try shape.decode<VaultV3>(raw) {
+            .Ok(v) => .Ok(v),
+            .Err(we) => .Err(shape.migrate.Error.from_wire_error(we, opts.limits)),
+        } },
+        { vals => {
+            // Domain invariant: IDs must be unique and non-empty.
+            let seen: Set<str> = Set.new()
+            for v in vals {
+                if !seen.insert(v.id.clone()) {
+                    return .Err(shape.migrate.Error.verification_failed("/id", "duplicate vault id"))
+                }
+            }
+            .Ok(())
+        } },
+    )?
+}
+
+// =========================================================================
+// F4 Tests: Physical rewrite, interruption before publish, lost ack recovery
+// =========================================================================
+
+test "F4: physical rewrite verifies without re-transforming, refuses unverified or corrupt staged output" {
+    let store = TestRewriteStore.new("R")
+    let r1_payload = pack_v1_records([
+        VaultV1 { id: "a1", label: "  alpha  ", cents: 100 },
+        VaultV1 { id: "a2", label: "  beta  ", cents: 250 },
+    ])?
+    store.seed_published("R1", "out-r1", r1_payload.view_of())
+
+    let (staged, expected) = migrate_and_stage_from_payload(mut store, "R1", "out-mig-1", r1_payload.view_of())?
+    assert expected[0].label == "alpha!v3"
+    assert expected[1].label == "beta!v3"
+    assert staged.state == .Staged
+
+    // Refuses publishing an unverified staged output!
+    let unverified_pub = try shape.migrate.publish_staged(mut store, mut staged)
+    assert unverified_pub is .Err(.VerificationFailed { .. })
+    assert store.active_rev == .Some("R1")
+
+    // Corrupt reopen fails verification and leaves R1 untouched.
+    store.corrupt_next_reopen = true
+    let bad_verify = try verify_vault_staged(store, staged.clone(), expected.view_of())
+    assert bad_verify is .Err(.VerificationFailed { .. })
+    assert store.active_rev == .Some("R1")
+    store.corrupt_next_reopen = false
+
+    // Clean verify succeeds without re-running mark_migrated_once (labels stay "alpha!v3", not "alpha!v3!v3").
+    let verified = verify_vault_staged(store, move staged, expected.view_of())?
+    assert verified.state == .Verified
+
+    let outcome = shape.migrate.publish_staged(mut store, mut verified)?
+    assert outcome.new_revision == "R2"
+    assert !outcome.resolved_via_inspect
+    assert verified.state == .Published
+    assert store.active_rev == .Some("R2")
+    assert store.active_output_id == .Some("out-mig-1")
+}
+
+test "F4: interruption before publication keeps original R1 recoverable and unpublished output invisible" {
+    let store = TestRewriteStore.new("R")
+    let orig_records: Vec<VaultV1> = [
+        VaultV1 { id: "k1", label: "orig-one", cents: 500 },
+        VaultV1 { id: "k2", label: "orig-two", cents: 900 },
+    ]
+    let r1_payload = pack_v1_records(orig_records.view_of())?
+    store.seed_published("R1", "out-r1", r1_payload.view_of())
+
+    let (staged, expected) = migrate_and_stage_from_payload(mut store, "R1", "out-interrupted", r1_payload.view_of())?
+    let verified = verify_vault_staged(store, move staged, expected.view_of())?
+    assert verified.state == .Verified
+
+    // Simulate process crash / interruption BEFORE publish_staged runs!
+    assert store.active_rev == .Some("R1")
+    assert store.active_output_id == .Some("out-r1")
+    assert store.publish_attempts == 0
+
+    // Original R1 is 100% recoverable and unpublished output is invisible to active readers.
+    let .Some(active_bytes) = store.read_active_payload() else { assert false; return }
+    assert active_bytes == r1_payload
+    let active_frames = shape.migrate.unpack_staged_frames(active_bytes.view_of(), shape.migrate.Limits.default())?
+    assert active_frames.len() == 2
+    assert shape.decode<VaultV1>(active_frames[0])? == orig_records[0]
+    assert shape.decode<VaultV1>(active_frames[1])? == orig_records[1]
+
+    // Cleanup discards the unpublished artifact without touching R1.
+    shape.migrate.abort_staged(mut store, mut verified)
+    assert verified.state == .Aborted
+    assert !store.staged_blobs.contains("out-interrupted")
+    assert store.active_rev == .Some("R1")
+}
+
+test "F4: lost acknowledgement after publication resolves via inspect_published without blind retry" {
+    let store = TestRewriteStore.new("R")
+    let r1_payload = pack_v1_records([
+        VaultV1 { id: "l1", label: "ledger", cents: 1000 },
+    ])?
+    store.seed_published("R1", "out-r1", r1_payload.view_of())
+
+    let (staged, expected) = migrate_and_stage_from_payload(mut store, "R1", "out-lost-ack", r1_payload.view_of())?
+    let verified = verify_vault_staged(store, move staged, expected.view_of())?
+
+    // Inject lost acknowledgement AFTER atomic commit succeeds!
+    store.lose_next_ack = true
+    let first_attempt = try shape.migrate.publish_staged(mut store, mut verified)
+    assert first_attempt is .Err(.PublishFailed { output_id: "out-lost-ack", .. })
+    assert verified.state == .PublishUncertain
+    assert store.publish_attempts == 1
+    // Commit actually landed on the store even though caller lost the reply.
+    assert store.active_rev == .Some("R2")
+    assert store.active_output_id == .Some("out-lost-ack")
+
+    // A generic cleanup path must leave an uncertain publication recoverable.
+    shape.migrate.abort_staged(mut store, mut verified)
+    assert verified.state == .PublishUncertain
+    assert store.discards == 0
+
+    // A partial inspection must not report success with an invented revision.
+    store.active_rev = .None
+    assert (try shape.migrate.publish_staged(mut store, mut verified)) is .Err(.PublishFailed { .. })
+    assert verified.state == .PublishUncertain
+    assert verified.published_rev.is_none()
+    assert store.publish_attempts == 1
+    store.active_rev = .Some("R2")
+
+    // Retry inspects published state FIRST and resolves without invoking publish_if_current again!
+    let retry_outcome = shape.migrate.publish_staged(mut store, mut verified)?
+    assert retry_outcome.resolved_via_inspect
+    assert retry_outcome.new_revision == "R2"
+    shape.migrate.abort_staged(mut store, mut verified)
+    assert store.discards == 0
+    assert verified.state == .Published
+    assert store.publish_attempts == 1
+    assert store.active_rev == .Some("R2")
+}
+
+test "F4: transient publish failure BEFORE commit inspects published state and safely retries CAS" {
+    let store = TestRewriteStore.new("R")
+    let r1_payload = pack_v1_records([
+        VaultV1 { id: "t1", label: "transient", cents: 42 },
+    ])?
+    store.seed_published("R1", "out-r1", r1_payload.view_of())
+
+    let (staged, expected) = migrate_and_stage_from_payload(mut store, "R1", "out-transient", r1_payload.view_of())?
+    let verified = verify_vault_staged(store, move staged, expected.view_of())?
+
+    // Inject failure BEFORE commit lands.
+    store.fail_before_commit = true
+    let first_attempt = try shape.migrate.publish_staged(mut store, mut verified)
+    assert first_attempt is .Err(.PublishFailed { output_id: "out-transient", .. })
+    assert verified.state == .PublishUncertain
+    assert store.active_rev == .Some("R1")
+    assert store.active_output_id == .Some("out-r1")
+
+    // Retry inspects published state (still "out-r1" != "out-transient"), so safely retries CAS and commits R2!
+    let retry_outcome = shape.migrate.publish_staged(mut store, mut verified)?
+    assert !retry_outcome.resolved_via_inspect
+    assert retry_outcome.new_revision == "R2"
+    assert verified.state == .Published
+    assert store.publish_attempts == 2
+    assert store.active_rev == .Some("R2")
+    assert store.active_output_id == .Some("out-transient")
+}
+
+// =========================================================================
+// F5 Tests: Competing writer race (single object & multi-file manifest)
+// =========================================================================
+
+test "F5: competing writer commits R2 while publisher paused after verify -> SourceChanged, R2 intact, fresh run succeeds" {
+    let store = TestRewriteStore.new("R")
+    let r1_payload = pack_v1_records([
+        VaultV1 { id: "u1", label: "first", cents: 10 },
+        VaultV1 { id: "u2", label: "second", cents: 20 },
+    ])?
+    store.seed_published("R1", "out-r1", r1_payload.view_of())
+
+    // Migrator stages and verifies against R1, then PAUSES before publish.
+    let (staged_r1, expected_r1) = migrate_and_stage_from_payload(mut store, "R1", "out-mig-r1", r1_payload.view_of())?
+    let verified_r1 = verify_vault_staged(store, move staged_r1, expected_r1.view_of())?
+    assert verified_r1.state == .Verified
+
+    // Competing writer commits R2 with newer data while migrator is paused!
+    let r2_payload = pack_v1_records([
+        VaultV1 { id: "u1", label: "first", cents: 10 },
+        VaultV1 { id: "u2", label: "second-updated", cents: 25 },
+        VaultV1 { id: "u3", label: "third-new", cents: 30 },
+    ])?
+    store.commit_external_writer("R2", "out-competing-r2", r2_payload.view_of())
+
+    // Release paused publisher -> MUST fail with SourceChanged, keep R2 unchanged, discard stale output!
+    let conflict = try shape.migrate.publish_staged(mut store, mut verified_r1)
+    assert conflict is .Err(.SourceChanged { expected_rev: "R1", actual_rev: "R2", .. })
+    assert verified_r1.state == .Aborted
+    assert !store.staged_blobs.contains("out-mig-r1")
+    assert store.active_rev == .Some("R2")
+    assert store.active_output_id == .Some("out-competing-r2")
+    assert store.read_active_payload() == .Some(r2_payload.clone())
+
+    // Fresh run replanned against R2 succeeds and publishes R3 with all 3 migrated records!
+    let (staged_r2, expected_r2) = migrate_and_stage_from_payload(mut store, "R2", "out-mig-r2", r2_payload.view_of())?
+    let verified_r2 = verify_vault_staged(store, move staged_r2, expected_r2.view_of())?
+    let fresh_outcome = shape.migrate.publish_staged(mut store, mut verified_r2)?
+    assert fresh_outcome.new_revision == "R3"
+    assert !fresh_outcome.resolved_via_inspect
+    assert store.active_rev == .Some("R3")
+    assert store.active_output_id == .Some("out-mig-r2")
+
+    let .Some(r3_bytes) = store.read_active_payload() else { assert false; return }
+    let r3_frames = shape.migrate.unpack_staged_frames(r3_bytes.view_of(), shape.migrate.Limits.default())?
+    assert r3_frames.len() == 3
+    assert shape.decode<VaultV3>(r3_frames[2])? == VaultV3 {
+        id: "u3",
+        label: "third-new!v3",
+        cents: 30,
+    }
+}
+
+priv fn stage_migrated_manifest(
+    mut store: TestRewriteStore,
+    source_manifest: shape.migrate.FileSetManifest,
+    output_id: str,
+    target_prefix: str,
+) -> (shape.migrate.StagedOutput, shape.migrate.FileSetManifest) fails { shape.migrate.Error, shape.WireError } {
+    let route = vault_route()?
+    let opts = shape.migrate.Options.default()
+    let new_entries: Vec<shape.migrate.ManifestEntry> = []
+    for entry in source_manifest.entries {
+        let .Some(raw_file) = store.physical_files.lookup(entry.path) else {
+            fail shape.migrate.Error.verification_failed(entry.path, "missing source manifest file")
+        }
+        let frames = shape.migrate.unpack_staged_frames(raw_file.view_of(), opts.limits)?
+        let out_frames: Vec<Vec<u8>> = []
+        for frame in frames {
+            let v3 = shape.migrate.convert_one(
+                route,
+                frame,
+                opts,
+                { b => shape.migrate.decode_wire_source<VaultV1>(b.view_of(), "vault.record", 1, opts.limits) },
+                { mut _ => .Ok(()) },
+                { s => convert_vault_v1(s) },
+            )?
+            out_frames.push(shape.encode(v3.value)?)
+        }
+        let migrated_file = shape.migrate.pack_staged_frames(out_frames.view_of(), opts.limits)?
+        let new_path = "$target_prefix/${entry.path}"
+        let digest = shape.migrate.digest(migrated_file.view_of())
+        let byte_len = migrated_file.len()
+        store.physical_files.insert(new_path.clone(), migrated_file)
+        new_entries.push(shape.migrate.ManifestEntry {
+            path: new_path,
+            digest,
+            byte_len,
+            record_count: out_frames.len(),
+        })
+    }
+    // Preserve all source object metadata explicitly in the target manifest!
+    let new_manifest = shape.migrate.FileSetManifest {
+        manifest_id: "manifest-$output_id",
+        model_name: source_manifest.model_name.clone(),
+        schema_version: 3,
+        revision: source_manifest.revision.clone(),
+        output_id: output_id.clone(),
+        entries: new_entries,
+        metadata: source_manifest.metadata.clone(),
+    }
+    let manifest_bytes = new_manifest.encode_bytes()
+    let binding = shape.migrate.Binding.from_route(route, source_manifest.revision, output_id)
+    let staged = shape.migrate.stage_output(
+        mut store,
+        binding,
+        source_manifest.revision,
+        manifest_bytes.view_of(),
+        new_manifest.total_records(),
+    )?
+    (staged, new_manifest)
+}
+
+test "F5: multi-file FileSetManifest competing writer conflict M1 vs M2, metadata preserved, fresh run succeeds" {
+    let store = TestRewriteStore.new("M")
+
+    // Seed 3 physical files for manifest M1 + object metadata
+    let f0 = pack_v1_records([VaultV1 { id: "p0-1", label: "a", cents: 10 }])?
+    let f1 = pack_v1_records([VaultV1 { id: "p1-1", label: "b", cents: 20 }])?
+    let f2 = pack_v1_records([VaultV1 { id: "p2-1", label: "c", cents: 30 }])?
+    store.physical_files.insert("part-0.bin", f0.clone())
+    store.physical_files.insert("part-1.bin", f1.clone())
+    store.physical_files.insert("part-2.bin", f2.clone())
+
+    let meta_m1: Map<str, str> = Map.new()
+    meta_m1.insert("tenant", "acme")
+    meta_m1.insert("storage_class", "standard")
+
+    let m1 = shape.migrate.FileSetManifest {
+        manifest_id: "mf-m1",
+        model_name: "vault.record",
+        schema_version: 1,
+        revision: "M1",
+        output_id: "out-m1",
+        entries: [
+            shape.migrate.ManifestEntry { path: "part-0.bin", digest: shape.migrate.digest(f0.view_of()), byte_len: f0.len(), record_count: 1 },
+            shape.migrate.ManifestEntry { path: "part-1.bin", digest: shape.migrate.digest(f1.view_of()), byte_len: f1.len(), record_count: 1 },
+            shape.migrate.ManifestEntry { path: "part-2.bin", digest: shape.migrate.digest(f2.view_of()), byte_len: f2.len(), record_count: 1 },
+        ],
+        metadata: meta_m1,
+    }
+    store.seed_published("M1", "out-m1", m1.encode_bytes().view_of())
+
+    // Migrator stages 3 migrated files + manifest against M1, verifies ALL 3 files, then PAUSES!
+    let (staged_m1, expected_mf1) = stage_migrated_manifest(mut store, m1, "out-mig-m1", "v3-m1")?
+    let verified_m1 = shape.migrate.verify_staged_manifest(
+        store,
+        move staged_m1,
+        expected_mf1,
+        { entry => {
+            let .Some(bytes) = store.physical_files.lookup(entry.path) else {
+                return .Err(shape.migrate.Error.verification_failed(entry.path, "missing staged file"))
+            }
+            if shape.migrate.digest(bytes.view_of()) != entry.digest {
+                return .Err(shape.migrate.Error.verification_failed(entry.path, "file digest mismatch"))
+            }
+            .Ok(())
+        } },
+    )?
+    assert verified_m1.state == .Verified
+
+    // Competing writer adds a 4th file and commits manifest M2 with updated metadata!
+    let f3 = pack_v1_records([VaultV1 { id: "p3-1", label: "d", cents: 40 }])?
+    store.physical_files.insert("part-3.bin", f3.clone())
+    let meta_m2: Map<str, str> = Map.new()
+    meta_m2.insert("tenant", "acme")
+    meta_m2.insert("storage_class", "hot")
+    let m2 = shape.migrate.FileSetManifest {
+        manifest_id: "mf-m2",
+        model_name: "vault.record",
+        schema_version: 1,
+        revision: "M2",
+        output_id: "out-m2",
+        entries: [
+            shape.migrate.ManifestEntry { path: "part-0.bin", digest: shape.migrate.digest(f0.view_of()), byte_len: f0.len(), record_count: 1 },
+            shape.migrate.ManifestEntry { path: "part-1.bin", digest: shape.migrate.digest(f1.view_of()), byte_len: f1.len(), record_count: 1 },
+            shape.migrate.ManifestEntry { path: "part-2.bin", digest: shape.migrate.digest(f2.view_of()), byte_len: f2.len(), record_count: 1 },
+            shape.migrate.ManifestEntry { path: "part-3.bin", digest: shape.migrate.digest(f3.view_of()), byte_len: f3.len(), record_count: 1 },
+        ],
+        metadata: meta_m2,
+    }
+    let m2_bytes = m2.encode_bytes()
+    store.commit_external_writer("M2", "out-m2", m2_bytes.view_of())
+
+    // Release paused publisher -> SourceChanged! M2 and its 4 files stay untouched!
+    let conflict = try shape.migrate.publish_staged(mut store, mut verified_m1)
+    assert conflict is .Err(.SourceChanged { expected_rev: "M1", actual_rev: "M2", .. })
+    assert verified_m1.state == .Aborted
+    assert store.active_rev == .Some("M2")
+    assert store.active_output_id == .Some("out-m2")
+    assert store.read_active_payload() == .Some(m2_bytes)
+
+    // Fresh run against M2 migrates all 4 files, preserves metadata, verifies all 4, and publishes M3!
+    let (staged_m2, expected_mf2) = stage_migrated_manifest(mut store, m2, "out-mig-m2", "v3-m2")?
+    let verified_m2 = shape.migrate.verify_staged_manifest(
+        store,
+        move staged_m2,
+        expected_mf2.clone(),
+        { entry => {
+            let .Some(bytes) = store.physical_files.lookup(entry.path) else {
+                return .Err(shape.migrate.Error.verification_failed(entry.path, "missing staged file"))
+            }
+            if shape.migrate.digest(bytes.view_of()) != entry.digest {
+                return .Err(shape.migrate.Error.verification_failed(entry.path, "file digest mismatch"))
+            }
+            .Ok(())
+        } },
+    )?
+    let pub_m3 = shape.migrate.publish_staged(mut store, mut verified_m2)?
+    assert pub_m3.new_revision == "M3"
+    assert store.active_rev == .Some("M3")
+
+    // Reopen active manifest M3 and verify all 4 files & preserved metadata ("hot")!
+    let .Some(active_mf_bytes) = store.read_active_payload() else { assert false; return }
+    let active_mf = shape.migrate.FileSetManifest.decode_bytes(active_mf_bytes.view_of())?
+    assert active_mf.entries.len() == 4
+    assert active_mf.total_records() == 4
+    assert active_mf.metadata.get("tenant")? == "acme"
+    assert active_mf.metadata.get("storage_class")? == "hot"
+}
+
+test "staged frames enforce count and cumulative payload budgets in both directions" {
+    let records: Vec<Vec<u8>> = [[1, 2], [3, 4]]
+    let exact = shape.migrate.Limits { max_batch_records: 2, max_batch_bytes: 4 }
+    let bytes = shape.migrate.pack_staged_frames(records, exact)?
+    assert shape.migrate.unpack_staged_frames(bytes, exact)? == records
+    for limit in [
+        shape.migrate.Limits { max_batch_records: 1 },
+        shape.migrate.Limits { max_batch_bytes: 3 },
+    ] {
+        assert (try shape.migrate.pack_staged_frames(records, limit)) is .Err(.LimitExceeded { .. })
+        assert (try shape.migrate.unpack_staged_frames(bytes, limit)) is .Err(.LimitExceeded { .. })
+    }
+}
+
+test "manifest verification checks model, output ID and target version before inspecting files" {
+    let store = TestRewriteStore.new("R")
+    let binding = shape.migrate.Binding.from_route(vault_route()?, "R1", "target")
+    for (family, id, version) in [
+        ("other", "target", 3u32),
+        ("vault.record", "different", 3u32),
+        ("vault.record", "target", 2u32),
+    ] {
+        let manifest = shape.migrate.FileSetManifest {
+            manifest_id: "manifest-1",
+            model_name: family.clone(),
+            schema_version: version,
+            revision: "R1",
+            output_id: id.clone(),
+            entries: [],
+        }
+        let staged = shape.migrate.stage_output(mut store, binding, "R1", manifest.encode_bytes(), 0)?
+        assert staged.content_digest == manifest.digest()
+        let result = try shape.migrate.verify_staged_manifest(store, move staged, manifest, { _ => .Ok(()) })
+        assert result is .Err(.VerificationFailed { .. })
+        assert store.publish_attempts == 0
+    }
+}
+
+test "manifest decoding refuses an overflowing record count across files" {
+    let manifest = shape.migrate.FileSetManifest {
+        manifest_id: "manifest-1",
+        model_name: "vault.record",
+        schema_version: 3,
+        revision: "R2",
+        output_id: "out-r2",
+        entries: [
+            shape.migrate.ManifestEntry { path: "a", digest: "a", byte_len: 1, record_count: std.u64.MAX - 1 },
+            shape.migrate.ManifestEntry { path: "b", digest: "b", byte_len: 1, record_count: 1 },
+        ],
+    }
+    let valid = shape.migrate.FileSetManifest.decode_bytes(manifest.encode_bytes())?
+    assert valid.total_records() == std.u64.MAX
+    manifest.entries[1].record_count = 2
+    let bad = try shape.migrate.FileSetManifest.decode_bytes(manifest.encode_bytes())
+    assert bad is .Err(.VerificationFailed { .. })
+    assert manifest.total_records() == std.u64.MAX
+}

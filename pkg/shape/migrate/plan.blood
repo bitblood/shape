@@ -1,0 +1,587 @@
+namespace shape.migrate
+
+// --- Migration plan graph validation & route resolution (Stage F1) ---
+
+/// One declared upgrade or downgrade edge between two schema versions of the same model family.
+@derive(Eq, Show)
+pub struct Step {
+    pub from_version: u32
+    pub to_version: u32
+    pub name: str
+    pub revision: u32 = 1
+    pub lossy: bool = false
+    pub loss_note: Option<str> = .None
+    pub is_downgrade: bool = false
+}
+
+/// Resolved, validated sequence of migration steps between `from_version` and `to_version`.
+@derive(Eq, Show)
+pub struct Route {
+    pub model_name: str
+    pub from_version: u32
+    pub to_version: u32
+    pub direction: Direction
+    pub steps: Vec<Step>
+    pub is_lossy: bool
+    pub loss_notes: Vec<str>
+    pub route_id: str
+    pub converter_revision: str
+}
+
+/// Explicit, local migration graph for a single model family.
+/// Upgrade steps and downgrade steps are maintained in separate graphs so downgrades
+/// are never invented from upgrade paths.
+pub struct Plan {
+    pub model_name: str
+    priv known_versions: Vec<u32> = []
+    priv upgrade_steps: Vec<Step> = []
+    priv downgrade_steps: Vec<Step> = []
+    priv mismatched_family: Option<str> = .None
+}
+
+// --- Route helpers ---
+
+/// Return the number of conversion hops in `r`.
+pub fn Route.step_count(r: Route) -> u64 {
+    r.steps.len()
+}
+
+/// Verify that `model_name` belongs to the same model family as `r`.
+pub fn Route.check_family(r: Route, model_name: str) fails { Error } {
+    if model_name != r.model_name {
+        fail Error.wrong_family(
+            r.model_name,
+            model_name,
+            "model family mismatch: expected '${r.model_name}', got '$model_name'",
+        )
+    }
+}
+
+/// Enforce `policy` on `r` before processing any record.
+/// Under `LossPolicy.Strict`, any lossy route is rejected before execution begins.
+pub fn Route.check_policy(r: Route, policy: LossPolicy) fails { Error } {
+    check_route_policy(r.model_name, r.from_version, r.to_version, r.is_lossy, policy)?
+}
+
+priv fn check_route_policy(
+    model_name: str,
+    from_version: u32,
+    to_version: u32,
+    is_lossy: bool,
+    policy: LossPolicy,
+) fails { Error } {
+    if policy == .Strict && is_lossy {
+        if from_version > to_version {
+            fail Error.unsupported_downgrade(
+                model_name,
+                from_version,
+                to_version,
+                "lossy downgrade from v${from_version} to v${to_version} rejected under Strict policy",
+            )
+        }
+        fail Error.conversion_failed(
+            "",
+            "lossy_route",
+            "lossy upgrade route from v${from_version} to v${to_version} rejected under Strict policy",
+        )
+    }
+}
+
+// --- Plan construction ---
+
+/// Create an empty migration plan for `model_name`.
+pub fn Plan.new(model_name: str) -> Plan {
+    Plan { model_name: model_name.clone() }
+}
+
+priv fn add_known_version(mut versions: Vec<u32>, ver: u32) {
+    if ver > 0 && !versions.contains(ver) {
+        versions.push(ver)
+    }
+}
+
+/// Explicitly declare `ver` as a known version of this model family.
+pub fn Plan.version(move p: Plan, ver: u32) -> Plan {
+    add_known_version(mut p.known_versions, ver)
+    p
+}
+
+/// Register a durable `shape.compat.Snapshot` with `p`, recording its version and checking model family on validation.
+pub fn Plan.snapshot(move p: Plan, snap: shape.compat.Snapshot) -> Plan {
+    if snap.model_name != p.model_name && p.mismatched_family.is_none() {
+        p.mismatched_family = .Some(snap.model_name.clone())
+    }
+    add_known_version(mut p.known_versions, snap.model_version)
+    p
+}
+
+priv fn push_upgrade_step(
+    move p: Plan,
+    from: u32,
+    to: u32,
+    name: str,
+    revision: u32,
+    lossy: bool,
+    loss_note: Option<str>,
+) -> Plan {
+    add_known_version(mut p.known_versions, from)
+    add_known_version(mut p.known_versions, to)
+    p.upgrade_steps.push(Step {
+        from_version: from,
+        to_version: to,
+        name: name.clone(),
+        revision,
+        lossy,
+        loss_note: loss_note.clone(),
+        is_downgrade: false,
+    })
+    p
+}
+
+/// Register a lossless upgrade step `from -> to` with name `name` at converter revision 1.
+pub fn Plan.step(move p: Plan, from: u32, to: u32, name: str) -> Plan {
+    push_upgrade_step(move p, from, to, name, 1, false, .None)
+}
+
+/// Register a lossless upgrade step `from -> to` with name `name` and custom converter `revision`.
+pub fn Plan.step_rev(move p: Plan, from: u32, to: u32, name: str, revision: u32) -> Plan {
+    push_upgrade_step(move p, from, to, name, revision, false, .None)
+}
+
+/// Register a lossy upgrade step `from -> to` with name `name` and documented `loss_note`.
+pub fn Plan.lossy_step(move p: Plan, from: u32, to: u32, name: str, loss_note: str) -> Plan {
+    p.lossy_step_rev(from, to, name, 1, loss_note)
+}
+
+/// Register a lossy upgrade step `from -> to` with custom converter `revision` and documented `loss_note`.
+pub fn Plan.lossy_step_rev(
+    move p: Plan,
+    from: u32,
+    to: u32,
+    name: str,
+    revision: u32,
+    loss_note: str,
+) -> Plan {
+    let note = if loss_note.is_empty() {
+        "documented lossy step '$name'"
+    } else {
+        loss_note.clone()
+    }
+    push_upgrade_step(move p, from, to, name, revision, true, .Some(note))
+}
+
+/// Register an explicit downgrade step `from -> to` with a required loss description.
+/// Downgrades live in a separate graph and are never traversed during upgrades.
+pub fn Plan.downgrade(
+    move p: Plan,
+    from: u32,
+    to: u32,
+    name: str,
+    loss_note: str,
+) -> Plan {
+    p.downgrade_rev(from, to, name, 1, loss_note)
+}
+
+/// Register an explicit downgrade step with a custom converter `revision` and `loss_note`.
+pub fn Plan.downgrade_rev(
+    move p: Plan,
+    from: u32,
+    to: u32,
+    name: str,
+    revision: u32,
+    loss_note: str,
+) -> Plan {
+    add_known_version(mut p.known_versions, from)
+    add_known_version(mut p.known_versions, to)
+    let is_lossy = !loss_note.is_empty()
+    let note: Option<str> = if is_lossy { .Some(loss_note.clone()) } else { .None }
+    p.downgrade_steps.push(Step {
+        from_version: from,
+        to_version: to,
+        name: name.clone(),
+        revision,
+        lossy: is_lossy,
+        loss_note: note,
+        is_downgrade: true,
+    })
+    p
+}
+
+// --- Graph validation helpers ---
+
+priv fn check_duplicate_edges(model: str, steps: [Step]) fails { Error } {
+    for i in 0..steps.len() {
+        let a = steps[i]
+        if a.from_version == 0 || a.to_version == 0 {
+            let bad = if a.from_version == 0 { 0 } else { a.to_version }
+            fail Error.unknown_version(model, bad, "migration step version must be >= 1")
+        }
+        for j in (i + 1)..steps.len() {
+            let b = steps[j]
+            if a.from_version == b.from_version && a.to_version == b.to_version {
+                fail Error.duplicate_edge(
+                    model,
+                    a.from_version,
+                    a.to_version,
+                    "duplicate migration edge v${a.from_version} -> v${a.to_version} ('${a.name}' vs '${b.name}')",
+                )
+            }
+        }
+    }
+}
+
+// 3-color DFS cycle check: 0 = unvisited, 1 = visiting (on stack), 2 = finished.
+priv fn dfs_check_cycle(
+    model: str,
+    node: u32,
+    steps: [Step],
+    mut state: Map<u32, u8>,
+) fails { Error } {
+    state.insert(node, 1)
+    for step in steps {
+        if step.from_version != node { continue }
+        let next = step.to_version
+        let next_state = state.lookup(next) ?? 0
+        if next_state == 1 {
+            fail Error.cycle_detected(
+                model,
+                next,
+                "cyclic migration route detected involving v$next",
+            )
+        }
+        if next_state == 0 {
+            dfs_check_cycle(model, next, steps, mut state)?
+        }
+    }
+    state.insert(node, 2)
+}
+
+priv fn check_no_cycles(model: str, steps: [Step]) fails { Error } {
+    let state: Map<u32, u8> = Map.new()
+    for step in steps {
+        if (state.lookup(step.from_version) ?? 0) == 0 {
+            dfs_check_cycle(model, step.from_version, steps, mut state)?
+        }
+    }
+}
+
+priv fn check_edge_directions(model: str, steps: [Step], is_downgrade: bool) fails { Error } {
+    for step in steps {
+        if step.from_version == step.to_version {
+            fail Error.cycle_detected(
+                model,
+                step.from_version,
+                "self-loop migration edge on v${step.from_version}",
+            )
+        }
+        if !is_downgrade && step.from_version > step.to_version {
+            fail Error.unsupported_downgrade(
+                model,
+                step.from_version,
+                step.to_version,
+                "upgrade step '${step.name}' decreases version; register downgrades with downgrade()",
+            )
+        }
+        if is_downgrade && step.from_version < step.to_version {
+            fail Error.unsupported_downgrade(
+                model,
+                step.from_version,
+                step.to_version,
+                "downgrade step '${step.name}' increases version; register upgrades with step()",
+            )
+        }
+    }
+}
+
+/// Validate the plan graph before resolving any route or processing any record.
+/// Rejects wrong-family snapshots, zero versions, duplicate edges, cycles, and inverted directions.
+pub fn Plan.validate(p: Plan) fails { Error } {
+    if p.mismatched_family is .Some(actual) {
+        fail Error.wrong_family(
+            p.model_name,
+            actual,
+            "snapshot family '$actual' does not match plan family '${p.model_name}'",
+        )
+    }
+    check_duplicate_edges(p.model_name, p.upgrade_steps.view_of())?
+    check_duplicate_edges(p.model_name, p.downgrade_steps.view_of())?
+    check_no_cycles(p.model_name, p.upgrade_steps.view_of())?
+    check_no_cycles(p.model_name, p.downgrade_steps.view_of())?
+    check_edge_directions(p.model_name, p.upgrade_steps.view_of(), false)?
+    check_edge_directions(p.model_name, p.downgrade_steps.view_of(), true)?
+}
+
+// --- Route selection ---
+
+@derive(Copy)
+priv struct RouteChoice {
+    pub edge: u64
+    pub length: u64
+    pub ambiguous: bool
+}
+
+// Validation guarantees strictly increasing upgrade edges and strictly decreasing
+// downgrade edges. Work backwards from the destination in version order, retaining
+// the best suffix and whether it is unique, without enumerating every possible path.
+priv fn select_route_path(
+    plan: Plan,
+    from: u32,
+    to: u32,
+    steps: [Step],
+    preference: Option<RoutePreference>,
+) -> Vec<Step> fails { Error } {
+    let versions = plan.known_versions.clone()
+    versions.sort()
+    let choices: Map<u32, RouteChoice> = Map.new()
+    choices.insert(to, RouteChoice { edge: 0, length: 0, ambiguous: false })
+    let longest = preference == .Some(.PreferStepwise)
+    for i in 0..versions.len() {
+        let version = if from < to { versions[versions.len() - 1 - i] } else { versions[i] }
+        if version == to { continue }
+        for j in 0..steps.len() {
+            let edge = steps[j]
+            if edge.from_version != version { continue }
+            let .Some(suffix) = choices.lookup(edge.to_version) else { continue }
+            let length = suffix.length + 1
+            if choices.lookup(version) is .Some(best) {
+                if preference.is_none() || length == best.length {
+                    choices.insert(version, RouteChoice { ambiguous: true, ..best })
+                    continue
+                }
+                // A direct edge is always the unique shortest route.
+                if (length > best.length) != longest { continue }
+            }
+            choices.insert(version, RouteChoice { edge: j, length, ambiguous: suffix.ambiguous })
+        }
+    }
+    let chosen: Vec<Step> = []
+    let current = from
+    while current != to {
+        let .Some(best) = choices.lookup(current) else { return [] }
+        if best.ambiguous {
+            let detail = if preference.is_none() { "pass a RoutePreference" } else { "preferred routes tie" }
+            fail Error.ambiguous_route(
+                plan.model_name,
+                from,
+                to,
+                "ambiguous migration from v$from to v$to: $detail",
+            )
+        }
+        let edge = steps[best.edge]
+        chosen.push(edge.clone())
+        current = edge.to_version
+    }
+    chosen
+}
+
+priv fn format_route_id(model: str, from: u32, to: u32, steps: [Step]) -> str {
+    if steps.is_empty() {
+        return bound_str("$model:v$from->v$to:identity", DEFAULT_MESSAGE_BYTES)
+    }
+    let parts: Vec<str> = []
+    for s in steps {
+        parts.push("v${s.from_version}->v${s.to_version}(${s.name}@r${s.revision})")
+    }
+    let raw = "$model:${std.text.join(parts, ";")}"
+    if raw.len() <= DEFAULT_MESSAGE_BYTES {
+        return raw
+    }
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str(raw).view_of())
+    "$model:blake3:${std.enc.hex_32(h.finish())}"
+}
+
+priv fn format_converter_revision(steps: [Step]) -> str {
+    if steps.is_empty() {
+        return "identity@r0"
+    }
+    let parts: Vec<str> = []
+    for s in steps {
+        parts.push("${s.name}@r${s.revision}")
+    }
+    bound_str(std.text.join(parts, ";"), DEFAULT_MESSAGE_BYTES)
+}
+
+priv fn build_route(
+    model: str,
+    from: u32,
+    to: u32,
+    direction: Direction,
+    move steps: Vec<Step>,
+) -> Route {
+    let is_lossy = false
+    let loss_notes: Vec<str> = []
+    for s in steps {
+        if s.lossy {
+            is_lossy = true
+        }
+        if s.loss_note is .Some(note) {
+            is_lossy = true
+            loss_notes.push(note.clone())
+        }
+    }
+    let route_id = format_route_id(model, from, to, steps.view_of())
+    let converter_revision = format_converter_revision(steps.view_of())
+    Route {
+        model_name: model.clone(),
+        from_version: from,
+        to_version: to,
+        direction,
+        steps,
+        is_lossy,
+        loss_notes,
+        route_id,
+        converter_revision,
+    }
+}
+
+// --- Public resolution entry points ---
+
+/// Resolve a unique route from `from` to `to` under default limits.
+/// Fails with `AmbiguousRoute` if multiple routes exist without an explicit `RoutePreference`.
+pub fn Plan.resolve(p: Plan, from: u32, to: u32) -> Route fails { Error } {
+    p.resolve_checked(from, to, .None, .AllowDocumentedLoss, Limits.default())?
+}
+
+/// Resolve a route from `from` to `to` using an explicit `RoutePreference` under default limits.
+pub fn Plan.resolve_with(
+    p: Plan,
+    from: u32,
+    to: u32,
+    preference: RoutePreference,
+) -> Route fails { Error } {
+    p.resolve_checked(from, to, .Some(preference), .AllowDocumentedLoss, Limits.default())?
+}
+
+/// Resolve and policy-check a route from `from` to `to` under explicit preference, loss policy, and limits.
+pub fn Plan.resolve_checked(
+    p: Plan,
+    from: u32,
+    to: u32,
+    preference: Option<RoutePreference>,
+    policy: LossPolicy,
+    limits: Limits,
+) -> Route fails { Error } {
+    Limits.validate(limits)?
+    p.validate()?
+    if from == 0 || !p.known_versions.contains(from) {
+        fail Error.unknown_version(p.model_name, from, "unknown source version v$from for '${p.model_name}'")
+    }
+    if to == 0 || !p.known_versions.contains(to) {
+        fail Error.unknown_version(p.model_name, to, "unknown target version v$to for '${p.model_name}'")
+    }
+    if from == to {
+        return build_route(p.model_name, from, to, .Identity, [])
+    }
+    let is_downgrade = from > to
+    let graph = if is_downgrade { p.downgrade_steps.view_of() } else { p.upgrade_steps.view_of() }
+    let chosen = select_route_path(p, from, to, graph, preference)?
+    if chosen.is_empty() {
+        if is_downgrade {
+            fail Error.unsupported_downgrade(
+                p.model_name,
+                from,
+                to,
+                "no declared downgrade path from v$from to v$to for '${p.model_name}'",
+            )
+        }
+        fail Error.missing_step(
+            p.model_name,
+            from,
+            to,
+            "missing upgrade step(s) between v$from and v$to for '${p.model_name}'",
+        )
+    }
+    if chosen.len() > limits.max_steps.to_u64() {
+        fail Error.limit_exceeded(
+            "",
+            limits.max_steps.to_u64(),
+            chosen.len(),
+            "resolved migration route length (${chosen.len()}) exceeds max_steps (${limits.max_steps})",
+        )
+    }
+    let dir: Direction = if is_downgrade { .Downgrade } else { .Upgrade }
+    let route = build_route(p.model_name, from, to, dir, move chosen)
+    route.check_policy(policy)?
+    route
+}
+
+/// Resolve a route after verifying `source_model` belongs to `p.model_name`.
+pub fn Plan.resolve_for(
+    p: Plan,
+    source_model: str,
+    from: u32,
+    to: u32,
+) -> Route fails { Error } {
+    if source_model != p.model_name {
+        fail Error.wrong_family(
+            p.model_name,
+            source_model,
+            "source model family '$source_model' does not match plan '${p.model_name}'",
+        )
+    }
+    p.resolve(from, to)?
+}
+
+/// Resolve a route after verifying `source_model`, applying preference, loss policy, and limits.
+pub fn Plan.resolve_for_with(
+    p: Plan,
+    source_model: str,
+    from: u32,
+    to: u32,
+    preference: RoutePreference,
+    policy: LossPolicy,
+    limits: Limits,
+) -> Route fails { Error } {
+    if source_model != p.model_name {
+        fail Error.wrong_family(
+            p.model_name,
+            source_model,
+            "source model family '$source_model' does not match plan '${p.model_name}'",
+        )
+    }
+    p.resolve_checked(from, to, .Some(preference), policy, limits)?
+}
+
+/// Resolve a route between two durable `shape.compat.Snapshot`s, refusing family mismatches before traversal.
+pub fn Plan.resolve_snapshots(
+    p: Plan,
+    source: shape.compat.Snapshot,
+    target: shape.compat.Snapshot,
+    preference: Option<RoutePreference>,
+    policy: LossPolicy,
+    limits: Limits,
+) -> Route fails { Error } {
+    if source.model_name != p.model_name {
+        fail Error.wrong_family(
+            p.model_name,
+            source.model_name,
+            "source snapshot family '${source.model_name}' does not match plan '${p.model_name}'",
+        )
+    }
+    if target.model_name != p.model_name {
+        fail Error.wrong_family(
+            p.model_name,
+            target.model_name,
+            "target snapshot family '${target.model_name}' does not match plan '${p.model_name}'",
+        )
+    }
+    p.resolve_checked(source.model_version, target.model_version, preference, policy, limits)?
+}
+
+/// Resolve a route from a decoded Shape Wire v1 envelope header to `to`.
+pub fn Plan.resolve_wire_header(
+    p: Plan,
+    hdr: shape.WireHeader,
+    to: u32,
+    preference: Option<RoutePreference>,
+) -> Route fails { Error } {
+    if hdr.schema_name != p.model_name {
+        fail Error.wrong_family(
+            p.model_name,
+            hdr.schema_name,
+            "wire header schema '${hdr.schema_name}' does not match plan '${p.model_name}'",
+        )
+    }
+    p.resolve_checked(hdr.schema_version, to, preference, .AllowDocumentedLoss, Limits.default())?
+}

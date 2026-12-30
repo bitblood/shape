@@ -1,0 +1,11 @@
+namespace shape_migrate_error_tests
+
+test "validation errors keep stable codes when diagnostics are shortened at UTF-8 boundaries" {
+    let path = "/café"
+    let message = "café requires a longer label"
+    let error = shape.migrate.Error.validation_failed(path, .MinLen, message)
+    let short = error.bounded(shape.migrate.Limits { max_path_bytes: 5, max_message_bytes: 4 })
+    assert short is .ValidationFailed { path: "/caf", code: .MinLen, message: "caf" }
+    assert short.error_code() == "min_len"
+    assert error.path() == path && error.message() == message
+}
