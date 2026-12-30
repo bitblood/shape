@@ -1,0 +1,82 @@
+namespace shape
+
+// --- Stage D4 tests: format-specific rule checks (Krow root fields & independent code namespaces) ---
+
+priv fn krow_contract() -> FormatContract {
+    let c = FormatContract.new("krow.v1", .OddSkippableEvenRequired)
+    c.add_known_root_field(0)
+    c.add_known_root_field(2)
+    c.add_known_root_field(4)
+    c.reserve_code("packing", 9, "retired experimental packing code 9")
+    c
+}
+
+test "d4 krow root field parity and independent reserved namespaces" {
+    let c = krow_contract()
+
+    // Known root fields succeed as .Known
+    let k0 = c.check_root_field(0)?
+    assert(k0 == .Known)
+    let k2 = c.check_root_field(2)?
+    assert(k2 == .Known)
+
+    // Unknown odd root fields are optional metadata and skippable
+    let u1 = c.check_root_field(1)?
+    assert(u1 == .SkipOptional)
+    let u7 = c.check_root_field(7)?
+    assert(u7 == .SkipOptional)
+
+    // Unknown even root fields are required and must be refused
+    let u6 = try c.check_root_field(6)
+    assert(u6 is .Err(.UnsupportedFeature { .. }))
+    let u100 = try c.check_root_field(100)
+    assert(u100 is .Err(.UnsupportedFeature { .. }))
+
+    // Reserved packing code 9 is unavailable
+    let p9 = try c.check_code("packing", 9)
+    assert(p9 is .Err(.ReservedCode { namespace_name: "packing", code: 9, .. }))
+
+    // Other packing codes remain available
+    let p8 = try c.check_code("packing", 8)
+    assert(p8.is_ok())
+
+    // Independent namespace: column_type 9 remains completely valid!
+    let col9 = try c.check_code("column_type", 9)
+    assert(col9.is_ok())
+}
+
+test "d4 other root field policies" {
+    let strict = FormatContract.new("strict", .RefuseAll)
+    assert((try strict.check_root_field(1)) is .Err(.UnsupportedFeature { .. }))
+
+    let permissive = FormatContract.new("permissive", .SkipAll)
+    let v = permissive.check_root_field(42)?
+    assert(v == .SkipOptional)
+
+    let ranged = FormatContract.new("ranged", .RangeSkippable { min_id: 100, max_id: 199 })
+    let v_in = ranged.check_root_field(150)?
+    assert(v_in == .SkipOptional)
+    assert((try ranged.check_root_field(200)) is .Err(.UnsupportedFeature { .. }))
+}
+
+test "format contract retains reservations when extending an existing namespace" {
+    let c = krow_contract()
+    let extra = ReservedCodes.new("packing")
+    extra.reserve(12, "superseded")
+    c.add_namespace(move extra)
+    assert (try c.check_code("packing", 9)) is .Err(.ReservedCode { code: 9, .. })
+    assert (try c.check_code("packing", 12)) is .Err(.ReservedCode { code: 12, .. })
+    c.check_code("column_type", 12)?
+}
+
+test "reservation queries agree with enforcement and keep the original retirement reason" {
+    let packing = ReservedCodes.new("packing")
+    assert !packing.is_reserved(7)
+    packing.check(7)?
+    packing.reserve(7, "old encoding")
+    packing.reserve(7, "duplicate registration")
+    assert packing.is_reserved(7)
+    assert !packing.is_reserved(8)
+    let failure = try packing.check(7)
+    assert failure is .Err(.ReservedCode { namespace_name: "packing", code: 7, reason: "old encoding" })
+}

@@ -1,0 +1,229 @@
+namespace shape
+
+// --- Stage D5 tests: public extension contract (ExtensionCodec, ReadOnlyInspector, InvariantCheck) ---
+
+@derive(Copy, Eq, Show)
+priv struct CustomRecord {
+    pub kind: u16
+    pub payload_id: u64
+}
+
+impl ExtensionCodec for CustomRecord {
+    fn codec_meta() -> ExtensionCodecMeta {
+        ExtensionCodecMeta {
+            id: "acme.custom_record",
+            supported_versions: [1, 2],
+            required_features: ["big_endian_v1"],
+            preserves_unknown: false,
+        }
+    }
+
+    fn encode_ext(value: CustomRecord, version: u32, limits: ExtensionLimits, mut out: std.bytes.Bytes) fails { LayoutError } {
+        let needed: u64 = 12
+        if out.len() + needed > limits.max_output_bytes {
+            fail .LimitExceeded {
+                limit: limits.max_output_bytes,
+                actual: out.len() + needed,
+                detail: "CustomRecord requires 12 bytes",
+            }
+        }
+        out.push_u16_be(version.to_u16())
+        out.push_u16_be(value.kind)
+        out.push_u64_be(value.payload_id)
+    }
+
+    fn decode_ext(bytes: [u8], version: u32, _limits: ExtensionLimits) -> (CustomRecord, u64) fails { LayoutError } {
+        if bytes.len < 12 {
+            fail .Truncated { expected: 12, actual: bytes.len }
+        }
+        let wire_ver = std.bytes.load_u16_be(bytes, 0).to_u32()
+        if wire_ver != version {
+            fail .UnsupportedFeature {
+                feature: "acme.custom_record@v$wire_ver",
+                detail: "wire version $wire_ver does not match requested version $version",
+            }
+        }
+        let kind = std.bytes.load_u16_be(bytes, 2)
+        let payload_id = std.bytes.load_u64_be(bytes, 4)
+        (CustomRecord { kind, payload_id }, 12)
+    }
+}
+
+@derive(Copy)
+priv struct BlobTrailerInspector {}
+
+impl ReadOnlyInspector for BlobTrailerInspector {
+    fn adapter_name(_inspector: BlobTrailerInspector) -> str {
+        "objshelf.readonly_inspector"
+    }
+
+    fn spec(_inspector: BlobTrailerInspector) -> LayoutSpec {
+        layout_spec<BlobTrailer>()
+    }
+
+    fn inspect(_inspector: BlobTrailerInspector, bytes: [u8], _limits: ExtensionLimits) -> InspectionReport fails { LayoutError } {
+        let size = std.bytes.load_u64_be(bytes, 40)
+        InspectionReport {
+            adapter: "objshelf.readonly_inspector",
+            spec_name: "objshelf.blob",
+            byte_len: bytes.len,
+            fields: [
+                InspectedField { name: "magic", start: 0, end: 8, summary: "OBLOB001" },
+                InspectedField { name: "blob_id", start: 8, end: 40, summary: "32 bytes" },
+                InspectedField { name: "size", start: 40, end: 48, summary: "$size" },
+            ],
+        }
+    }
+}
+
+@derive(Copy)
+priv struct NonZeroSizeInvariant {}
+
+impl InvariantCheck for NonZeroSizeInvariant {
+    fn check_name(_checker: NonZeroSizeInvariant) -> str {
+        "objshelf.non_zero_size"
+    }
+
+    fn check_invariant(_checker: NonZeroSizeInvariant, bytes: [u8]) -> Option<InvariantViolation> {
+        if bytes.len < 48 {
+            return .Some(InvariantViolation {
+                check_name: "objshelf.non_zero_size",
+                path: "trailer",
+                span: .Some(ByteSpan { start: 0, end: bytes.len }),
+                message: "fixture shorter than 48 bytes",
+            })
+        }
+        let sz = std.bytes.load_u64_be(bytes, 40)
+        if sz == 0 {
+            return .Some(InvariantViolation {
+                check_name: "objshelf.non_zero_size",
+                path: "trailer.size",
+                span: .Some(ByteSpan { start: 40, end: 48 }),
+                message: "blob size must be greater than zero",
+            })
+        }
+        .None
+    }
+}
+
+test "d5 extension codec roundtrip and failure modes" {
+    let rec = CustomRecord { kind: 7, payload_id: 987654321 }
+    let limits = ExtensionLimits.default()
+
+    // Round-trip on version 1
+    let encoded = ext_encode<CustomRecord>(rec, 1, limits)?
+    assert(encoded.len() == 12)
+    let decoded = ext_decode<CustomRecord>(encoded, 1, limits)?
+    assert(decoded == rec)
+
+    // Fail on trailing bytes
+    let with_trailing = encoded.clone()
+    with_trailing.push(0xFF)
+    let r_trail = try ext_decode<CustomRecord>(with_trailing, 1, limits)
+    assert(r_trail is .Err(.TrailingBytes { expected: 12, actual: 13 }))
+
+    // Fail on unknown codec version
+    let r_ver_enc = try ext_encode<CustomRecord>(rec, 99, limits)
+    assert(r_ver_enc is .Err(.UnsupportedFeature { .. }))
+    let r_ver_dec = try ext_decode<CustomRecord>(encoded, 99, limits)
+    assert(r_ver_dec is .Err(.UnsupportedFeature { .. }))
+
+    // Fail on exhausted output limit
+    let tight_out = ExtensionLimits { max_input_bytes: 1024, max_output_bytes: 8, max_depth: 8 }
+    let r_lim = try ext_encode<CustomRecord>(rec, 1, tight_out)
+    assert(r_lim is .Err(.LimitExceeded { limit: 8, actual: 12, .. }))
+
+    // Rewrite refused without preserves_unknown guarantee
+    let r_rw = try ext_rewrite<CustomRecord>(encoded, 1, limits)
+    assert(r_rw is .Err(.UnsupportedFeature { .. }))
+
+    // Rewrite succeeds when codec declares preserves_unknown: true
+    let rew = ext_rewrite<PreservingRecord>(encoded, 1, limits)?
+    assert(rew == encoded)
+}
+
+@derive(Copy, Eq, Show)
+priv struct PreservingRecord {
+    pub kind: u16
+    pub payload_id: u64
+}
+
+impl ExtensionCodec for PreservingRecord {
+    fn codec_meta() -> ExtensionCodecMeta {
+        ExtensionCodecMeta {
+            id: "acme.preserving_record",
+            supported_versions: [1],
+            required_features: [],
+            preserves_unknown: true,
+        }
+    }
+
+    fn encode_ext(value: PreservingRecord, version: u32, limits: ExtensionLimits, mut out: std.bytes.Bytes) fails { LayoutError } {
+        ExtensionCodec.encode_ext(CustomRecord { kind: value.kind, payload_id: value.payload_id }, version, limits, mut out)?
+    }
+
+    fn decode_ext(bytes: [u8], version: u32, limits: ExtensionLimits) -> (PreservingRecord, u64) fails { LayoutError } {
+        let (r, consumed) = ExtensionCodec.decode_ext<CustomRecord>(bytes, version, limits)?
+        (PreservingRecord { kind: r.kind, payload_id: r.payload_id }, consumed)
+    }
+}
+
+test "d5 readonly inspector inspects compares and refuses rewrite" {
+    let inspector = BlobTrailerInspector {}
+    let fixture = make_objshelf_fixture(make_blob_id(1), 4096)
+
+    // Inspect fixture
+    let report = inspect_fixture(inspector, fixture, ExtensionLimits.default())?
+    assert(report.adapter == "objshelf.readonly_inspector")
+    assert(report.byte_len == 48)
+    assert(report.fields.len() == 3)
+    assert(report.fields[2].summary == "4096")
+
+    // Compare against baseline layout
+    let diff = compare_inspector_layout(inspector, runtime_blob_trailer_spec(.Little)?)
+    assert(diff.has_breaking())
+    assert(diff.affected_fields() == ["size"])
+
+    // Explicitly refuse rewriting
+    let r_rw = try rewrite_readonly(inspector, fixture)
+    assert(r_rw is .Err(.ReadOnlyAdapter { adapter: "objshelf.readonly_inspector", operation: "rewrite" }))
+}
+
+test "d5 invariant checks report path and span" {
+    let ok_fixture = make_objshelf_fixture(make_blob_id(3), 512)
+    let zero_fixture = make_objshelf_fixture(make_blob_id(3), 0)
+
+    let checker = NonZeroSizeInvariant {}
+    assert(run_invariant_check(checker, ok_fixture).is_none())
+
+    let viol = run_invariant_check(checker, zero_fixture)
+    assert(viol is .Some(v) && v.path == "trailer.size" && v.span == .Some(ByteSpan { start: 40, end: 48 }))
+
+    // Callback form
+    let cb_viol = run_invariant_callback(zero_fixture) { bytes =>
+        if std.bytes.load_u64_be(bytes, 40) == 0 {
+            .Some(InvariantViolation {
+                check_name: "inline.size_check",
+                path: "trailer.size",
+                span: .Some(ByteSpan { start: 40, end: 48 }),
+                message: "size must be non-zero",
+            })
+        } else {
+            .None
+        }
+    }
+    assert(cb_viol is .Some(v) && v.check_name == "inline.size_check")
+}
+
+test "extension metadata advertises the version and byte order used on the wire" {
+    let meta = ExtensionCodec.codec_meta<CustomRecord>()
+    assert meta.supports_version(2)
+    assert !meta.supports_version(3)
+    assert meta.has_feature("big_endian_v1")
+    assert !meta.has_feature("little_endian_v1")
+    let rec = CustomRecord { kind: 0x1234, payload_id: 0x0102030405060708 }
+    let bytes = ext_encode(rec, 2, ExtensionLimits.default())?
+    assert bytes == [0, 2, 0x12, 0x34, 1, 2, 3, 4, 5, 6, 7, 8]
+    let mismatch = try ext_decode<CustomRecord>(bytes, 1, ExtensionLimits.default())
+    assert mismatch is .Err(.UnsupportedFeature { feature: "acme.custom_record@v2", .. })
+}

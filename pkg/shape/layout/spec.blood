@@ -1,0 +1,499 @@
+namespace shape
+
+// --- Physical binary layout descriptor & validation (Stage D: D1, D2) ---
+
+/// Byte order for multi-byte numeric fields in a physical binary layout.
+@derive(Copy, Eq, Show)
+pub enum Endian {
+    Big,
+    Little,
+}
+
+/// Optional byte order used in `@shape.layout(endian: ...)` field attributes.
+@derive(Copy, Eq, Show)
+pub enum EndianOpt {
+    Unspecified,
+    Big,
+    Little,
+}
+
+/// Physical representation of one field in a binary layout.
+@derive(Eq, Show)
+pub enum LayoutKind {
+    FixedBytes { len: u64 },
+    Magic { expected: Vec<u8> },
+    U8,
+    I8,
+    U16 { endian: Option<Endian> },
+    I16 { endian: Option<Endian> },
+    U32 { endian: Option<Endian> },
+    I32 { endian: Option<Endian> },
+    U64 { endian: Option<Endian> },
+    I64 { endian: Option<Endian> },
+    F32 { endian: Option<Endian> },
+    F64 { endian: Option<Endian> },
+    Nested { name: str, size: u64 },
+    Padding { len: u64 },
+    HostDependent { type_name: str },
+}
+
+/// Byte width of a `LayoutKind`.
+pub fn LayoutKind.byte_width(kind: LayoutKind) -> u64 {
+    match kind {
+        .FixedBytes { len } => len,
+        .Magic { expected } => expected.len(),
+        .U8 | .I8 => 1,
+        .U16 { .. } | .I16 { .. } => 2,
+        .U32 { .. } | .I32 { .. } | .F32 { .. } => 4,
+        .U64 { .. } | .I64 { .. } | .F64 { .. } => 8,
+        .Nested { size, .. } => size,
+        .Padding { len } => len,
+        .HostDependent { .. } => 0,
+    }
+}
+
+/// Whether this kind is a multi-byte scalar that requires an explicit `Endian`.
+pub fn LayoutKind.requires_endian(kind: LayoutKind) -> bool {
+    match kind {
+        .U16 { .. } | .I16 { .. }
+        | .U32 { .. } | .I32 { .. } | .F32 { .. }
+        | .U64 { .. } | .I64 { .. } | .F64 { .. } => true,
+        _ => false,
+    }
+}
+
+/// Explicit byte order of a `LayoutKind`, if any.
+pub fn LayoutKind.endian(kind: LayoutKind) -> Option<Endian> {
+    match kind {
+        .U16 { endian } | .I16 { endian }
+        | .U32 { endian } | .I32 { endian } | .F32 { endian }
+        | .U64 { endian } | .I64 { endian } | .F64 { endian } => endian,
+        _ => .None,
+    }
+}
+
+/// Half-open byte span `[start, end)`.
+@derive(Copy, Eq, Show)
+pub struct ByteSpan {
+    pub start: u64
+    pub end: u64
+}
+
+/// Named byte range covered by a format checksum.
+@derive(Eq, Show)
+pub struct ChecksumRange {
+    pub name: str
+    pub start: u64
+    pub end: u64
+}
+
+/// One physical field in a `LayoutSpec`.
+@derive(Eq, Show)
+pub struct LayoutField {
+    pub name: str
+    pub offset: u64
+    pub kind: LayoutKind
+    pub description: str = ""
+    pub logical_type: str = ""
+    pub unit: str = ""
+}
+
+/// Byte width of a `LayoutField`.
+pub fn LayoutField.width(f: LayoutField) -> u64 {
+    f.kind.byte_width()
+}
+
+/// Half-open byte span `[offset, offset + width)` of a `LayoutField`.
+pub fn LayoutField.span(f: LayoutField, total_size: u64) -> ByteSpan fails { LayoutError } {
+    let w = f.kind.byte_width()
+    let end = std.u64.checked_add(f.offset, w) catch {
+        std.Overflow => fail .OutOfBounds {
+            field: f.name.clone(),
+            offset: f.offset,
+            width: w,
+            total_size,
+        }
+    }
+    ByteSpan { start: f.offset, end }
+}
+
+/// Structured errors for physical layout validation, encoding, decoding, and extensions.
+@derive(Eq, Show)
+pub enum LayoutError {
+    Overlap {
+        first_field: str,
+        first_start: u64,
+        first_end: u64,
+        second_field: str,
+        second_start: u64,
+        second_end: u64,
+    },
+    OutOfBounds {
+        field: str,
+        offset: u64,
+        width: u64,
+        total_size: u64,
+    },
+    InconsistentSize {
+        declared_size: u64,
+        covered_end: u64,
+    },
+    AmbiguousPadding {
+        start: u64,
+        end: u64,
+        detail: str,
+    },
+    MissingEndian {
+        field: str,
+    },
+    HostPaddingDependent {
+        field: str,
+        reason: str,
+    },
+    MagicMismatch {
+        field: str,
+        offset: u64,
+        expected: Vec<u8>,
+        actual: Vec<u8>,
+    },
+    Truncated {
+        expected: u64,
+        actual: u64,
+    },
+    TrailingBytes {
+        expected: u64,
+        actual: u64,
+    },
+    UnsupportedFeature {
+        feature: str,
+        detail: str,
+    },
+    ReservedCode {
+        namespace_name: str,
+        code: u64,
+        reason: str,
+    },
+    LimitExceeded {
+        limit: u64,
+        actual: u64,
+        detail: str,
+    },
+    ReadOnlyAdapter {
+        adapter: str,
+        operation: str,
+    },
+}
+
+/// Validated physical binary layout descriptor.
+@derive(Eq, Show)
+pub struct LayoutSpec {
+    pub name: str
+    pub version: u32
+    pub total_size: u64
+    pub fields: Vec<LayoutField>
+    pub checksums: Vec<ChecksumRange>
+    pub required_features: Vec<str>
+}
+
+/// Builder for constructing and validating a `LayoutSpec` at runtime.
+pub struct LayoutSpecBuilder {
+    priv name: str
+    priv version: u32
+    priv total_size: u64
+    priv fields: Vec<LayoutField>
+    priv checksums: Vec<ChecksumRange>
+    priv required_features: Vec<str>
+}
+
+/// Start building a validated `LayoutSpec`.
+pub fn LayoutSpec.builder(name: str, version: u32, total_size: u64) -> LayoutSpecBuilder {
+    LayoutSpecBuilder {
+        name: name.clone(),
+        version,
+        total_size,
+        fields: [],
+        checksums: [],
+        required_features: [],
+    }
+}
+
+/// Look up a field by name in a `LayoutSpec`.
+pub fn LayoutSpec.field(spec: LayoutSpec, name: str) -> Option<LayoutField> {
+    for f in spec.fields {
+        if f.name == name { return .Some(f.clone()) }
+    }
+    .None
+}
+
+/// Validate a byte slice against this layout's exact size and magic fields.
+pub fn LayoutSpec.validate_bytes(spec: LayoutSpec, bytes: [u8]) fails { LayoutError } {
+    shape.internal.layout_check_len(bytes, spec.total_size)?
+    for f in spec.fields {
+        if f.kind is .Magic { expected } {
+            check_magic_bytes(bytes, f.name, f.offset, expected)?
+        }
+    }
+}
+
+/// Append a field with the given name, byte offset, and physical kind.
+pub fn LayoutSpecBuilder.field(mut b: LayoutSpecBuilder, name: str, offset: u64, move kind: LayoutKind) {
+    b.fields.push(LayoutField { name: name.clone(), offset, kind })
+}
+
+/// Append a fully populated `LayoutField`.
+pub fn LayoutSpecBuilder.field_full(mut b: LayoutSpecBuilder, move field: LayoutField) {
+    b.fields.push(move field)
+}
+
+/// Append a fixed byte array field.
+pub fn LayoutSpecBuilder.fixed_bytes(mut b: LayoutSpecBuilder, name: str, offset: u64, len: u64) {
+    b.fields.push(LayoutField { name: name.clone(), offset, kind: .FixedBytes { len } })
+}
+
+/// Append a magic-bytes field from raw bytes.
+pub fn LayoutSpecBuilder.magic(mut b: LayoutSpecBuilder, name: str, offset: u64, expected: [u8]) {
+    b.fields.push(LayoutField { name: name.clone(), offset, kind: .Magic { expected: expected.to_vec() } })
+}
+
+/// Append a magic-bytes field from an ASCII/UTF-8 string.
+pub fn LayoutSpecBuilder.magic_str(mut b: LayoutSpecBuilder, name: str, offset: u64, expected: str) {
+    b.fields.push(LayoutField {
+        name: name.clone(),
+        offset,
+        kind: .Magic { expected: std.bytes.of_str(expected) },
+    })
+}
+
+/// Append an explicit padding span so intentional gaps are documented rather than ambiguous.
+pub fn LayoutSpecBuilder.padding(mut b: LayoutSpecBuilder, name: str, offset: u64, len: u64) {
+    b.fields.push(LayoutField { name: name.clone(), offset, kind: .Padding { len } })
+}
+
+/// Record a byte range covered by a named checksum.
+pub fn LayoutSpecBuilder.checksum(mut b: LayoutSpecBuilder, name: str, start: u64, end: u64) {
+    b.checksums.push(ChecksumRange { name: name.clone(), start, end })
+}
+
+/// Record a required feature flag for this layout.
+pub fn LayoutSpecBuilder.feature(mut b: LayoutSpecBuilder, name: str) {
+    b.required_features.push(name.clone())
+}
+
+@derive(Copy)
+priv struct IndexedSpan {
+    index: u64
+    start: u64
+    end: u64
+}
+
+priv fn validate_field_basics(f: LayoutField, total_size: u64) -> ByteSpan fails { LayoutError } {
+    if f.kind is .HostDependent { type_name } {
+        fail .HostPaddingDependent {
+            field: f.name.clone(),
+            reason: "type `$type_name` depends on host memory layout or padding",
+        }
+    }
+    if f.kind.requires_endian() && f.kind.endian().is_none() {
+        fail .MissingEndian { field: f.name.clone() }
+    }
+    let span = f.span(total_size)?
+    if span.end > total_size {
+        fail .OutOfBounds {
+            field: f.name.clone(),
+            offset: f.offset,
+            width: f.kind.byte_width(),
+            total_size,
+        }
+    }
+    span
+}
+
+priv fn sort_spans(mut spans: Vec<IndexedSpan>) {
+    let n = spans.len()
+    for i in 1..n {
+        let key = spans[i]
+        let j = i
+        while j > 0 && (spans[j - 1].start > key.start || (spans[j - 1].start == key.start && spans[j - 1].end > key.end)) {
+            spans[j] = spans[j - 1]
+            j -= 1
+        }
+        spans[j] = key
+    }
+}
+
+priv fn validate_spans_contiguous(fields: Vec<LayoutField>, spans: Vec<IndexedSpan>, total_size: u64) fails { LayoutError } {
+    if spans.len() == 0 {
+        if total_size != 0 {
+            fail .InconsistentSize { declared_size: total_size, covered_end: 0 }
+        }
+        return
+    }
+    if spans[0].start > 0 {
+        let first_name = fields[spans[0].index].name.clone()
+        fail .AmbiguousPadding {
+            start: 0,
+            end: spans[0].start,
+            detail: "uncovered leading bytes before `$first_name`",
+        }
+    }
+    for i in 1..spans.len() {
+        let prev = spans[i - 1]
+        let curr = spans[i]
+        if prev.end > curr.start {
+            fail .Overlap {
+                first_field: fields[prev.index].name.clone(),
+                first_start: prev.start,
+                first_end: prev.end,
+                second_field: fields[curr.index].name.clone(),
+                second_start: curr.start,
+                second_end: curr.end,
+            }
+        }
+        if prev.end < curr.start {
+            let prev_name = fields[prev.index].name.clone()
+            let curr_name = fields[curr.index].name.clone()
+            fail .AmbiguousPadding {
+                start: prev.end,
+                end: curr.start,
+                detail: "uncovered gap between `$prev_name` and `$curr_name`",
+            }
+        }
+    }
+    let last_end = spans[spans.len() - 1].end
+    if last_end != total_size {
+        fail .InconsistentSize { declared_size: total_size, covered_end: last_end }
+    }
+}
+
+priv fn validate_checksums(checksums: Vec<ChecksumRange>, total_size: u64) fails { LayoutError } {
+    for c in checksums {
+        if c.start > c.end || c.end > total_size {
+            let width = if c.end >= c.start { c.end - c.start } else { 0 }
+            fail .OutOfBounds {
+                field: c.name.clone(),
+                offset: c.start,
+                width,
+                total_size,
+            }
+        }
+    }
+}
+
+/// Validate all fields, spans, padding, byte order, and total size, producing a `LayoutSpec`.
+pub fn LayoutSpecBuilder.build(move b: LayoutSpecBuilder) -> LayoutSpec fails { LayoutError } {
+    let spans: Vec<IndexedSpan> = []
+    for i in 0..b.fields.len() {
+        let span = validate_field_basics(b.fields[i], b.total_size)?
+        spans.push(IndexedSpan { index: i, start: span.start, end: span.end })
+    }
+    sort_spans(mut spans)
+    validate_spans_contiguous(b.fields, spans, b.total_size)?
+    validate_checksums(b.checksums, b.total_size)?
+    LayoutSpec {
+        name: move b.name,
+        version: b.version,
+        total_size: b.total_size,
+        fields: move b.fields,
+        checksums: move b.checksums,
+        required_features: move b.required_features,
+    }
+}
+
+// --- Runtime byte helpers used by `LayoutSpec.validate_bytes` and `@derive(shape.Layout)` ---
+
+priv fn check_magic_bytes(bytes: [u8], field: str, offset: u64, expected: Vec<u8>) fails { LayoutError } {
+    let len = expected.len()
+    let end = std.u64.checked_add(offset, len) catch {
+        std.Overflow => fail .Truncated { expected: std.u64.MAX, actual: bytes.len }
+    }
+    if end > bytes.len {
+        fail .Truncated { expected: end, actual: bytes.len }
+    }
+    for i in 0..len {
+        if bytes[offset + i] != expected[i] {
+            let actual: Vec<u8> = []
+            for j in 0..len { actual.push(bytes[offset + j]) }
+            fail .MagicMismatch {
+                field: field.clone(),
+                offset,
+                expected: expected.clone(),
+                actual,
+            }
+        }
+    }
+}
+
+/// Verify that `bytes` has exact length `expected` (no truncation, no trailing bytes).
+pub fn shape.internal.layout_check_len(bytes: [u8], expected: u64) fails { LayoutError } {
+    if bytes.len < expected {
+        fail .Truncated { expected, actual: bytes.len }
+    }
+    if bytes.len > expected {
+        fail .TrailingBytes { expected, actual: bytes.len }
+    }
+}
+
+/// Verify that `bytes[offset..offset + expected.len()]` equals `expected`.
+pub fn shape.internal.layout_check_magic_str(bytes: [u8], field: str, offset: u64, expected: str) fails { LayoutError } {
+    check_magic_bytes(bytes, field, offset, std.bytes.of_str(expected))?
+}
+
+/// Copy `src[offset..offset + dst.len]` into `dst`.
+pub fn shape.internal.layout_read_fixed(mut dst: [u8], src: [u8], offset: u64) {
+    for i in 0..dst.len {
+        dst[i] = src[offset + i]
+    }
+}
+
+/// Write `src` into `out` at `offset`, verifying `magic` if non-empty.
+pub fn shape.internal.layout_write_fixed(mut out: std.bytes.Bytes, field: str, offset: u64, src: [u8], magic: str) fails { LayoutError } {
+    if magic.len() > 0 {
+        check_magic_bytes(src, field, 0, std.bytes.of_str(magic))?
+    }
+    out.copy_from_slice(offset, src, 0, src.len)
+}
+
+/// Prepare a zero-filled `total_size` output region at the end of `out` and return its base offset.
+pub fn shape.internal.layout_begin_encode(mut out: std.bytes.Bytes, total_size: u64) -> u64 {
+    let base = out.len()
+    out.resize(base + total_size, 0)
+    base
+}
+
+pub fn shape.internal.layout_put_u8(mut out: std.bytes.Bytes, at: u64, v: u8) { out.set(at, v) }
+pub fn shape.internal.layout_put_i8(mut out: std.bytes.Bytes, at: u64, v: i8) { out.set(at, v.to_u8()) }
+pub fn shape.internal.layout_put_u16_be(mut out: std.bytes.Bytes, at: u64, v: u16) { out.put_u16_be(at, v) }
+pub fn shape.internal.layout_put_u16_le(mut out: std.bytes.Bytes, at: u64, v: u16) { out.put_u16_le(at, v) }
+pub fn shape.internal.layout_put_i16_be(mut out: std.bytes.Bytes, at: u64, v: i16) { out.put_u16_be(at, v.to_u16()) }
+pub fn shape.internal.layout_put_i16_le(mut out: std.bytes.Bytes, at: u64, v: i16) { out.put_u16_le(at, v.to_u16()) }
+pub fn shape.internal.layout_put_u32_be(mut out: std.bytes.Bytes, at: u64, v: u32) { out.put_u32_be(at, v) }
+pub fn shape.internal.layout_put_u32_le(mut out: std.bytes.Bytes, at: u64, v: u32) { out.put_u32_le(at, v) }
+pub fn shape.internal.layout_put_i32_be(mut out: std.bytes.Bytes, at: u64, v: i32) { out.put_u32_be(at, v.to_u32()) }
+pub fn shape.internal.layout_put_i32_le(mut out: std.bytes.Bytes, at: u64, v: i32) { out.put_u32_le(at, v.to_u32()) }
+pub fn shape.internal.layout_put_u64_be(mut out: std.bytes.Bytes, at: u64, v: u64) { out.put_u64_be(at, v) }
+pub fn shape.internal.layout_put_u64_le(mut out: std.bytes.Bytes, at: u64, v: u64) { out.put_u64_le(at, v) }
+pub fn shape.internal.layout_put_i64_be(mut out: std.bytes.Bytes, at: u64, v: i64) { out.put_u64_be(at, v.to_u64()) }
+pub fn shape.internal.layout_put_i64_le(mut out: std.bytes.Bytes, at: u64, v: i64) { out.put_u64_le(at, v.to_u64()) }
+pub fn shape.internal.layout_put_f32_be(mut out: std.bytes.Bytes, at: u64, v: f32) { out.put_u32_be(at, std.f32.to_bits(v)) }
+pub fn shape.internal.layout_put_f32_le(mut out: std.bytes.Bytes, at: u64, v: f32) { out.put_u32_le(at, std.f32.to_bits(v)) }
+pub fn shape.internal.layout_put_f64_be(mut out: std.bytes.Bytes, at: u64, v: f64) { out.put_u64_be(at, std.f64.to_bits(v)) }
+pub fn shape.internal.layout_put_f64_le(mut out: std.bytes.Bytes, at: u64, v: f64) { out.put_u64_le(at, std.f64.to_bits(v)) }
+
+pub fn shape.internal.layout_get_u8(bytes: [u8], at: u64) -> u8 { bytes[at] }
+pub fn shape.internal.layout_get_i8(bytes: [u8], at: u64) -> i8 { bytes[at].to_i8() }
+pub fn shape.internal.layout_get_u16_be(bytes: [u8], at: u64) -> u16 { std.bytes.load_u16_be(bytes, at) }
+pub fn shape.internal.layout_get_u16_le(bytes: [u8], at: u64) -> u16 { std.bytes.load_u16_le(bytes, at) }
+pub fn shape.internal.layout_get_i16_be(bytes: [u8], at: u64) -> i16 { std.bytes.load_i16_be(bytes, at) }
+pub fn shape.internal.layout_get_i16_le(bytes: [u8], at: u64) -> i16 { std.bytes.load_i16_le(bytes, at) }
+pub fn shape.internal.layout_get_u32_be(bytes: [u8], at: u64) -> u32 { std.bytes.load_u32_be(bytes, at) }
+pub fn shape.internal.layout_get_u32_le(bytes: [u8], at: u64) -> u32 { std.bytes.load_u32_le(bytes, at) }
+pub fn shape.internal.layout_get_i32_be(bytes: [u8], at: u64) -> i32 { std.bytes.load_i32_be(bytes, at) }
+pub fn shape.internal.layout_get_i32_le(bytes: [u8], at: u64) -> i32 { std.bytes.load_i32_le(bytes, at) }
+pub fn shape.internal.layout_get_u64_be(bytes: [u8], at: u64) -> u64 { std.bytes.load_u64_be(bytes, at) }
+pub fn shape.internal.layout_get_u64_le(bytes: [u8], at: u64) -> u64 { std.bytes.load_u64_le(bytes, at) }
+pub fn shape.internal.layout_get_i64_be(bytes: [u8], at: u64) -> i64 { std.bytes.load_i64_be(bytes, at) }
+pub fn shape.internal.layout_get_i64_le(bytes: [u8], at: u64) -> i64 { std.bytes.load_i64_le(bytes, at) }
+pub fn shape.internal.layout_get_f32_be(bytes: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_be(bytes, at)) }
+pub fn shape.internal.layout_get_f32_le(bytes: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(bytes, at)) }
+pub fn shape.internal.layout_get_f64_be(bytes: [u8], at: u64) -> f64 { std.f64.from_bits(std.bytes.load_u64_be(bytes, at)) }
+pub fn shape.internal.layout_get_f64_le(bytes: [u8], at: u64) -> f64 { std.f64.from_bits(std.bytes.load_u64_le(bytes, at)) }

@@ -1,0 +1,250 @@
+namespace shape
+
+// --- Physical layout comparison (Stage D: D3) ---
+
+/// Specific physical or semantic difference between two `LayoutSpec` descriptions.
+@derive(Eq, Show)
+pub enum LayoutChangeKind {
+    TotalSizeChanged { before: u64, after: u64 },
+    FieldAdded { field: str, offset: u64, width: u64 },
+    FieldRemoved { field: str, offset: u64, width: u64 },
+    OffsetChanged { field: str, before: u64, after: u64 },
+    WidthChanged { field: str, before: u64, after: u64 },
+    EndianChanged { field: str, before: Option<Endian>, after: Option<Endian> },
+    MagicChanged { field: str, before: Vec<u8>, after: Vec<u8> },
+    KindChanged { field: str, before: LayoutKind, after: LayoutKind },
+    LogicalTypeChanged { field: str, before: str, after: str },
+    UnitChanged { field: str, before: str, after: str },
+    ChecksumAdded { name: str, start: u64, end: u64 },
+    ChecksumRemoved { name: str, start: u64, end: u64 },
+    ChecksumRangeChanged { name: str, before_start: u64, before_end: u64, after_start: u64, after_end: u64 },
+    FeatureAdded { feature: str },
+    FeatureRemoved { feature: str },
+}
+
+/// One structured difference reported by `compare_layouts`.
+@derive(Eq, Show)
+pub struct LayoutChange {
+    pub field: str
+    pub breaking: bool
+    pub kind: LayoutChangeKind
+}
+
+/// Structured comparison between a baseline and candidate `LayoutSpec`.
+@derive(Eq, Show)
+pub struct LayoutDiff {
+    pub baseline_name: str
+    pub candidate_name: str
+    pub changes: Vec<LayoutChange>
+}
+
+/// Return `true` when no physical, checksum, feature, or semantic differences exist.
+pub fn LayoutDiff.is_identical(d: LayoutDiff) -> bool {
+    d.changes.len() == 0
+}
+
+/// Return `true` when at least one breaking physical layout change is present.
+pub fn LayoutDiff.has_breaking(d: LayoutDiff) -> bool {
+    for c in d.changes {
+        if c.breaking { return true }
+    }
+    false
+}
+
+/// Return the deduplicated list of affected field names in order of appearance.
+pub fn LayoutDiff.affected_fields(d: LayoutDiff) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in d.changes {
+        if c.field.len() > 0 && !out.contains(c.field) {
+            out.push(c.field.clone())
+        }
+    }
+    out
+}
+
+priv fn same_scalar_family(a: LayoutKind, b: LayoutKind) -> bool {
+    match (a, b) {
+        (.U16 { .. }, .U16 { .. }) => true,
+        (.I16 { .. }, .I16 { .. }) => true,
+        (.U32 { .. }, .U32 { .. }) => true,
+        (.I32 { .. }, .I32 { .. }) => true,
+        (.U64 { .. }, .U64 { .. }) => true,
+        (.I64 { .. }, .I64 { .. }) => true,
+        (.F32 { .. }, .F32 { .. }) => true,
+        (.F64 { .. }, .F64 { .. }) => true,
+        _ => false,
+    }
+}
+
+priv fn diff_field_kind(name: str, before: LayoutKind, after: LayoutKind, mut changes: Vec<LayoutChange>) {
+    if before == after { return }
+    let bw = before.byte_width()
+    let aw = after.byte_width()
+    if bw != aw {
+        changes.push(LayoutChange {
+            field: name.clone(),
+            breaking: true,
+            kind: .WidthChanged { field: name.clone(), before: bw, after: aw },
+        })
+    }
+    if before is .Magic { expected: be } && after is .Magic { expected: ae } {
+        changes.push(LayoutChange {
+            field: name.clone(),
+            breaking: true,
+            kind: .MagicChanged { field: name.clone(), before: be.clone(), after: ae.clone() },
+        })
+        return
+    }
+    if same_scalar_family(before, after) {
+        changes.push(LayoutChange {
+            field: name.clone(),
+            breaking: true,
+            kind: .EndianChanged {
+                field: name.clone(),
+                before: before.endian(),
+                after: after.endian(),
+            },
+        })
+        return
+    }
+    changes.push(LayoutChange {
+        field: name.clone(),
+        breaking: true,
+        kind: .KindChanged { field: name.clone(), before: before.clone(), after: after.clone() },
+    })
+}
+
+priv fn diff_matched_field(bf: LayoutField, cf: LayoutField, mut changes: Vec<LayoutChange>) {
+    if bf.offset != cf.offset {
+        changes.push(LayoutChange {
+            field: bf.name.clone(),
+            breaking: true,
+            kind: .OffsetChanged { field: bf.name.clone(), before: bf.offset, after: cf.offset },
+        })
+    }
+    diff_field_kind(bf.name, bf.kind, cf.kind, mut changes)
+    if bf.logical_type != cf.logical_type {
+        changes.push(LayoutChange {
+            field: bf.name.clone(),
+            breaking: true,
+            kind: .LogicalTypeChanged {
+                field: bf.name.clone(),
+                before: bf.logical_type.clone(),
+                after: cf.logical_type.clone(),
+            },
+        })
+    }
+    if bf.unit != cf.unit {
+        changes.push(LayoutChange {
+            field: bf.name.clone(),
+            breaking: true,
+            kind: .UnitChanged {
+                field: bf.name.clone(),
+                before: bf.unit.clone(),
+                after: cf.unit.clone(),
+            },
+        })
+    }
+}
+
+priv fn find_checksum(xs: Vec<ChecksumRange>, name: str) -> Option<ChecksumRange> {
+    for c in xs {
+        if c.name == name { return .Some(c.clone()) }
+    }
+    .None
+}
+
+priv fn diff_checksums(baseline: Vec<ChecksumRange>, candidate: Vec<ChecksumRange>, mut changes: Vec<LayoutChange>) {
+    for bc in baseline {
+        match find_checksum(candidate, bc.name) {
+            .None => changes.push(LayoutChange {
+                field: bc.name.clone(),
+                breaking: true,
+                kind: .ChecksumRemoved { name: bc.name.clone(), start: bc.start, end: bc.end },
+            }),
+            .Some(cc) => {
+                if bc.start != cc.start || bc.end != cc.end {
+                    changes.push(LayoutChange {
+                        field: bc.name.clone(),
+                        breaking: true,
+                        kind: .ChecksumRangeChanged {
+                            name: bc.name.clone(),
+                            before_start: bc.start,
+                            before_end: bc.end,
+                            after_start: cc.start,
+                            after_end: cc.end,
+                        },
+                    })
+                }
+            }
+        }
+    }
+    for cc in candidate {
+        if find_checksum(baseline, cc.name).is_none() {
+            changes.push(LayoutChange {
+                field: cc.name.clone(),
+                breaking: true,
+                kind: .ChecksumAdded { name: cc.name.clone(), start: cc.start, end: cc.end },
+            })
+        }
+    }
+}
+
+priv fn diff_features(baseline: Vec<str>, candidate: Vec<str>, mut changes: Vec<LayoutChange>) {
+    for f in baseline {
+        if !candidate.contains(f) {
+            changes.push(LayoutChange {
+                field: f.clone(),
+                breaking: false,
+                kind: .FeatureRemoved { feature: f.clone() },
+            })
+        }
+    }
+    for f in candidate {
+        if !baseline.contains(f) {
+            changes.push(LayoutChange {
+                field: f.clone(),
+                breaking: true,
+                kind: .FeatureAdded { feature: f.clone() },
+            })
+        }
+    }
+}
+
+/// Compare two `LayoutSpec` descriptions (whether from `@derive(shape.Layout)` or built at runtime).
+pub fn compare_layouts(baseline: LayoutSpec, candidate: LayoutSpec) -> LayoutDiff {
+    let changes: Vec<LayoutChange> = []
+    if baseline.total_size != candidate.total_size {
+        changes.push(LayoutChange {
+            field: "",
+            breaking: true,
+            kind: .TotalSizeChanged { before: baseline.total_size, after: candidate.total_size },
+        })
+    }
+    for bf in baseline.fields {
+        match candidate.field(bf.name) {
+            .None => changes.push(LayoutChange {
+                field: bf.name.clone(),
+                breaking: true,
+                kind: .FieldRemoved { field: bf.name.clone(), offset: bf.offset, width: bf.width() },
+            }),
+            .Some(cf) => diff_matched_field(bf, cf, mut changes),
+        }
+    }
+    for cf in candidate.fields {
+        if baseline.field(cf.name).is_none() {
+            changes.push(LayoutChange {
+                field: cf.name.clone(),
+                breaking: true,
+                kind: .FieldAdded { field: cf.name.clone(), offset: cf.offset, width: cf.width() },
+            })
+        }
+    }
+    diff_checksums(baseline.checksums, candidate.checksums, mut changes)
+    diff_features(baseline.required_features, candidate.required_features, mut changes)
+    LayoutDiff {
+        baseline_name: baseline.name.clone(),
+        candidate_name: candidate.name.clone(),
+        changes,
+    }
+}

@@ -1,0 +1,192 @@
+namespace shape
+
+// --- Public extension contract: custom codecs, read-only inspectors, invariant checks (Stage D: D5) ---
+
+/// Caller-supplied resource bounds enforced across extension codecs and inspectors.
+@derive(Copy, Eq, Show)
+pub struct ExtensionLimits {
+    pub max_input_bytes: u64 = 1_048_576
+    pub max_output_bytes: u64 = 1_048_576
+    pub max_depth: u32 = 32
+}
+
+/// Return default resource bounds for extension codecs and inspectors.
+pub fn ExtensionLimits.default() -> ExtensionLimits {
+    ExtensionLimits {}
+}
+
+/// Identity, supported versions, required features, and rewrite guarantee for an `ExtensionCodec`.
+@derive(Eq, Show)
+pub struct ExtensionCodecMeta {
+    pub id: str
+    pub supported_versions: Vec<u32>
+    pub required_features: Vec<str>
+    pub preserves_unknown: bool = false
+}
+
+/// Return `true` if `version` is supported by this codec.
+pub fn ExtensionCodecMeta.supports_version(m: ExtensionCodecMeta, version: u32) -> bool {
+    m.supported_versions.contains(version)
+}
+
+/// Return `true` if `feature` is declared on this codec.
+pub fn ExtensionCodecMeta.has_feature(m: ExtensionCodecMeta, feature: str) -> bool {
+    m.required_features.contains(feature)
+}
+
+/// Public trait implemented by third-party format codecs over caller-owned buffers.
+pub trait ExtensionCodec {
+    fn codec_meta() -> ExtensionCodecMeta
+    fn encode_ext(value: Self, version: u32, limits: ExtensionLimits, mut out: std.bytes.Bytes) fails { LayoutError }
+    /// Decode `Self` from `bytes` and return `(value, bytes_consumed)`.
+    fn decode_ext(bytes: [u8], version: u32, limits: ExtensionLimits) -> (Self, u64) fails { LayoutError }
+}
+
+/// Encode `value` with `T`'s `ExtensionCodec`, verifying codec version and `limits.max_output_bytes`.
+pub fn ext_encode<T: ExtensionCodec>(value: T, version: u32, limits: ExtensionLimits) -> Vec<u8> fails { LayoutError } {
+    let meta = ExtensionCodec.codec_meta<T>()
+    if !meta.supports_version(version) {
+        fail .UnsupportedFeature {
+            feature: "${meta.id}@v$version",
+            detail: "codec `${meta.id}` does not support version $version",
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    ExtensionCodec.encode_ext<T>(value, version, limits, mut out)?
+    if out.len() > limits.max_output_bytes {
+        fail .LimitExceeded {
+            limit: limits.max_output_bytes,
+            actual: out.len(),
+            detail: "codec `${meta.id}` output exceeded max_output_bytes",
+        }
+    }
+    out.into_vec()
+}
+
+/// Decode `T` with `T`'s `ExtensionCodec`, verifying version, input limit, and exact byte consumption.
+pub fn ext_decode<T: ExtensionCodec>(bytes: [u8], version: u32, limits: ExtensionLimits) -> T fails { LayoutError } {
+    let meta = ExtensionCodec.codec_meta<T>()
+    if !meta.supports_version(version) {
+        fail .UnsupportedFeature {
+            feature: "${meta.id}@v$version",
+            detail: "codec `${meta.id}` does not support version $version",
+        }
+    }
+    if bytes.len > limits.max_input_bytes {
+        fail .LimitExceeded {
+            limit: limits.max_input_bytes,
+            actual: bytes.len,
+            detail: "codec `${meta.id}` input exceeded max_input_bytes",
+        }
+    }
+    let (value, consumed) = ExtensionCodec.decode_ext<T>(bytes, version, limits)?
+    if consumed < bytes.len {
+        fail .TrailingBytes { expected: consumed, actual: bytes.len }
+    }
+    if consumed > bytes.len {
+        fail .Truncated { expected: consumed, actual: bytes.len }
+    }
+    value
+}
+
+/// Decode and re-encode `bytes` through `T`'s `ExtensionCodec`.
+/// Refuses unless the codec explicitly declares `preserves_unknown: true`.
+pub fn ext_rewrite<T: ExtensionCodec>(bytes: [u8], version: u32, limits: ExtensionLimits) -> Vec<u8> fails { LayoutError } {
+    let meta = ExtensionCodec.codec_meta<T>()
+    if !meta.preserves_unknown {
+        fail .UnsupportedFeature {
+            feature: "${meta.id}.preserves_unknown",
+            detail: "codec `${meta.id}` does not guarantee preservation of unknown data for rewrite",
+        }
+    }
+    let value = ext_decode<T>(bytes, version, limits)?
+    ext_encode<T>(value, version, limits)?
+}
+
+// --- Read-only fixture inspector ---
+
+/// One inspected field summary produced by a `ReadOnlyInspector`.
+@derive(Eq, Show)
+pub struct InspectedField {
+    pub name: str
+    pub start: u64
+    pub end: u64
+    pub summary: str
+}
+
+/// Structured inspection report returned by `ReadOnlyInspector` for host rendering.
+@derive(Eq, Show)
+pub struct InspectionReport {
+    pub adapter: str
+    pub spec_name: str
+    pub byte_len: u64
+    pub fields: Vec<InspectedField>
+}
+
+/// Public trait for fixture-only / read-only format adapters that inspect bytes without writing.
+pub trait ReadOnlyInspector {
+    fn adapter_name(inspector: Self) -> str
+    fn spec(inspector: Self) -> LayoutSpec
+    fn inspect(inspector: Self, bytes: [u8], limits: ExtensionLimits) -> InspectionReport fails { LayoutError }
+}
+
+/// Inspect caller-supplied `bytes` through `inspector`, enforcing input limits and layout bounds.
+pub fn inspect_fixture<I: ReadOnlyInspector>(
+    inspector: I,
+    bytes: [u8],
+    limits: ExtensionLimits,
+) -> InspectionReport fails { LayoutError } {
+    if bytes.len > limits.max_input_bytes {
+        fail .LimitExceeded {
+            limit: limits.max_input_bytes,
+            actual: bytes.len,
+            detail: "fixture input exceeded max_input_bytes",
+        }
+    }
+    let spec = ReadOnlyInspector.spec<I>(inspector)
+    spec.validate_bytes(bytes)?
+    ReadOnlyInspector.inspect<I>(inspector, bytes, limits)?
+}
+
+/// Compare a read-only inspector's layout description against a baseline `LayoutSpec`.
+pub fn compare_inspector_layout<I: ReadOnlyInspector>(inspector: I, baseline: LayoutSpec) -> LayoutDiff {
+    compare_layouts(baseline, ReadOnlyInspector.spec<I>(inspector))
+}
+
+/// Explicitly refuse rewriting a fixture through a `ReadOnlyInspector`.
+pub fn rewrite_readonly<I: ReadOnlyInspector>(inspector: I, _bytes: [u8]) -> Vec<u8> fails { LayoutError } {
+    fail .ReadOnlyAdapter {
+        adapter: ReadOnlyInspector.adapter_name<I>(inspector),
+        operation: "rewrite",
+    }
+}
+
+// --- Invariant verification callbacks ---
+
+/// Structured failure reported by an invariant check, naming the affected path and/or byte span.
+@derive(Eq, Show)
+pub struct InvariantViolation {
+    pub check_name: str
+    pub path: str
+    pub span: Option<ByteSpan>
+    pub message: str
+}
+
+/// Public trait for format-specific invariant checks (key ordering, index consistency, etc.).
+pub trait InvariantCheck {
+    fn check_name(checker: Self) -> str
+    fn check_invariant(checker: Self, bytes: [u8]) -> Option<InvariantViolation>
+}
+
+/// Run an `InvariantCheck` implementation against caller-supplied `bytes`.
+pub fn run_invariant_check<C: InvariantCheck>(checker: C, bytes: [u8]) -> Option<InvariantViolation> {
+    InvariantCheck.check_invariant<C>(checker, bytes)
+}
+
+/// Run an inline invariant callback against caller-supplied `bytes`.
+pub fn run_invariant_callback(
+    bytes: [u8],
+    check: ([u8]) -> Option<InvariantViolation>,
+) -> Option<InvariantViolation> {
+    check(bytes)
+}

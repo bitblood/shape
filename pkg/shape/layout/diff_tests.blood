@@ -1,0 +1,86 @@
+namespace shape
+
+// --- Stage D3 tests: physical layout comparison (static derive vs external runtime descriptor) ---
+
+priv fn runtime_blob_trailer_spec(size_endian: Endian) -> LayoutSpec fails { LayoutError } {
+    let b = LayoutSpec.builder("objshelf.blob", 1, 48)
+    b.magic_str("magic", 0, "OBLOB001")
+    b.fixed_bytes("blob_id", 8, 32)
+    b.field("size", 40, .U64 { endian: .Some(size_endian) })
+    b.build()?
+}
+
+test "d3 endian switch on equal length layouts flags affected field" {
+    let baseline = runtime_blob_trailer_spec(.Big)?
+    let candidate = runtime_blob_trailer_spec(.Little)?
+
+    let diff = compare_layouts(baseline, candidate)
+    assert(!diff.is_identical())
+    assert(diff.has_breaking())
+    assert(diff.affected_fields() == ["size"])
+    assert(diff.changes.len() == 1)
+    assert(diff.changes[0].kind == .EndianChanged {
+        field: "size",
+        before: .Some(.Big),
+        after: .Some(.Little),
+    })
+}
+
+test "d3 compare static derived layout with external runtime spec" {
+    let static_spec = layout_spec<BlobTrailer>()
+    let runtime_same = runtime_blob_trailer_spec(.Big)?
+    let runtime_flipped = runtime_blob_trailer_spec(.Little)?
+
+    let diff_same = compare_layouts(static_spec, runtime_same)
+    assert(diff_same.is_identical())
+    assert(!diff_same.has_breaking())
+
+    let diff_flipped = compare_layouts(static_spec, runtime_flipped)
+    assert(diff_flipped.has_breaking())
+    assert(diff_flipped.affected_fields() == ["size"])
+    assert(diff_flipped.changes.len() == 1)
+    assert(diff_flipped.changes[0].kind == .EndianChanged {
+        field: "size",
+        before: .Some(.Big),
+        after: .Some(.Little),
+    })
+}
+
+test "d3 detects magic width checksum feature and logical type changes" {
+    let b1 = LayoutSpec.builder("seg.footer", 1, 16)
+    b1.magic_str("magic", 0, "KROW")
+    b1.field_full(LayoutField {
+        name: "ts",
+        offset: 4,
+        kind: .U64 { endian: .Some(.Little) },
+        logical_type: "utc_timestamp",
+        unit: "milliseconds",
+    })
+    b1.field("crc", 12, .U32 { endian: .Some(.Little) })
+    b1.checksum("footer_crc32", 0, 12)
+    b1.feature("crc32c")
+    let s1 = b1.build()?
+
+    let b2 = LayoutSpec.builder("seg.footer", 2, 16)
+    b2.magic_str("magic", 0, "KRW2")
+    b2.field_full(LayoutField {
+        name: "ts",
+        offset: 4,
+        kind: .U64 { endian: .Some(.Little) },
+        logical_type: "utc_timestamp",
+        unit: "microseconds",
+    })
+    b2.field("crc", 12, .U32 { endian: .Some(.Little) })
+    b2.checksum("footer_crc32", 4, 12)
+    b2.feature("crc32c")
+    b2.feature("zstd_blocks")
+    let s2 = b2.build()?
+
+    let diff = compare_layouts(s1, s2)
+    assert(diff.has_breaking())
+    let affected = diff.affected_fields()
+    assert(affected.contains("magic"))
+    assert(affected.contains("ts"))
+    assert(affected.contains("footer_crc32"))
+    assert(affected.contains("zstd_blocks"))
+}

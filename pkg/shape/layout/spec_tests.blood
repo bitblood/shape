@@ -1,0 +1,252 @@
+namespace shape
+
+// --- Stage D1 & D2 tests: physical binary layout derive, validation, and ObjShelf BlobTrailer ---
+
+@derive(Copy, Eq, Show, shape.Layout)
+@shape.Layout(name: "objshelf.blob", version: 1, size: 48)
+priv struct BlobTrailer {
+    @shape.layout(offset: 0, magic: "OBLOB001")
+    pub magic: [u8; 8]
+
+    /// Fallback doc comment overridden by explicit @shape.field(description: ...).
+    @shape.field(description: "Key-independent blob identifier")
+    @shape.layout(offset: 8)
+    pub blob_id: [u8; 32]
+
+    /// Total blob payload size in bytes.
+    @shape.layout(offset: 40, endian: .Big)
+    pub size: u64
+}
+
+@derive(Copy, Eq, Show, shape.Layout)
+@shape.Layout(name: "test.mixed_scalars", version: 1, size: 28)
+priv struct MixedScalars {
+    @shape.layout(offset: 0)
+    pub tag: u8
+
+    @shape.layout(offset: 1)
+    pub delta: i8
+
+    @shape.layout(offset: 2, endian: .Little)
+    pub port: u16
+
+    @shape.layout(offset: 4, endian: .Big)
+    pub count: i32
+
+    @shape.layout(offset: 8, endian: .Little)
+    pub seq: u64
+
+    @shape.layout(offset: 16, endian: .Big)
+    pub ratio: f32
+
+    @shape.layout(offset: 20, endian: .Little)
+    pub weight: f64
+}
+
+priv fn make_objshelf_fixture(blob_id: [u8; 32], size: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("OBLOB001")
+    b.push_bytes(blob_id)
+    b.push_u64_be(size)
+    b.into_vec()
+}
+
+priv fn make_blob_id(seed: u8) -> [u8; 32] {
+    let id: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        id[i] = seed.wrapping_add(i.to_u8())
+    }
+    id
+}
+
+test "d1 objshelf blob trailer roundtrip and fixture match" {
+    let spec = layout_spec<BlobTrailer>()
+    assert(spec.name == "objshelf.blob")
+    assert(spec.version == 1)
+    assert(spec.total_size == 48)
+    assert(spec.fields.len() == 3)
+    let magic_field = spec.field("magic")
+    assert(magic_field is .Some(f) && f.description == "")
+    let blob_field = spec.field("blob_id")
+    assert(blob_field is .Some(f) && f.description == "Key-independent blob identifier")
+    let size_field = spec.field("size")
+    assert(size_field is .Some(f) && f.description == "Total blob payload size in bytes.")
+
+    let magic: [u8; 8] = [79, 66, 76, 79, 66, 48, 48, 49] // "OBLOB001"
+    let blob_id = make_blob_id(10)
+    let size: u64 = 0x0102030405060708
+    let trailer = BlobTrailer { magic, blob_id, size }
+
+    let fixture = make_objshelf_fixture(blob_id, size)
+    assert(fixture.len() == 48)
+
+    let encoded = encode_layout<BlobTrailer>(trailer)?
+    assert(encoded.len() == 48)
+    assert(encoded == fixture)
+
+    let decoded = decode_layout<BlobTrailer>(fixture)?
+    assert(decoded == trailer)
+}
+
+test "d1 objshelf rejects truncation trailing and bad magic" {
+    let blob_id = make_blob_id(42)
+    let fixture = make_objshelf_fixture(blob_id, 12345)
+
+    // Truncated (47 bytes)
+    let short = fixture.slice(0, 47)
+    let r_trunc = try decode_layout<BlobTrailer>(short)
+    assert(r_trunc is .Err(.Truncated { expected: 48, actual: 47 }))
+
+    // Trailing byte (49 bytes)
+    let long = fixture.clone()
+    long.push(0)
+    let r_trail = try decode_layout<BlobTrailer>(long)
+    assert(r_trail is .Err(.TrailingBytes { expected: 48, actual: 49 }))
+
+    // Changed magic
+    let bad_magic = fixture.clone()
+    bad_magic[7] = 50 // "OBLOB002"
+    let r_magic = try decode_layout<BlobTrailer>(bad_magic)
+    assert(r_magic is .Err(.MagicMismatch { field: "magic", offset: 0, .. }))
+
+    // Encoding rejects wrong magic in struct
+    let bad_struct = BlobTrailer {
+        magic: [79, 66, 76, 79, 66, 48, 48, 50],
+        blob_id,
+        size: 1,
+    }
+    let r_enc = try encode_layout<BlobTrailer>(bad_struct)
+    assert(r_enc is .Err(.MagicMismatch { field: "magic", .. }))
+}
+
+test "d1 mixed scalars roundtrip" {
+    let v = MixedScalars {
+        tag: 250,
+        delta: -12,
+        port: 8080,
+        count: -123456,
+        seq: 0x1122334455667788,
+        ratio: 1.5,
+        weight: -42.25,
+    }
+    let bytes = encode_layout<MixedScalars>(v)?
+    assert(bytes.len() == 28)
+    let back = decode_layout<MixedScalars>(bytes)?
+    assert(back == v)
+}
+
+test "d2 rejects overlap oob overflow inconsistent padding endian host" {
+    // 1. Overlap
+    let b_ov = LayoutSpec.builder("ov", 1, 16)
+    b_ov.fixed_bytes("a", 0, 10)
+    b_ov.field("b", 8, .U64 { endian: .Some(.Big) })
+    let r_ov = try b_ov.build()
+    assert(r_ov is .Err(.Overlap { first_field: "a", second_field: "b", .. }))
+
+    // 2. Out of bounds (exceeds total_size)
+    let b_oob = LayoutSpec.builder("oob", 1, 8)
+    b_oob.field("x", 4, .U64 { endian: .Some(.Big) })
+    let r_oob = try b_oob.build()
+    assert(r_oob is .Err(.OutOfBounds { field: "x", offset: 4, width: 8, total_size: 8 }))
+
+    // 3. Out of bounds (offset arithmetic overflow)
+    let b_of = LayoutSpec.builder("of", 1, 16)
+    b_of.field("huge", std.u64.MAX - 2, .U64 { endian: .Some(.Little) })
+    let r_of = try b_of.build()
+    assert(r_of is .Err(.OutOfBounds { field: "huge", .. }))
+
+    // 4. Inconsistent total size
+    let b_inc = LayoutSpec.builder("inc", 1, 16)
+    b_inc.field("only", 0, .U64 { endian: .Some(.Big) })
+    let r_inc = try b_inc.build()
+    assert(r_inc is .Err(.InconsistentSize { declared_size: 16, covered_end: 8 }))
+
+    // 5. Ambiguous interior padding
+    let b_pad = LayoutSpec.builder("pad", 1, 16)
+    b_pad.field("a", 0, .U32 { endian: .Some(.Big) })
+    b_pad.field("b", 8, .U64 { endian: .Some(.Big) })
+    let r_pad = try b_pad.build()
+    assert(r_pad is .Err(.AmbiguousPadding { start: 4, end: 8, .. }))
+
+    // 6. Ambiguous leading padding
+    let b_lead = LayoutSpec.builder("lead", 1, 8)
+    b_lead.field("a", 4, .U32 { endian: .Some(.Little) })
+    let r_lead = try b_lead.build()
+    assert(r_lead is .Err(.AmbiguousPadding { start: 0, end: 4, .. }))
+
+    // 7. Missing endian on multi-byte field
+    let b_end = LayoutSpec.builder("end", 1, 8)
+    b_end.field("size", 0, .U64 { endian: .None })
+    let r_end = try b_end.build()
+    assert(r_end is .Err(.MissingEndian { field: "size" }))
+
+    // 8. Host-padding-dependent field
+    let b_host = LayoutSpec.builder("host", 1, 16)
+    b_host.field("native", 0, .HostDependent { type_name: "CReprStruct" })
+    let r_host = try b_host.build()
+    assert(r_host is .Err(.HostPaddingDependent { field: "native", .. }))
+
+    // 9. Explicit padding is accepted cleanly
+    let b_ok = LayoutSpec.builder("explicit_pad", 1, 16)
+    b_ok.field("a", 0, .U32 { endian: .Some(.Big) })
+    b_ok.padding("_pad0", 4, 4)
+    b_ok.field("b", 8, .U64 { endian: .Some(.Big) })
+    let ok = b_ok.build()?
+    assert(ok.total_size == 16)
+}
+
+test "d2 static derive validator refuses overlap overflow padding and missing endian" {
+    // Missing endian on multi-byte scalar
+    let r_end = try classify_scalar_field(.U64, 0, "", "size")
+    assert(r_end is .Err(std.meta.Refused { field: "size", .. }))
+
+    // Magic on scalar refused
+    let r_mag = try classify_scalar_field(.U8, 0, "A", "tag")
+    assert(r_mag is .Err(std.meta.Refused { field: "tag", .. }))
+
+    // Overlap refused at derive time
+    let overlap_fields: Vec<ParsedLayoutField> = [
+        ParsedLayoutField { name: "a", offset: 0, width: 8, kind_tag: 8, endian_tag: 1, magic: "", description: "", logical_type: "", unit: "", is_array: false, array_len: 0, scalar: .U64 },
+        ParsedLayoutField { name: "b", offset: 4, width: 8, kind_tag: 8, endian_tag: 1, magic: "", description: "", logical_type: "", unit: "", is_array: false, array_len: 0, scalar: .U64 },
+    ]
+    assert((try validate_static_field_spans(overlap_fields)) is .Err(std.meta.Refused { field: "b", .. }))
+
+    // Ambiguous padding refused at derive time
+    let pad_fields: Vec<ParsedLayoutField> = [
+        ParsedLayoutField { name: "a", offset: 0, width: 4, kind_tag: 6, endian_tag: 1, magic: "", description: "", logical_type: "", unit: "", is_array: false, array_len: 0, scalar: .U32 },
+        ParsedLayoutField { name: "b", offset: 8, width: 4, kind_tag: 6, endian_tag: 1, magic: "", description: "", logical_type: "", unit: "", is_array: false, array_len: 0, scalar: .U32 },
+    ]
+    assert((try validate_static_field_spans(pad_fields)) is .Err(std.meta.Refused { field: "b", .. }))
+
+    // Offset + width overflow refused at derive time
+    let of_fields: Vec<ParsedLayoutField> = [
+        ParsedLayoutField { name: "huge", offset: std.u64.MAX - 2, width: 8, kind_tag: 8, endian_tag: 1, magic: "", description: "", logical_type: "", unit: "", is_array: false, array_len: 0, scalar: .U64 },
+    ]
+    assert((try validate_static_field_spans(of_fields)) is .Err(std.meta.Refused { field: "huge", .. }))
+}
+
+test "failed layout append leaves preceding records intact" {
+    let out = std.bytes.Bytes.new()
+    out.push_str("prefix")
+    let trailer = BlobTrailer { magic: [0; 8], blob_id: make_blob_id(42), size: 1024 }
+    let result = try encode_layout_into(trailer, mut out)
+    assert result is .Err(.MagicMismatch { .. })
+    assert out.view_of().to_vec() == std.bytes.of_str("prefix")
+    trailer.magic = [79, 66, 76, 79, 66, 48, 48, 49]
+    encode_layout_into(trailer, mut out)?
+    assert out.len() == 54
+    assert decode_layout<BlobTrailer>(out.view_of()[6..54])? == trailer
+}
+
+test "runtime layout checks non-text magic at a nonzero offset" {
+    let b = LayoutSpec.builder("page", 1, 5)
+    b.field("version", 0, .U8)
+    b.magic("marker", 1, [0xff, 0x00, 0x80])
+    b.field("flags", 4, .U8)
+    let spec = b.build()?
+    spec.validate_bytes([1, 0xff, 0x00, 0x80, 2])?
+    let corrupt = try spec.validate_bytes([1, 0xff, 0x01, 0x80, 2])
+    assert corrupt is .Err(.MagicMismatch { field: "marker", offset: 1, expected, actual })
+        && expected == [0xff, 0x00, 0x80] && actual == [0xff, 0x01, 0x80]
+    assert (try spec.validate_bytes([1, 0xff, 0x00, 0x80])) is .Err(.Truncated { expected: 5, actual: 4 })
+}

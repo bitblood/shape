@@ -1,0 +1,149 @@
+namespace shape
+
+// --- Format-specific rule checks: root field policies & independent reserved code namespaces (Stage D: D4) ---
+
+/// Policy for handling unknown root field tags in a format contract.
+@derive(Copy, Eq, Show)
+pub enum RootFieldPolicy {
+    /// Refuse every unknown root field.
+    RefuseAll,
+    /// Skip every unknown root field.
+    SkipAll,
+    /// Krow-style parity rule: unknown odd tags are optional metadata (skippable),
+    /// unknown even tags are required (must be refused).
+    OddSkippableEvenRequired,
+    /// Unknown tags within `[min_id, max_id]` are skippable; all others are refused.
+    RangeSkippable { min_id: u64, max_id: u64 },
+}
+
+/// Outcome of checking a root field tag against a `FormatContract`.
+@derive(Copy, Eq, Show)
+pub enum RootFieldVerdict {
+    Known,
+    SkipOptional,
+}
+
+/// One reserved or retired numeric code within a namespace.
+@derive(Eq, Show)
+pub struct ReservedCodeEntry {
+    pub code: u64
+    pub reason: str
+}
+
+/// Independent namespace of reserved/retired numeric codes (e.g. `"packing"` vs `"column_type"`).
+@derive(Eq, Show)
+pub struct ReservedCodes {
+    pub namespace_name: str
+    pub entries: Vec<ReservedCodeEntry>
+}
+
+/// Create a new empty reserved-code namespace.
+pub fn ReservedCodes.new(namespace_name: str) -> ReservedCodes {
+    ReservedCodes {
+        namespace_name: namespace_name.clone(),
+        entries: [],
+    }
+}
+
+/// Mark `code` as reserved/retired in this namespace with an explanation.
+pub fn ReservedCodes.reserve(mut r: ReservedCodes, code: u64, reason: str) {
+    for e in r.entries {
+        if e.code == code { return }
+    }
+    r.entries.push(ReservedCodeEntry { code, reason: reason.clone() })
+}
+
+/// Return `true` if `code` is reserved in this namespace.
+pub fn ReservedCodes.is_reserved(r: ReservedCodes, code: u64) -> bool {
+    for e in r.entries {
+        if e.code == code { return true }
+    }
+    false
+}
+
+/// Fail with `LayoutError.ReservedCode` if `code` is reserved in this namespace.
+pub fn ReservedCodes.check(r: ReservedCodes, code: u64) fails { LayoutError } {
+    for e in r.entries {
+        if e.code == code {
+            fail .ReservedCode {
+                namespace_name: r.namespace_name.clone(),
+                code,
+                reason: e.reason.clone(),
+            }
+        }
+    }
+}
+
+/// Format-specific compatibility contract: root field policy + independent code namespaces.
+@derive(Eq, Show)
+pub struct FormatContract {
+    pub name: str
+    pub root_policy: RootFieldPolicy
+    pub known_root_fields: Vec<u64>
+    pub namespaces: Vec<ReservedCodes>
+}
+
+/// Create a new format contract with the given name and unknown-root-field policy.
+pub fn FormatContract.new(name: str, root_policy: RootFieldPolicy) -> FormatContract {
+    FormatContract {
+        name: name.clone(),
+        root_policy,
+        known_root_fields: [],
+        namespaces: [],
+    }
+}
+
+/// Register a known root field tag.
+pub fn FormatContract.add_known_root_field(mut c: FormatContract, field_id: u64) {
+    if !c.known_root_fields.contains(field_id) {
+        c.known_root_fields.push(field_id)
+    }
+}
+
+/// Register a whole `ReservedCodes` namespace on this contract.
+pub fn FormatContract.add_namespace(mut c: FormatContract, move ns: ReservedCodes) {
+    c.namespaces.push(move ns)
+}
+
+/// Reserve `code` inside `namespace_name`, creating the namespace if it does not yet exist.
+pub fn FormatContract.reserve_code(mut c: FormatContract, namespace_name: str, code: u64, reason: str) {
+    for ns in mut c.namespaces {
+        if ns.namespace_name == namespace_name {
+            ns.reserve(code, reason)
+            return
+        }
+    }
+    let ns = ReservedCodes.new(namespace_name)
+    ns.reserve(code, reason)
+    c.namespaces.push(move ns)
+}
+
+/// Check a root field tag: known fields succeed as `.Known`, optional unknown fields as
+/// `.SkipOptional`, and required unknown fields fail with `LayoutError.UnsupportedFeature`.
+pub fn FormatContract.check_root_field(c: FormatContract, field_id: u64) -> RootFieldVerdict fails { LayoutError } {
+    if c.known_root_fields.contains(field_id) {
+        return .Known
+    }
+    let skippable = match c.root_policy {
+        .RefuseAll => false,
+        .SkipAll => true,
+        .OddSkippableEvenRequired => (field_id % 2) == 1,
+        .RangeSkippable { min_id, max_id } => field_id >= min_id && field_id <= max_id,
+    }
+    if skippable {
+        return .SkipOptional
+    }
+    fail .UnsupportedFeature {
+        feature: "${c.name}.root_field.$field_id",
+        detail: "unknown required root field $field_id refused by `${c.name}` contract",
+    }
+}
+
+/// Check `code` against the independent reserved-code namespace `namespace_name`.
+pub fn FormatContract.check_code(c: FormatContract, namespace_name: str, code: u64) fails { LayoutError } {
+    for ns in c.namespaces {
+        if ns.namespace_name == namespace_name {
+            ns.check(code)?
+        }
+    }
+}
