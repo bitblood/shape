@@ -2,7 +2,7 @@ namespace shape
 
 // --- Reading JSON Schema ---
 
-priv struct SchemaImportCtx {
+priv struct SchemaImportContext {
     root_id: str = "root"
     legacy_defs: bool = false
     reserved: Vec<str> = []
@@ -18,7 +18,7 @@ priv struct SchemaImportCtx {
 // `Address.inline_1`, or `inline_1` in the root. So the names in a definition do not depend on the
 // rest of the document, and two imports can be included together. Reserve all explicit definition
 // keys before assigning the first one.
-priv fn SchemaImportCtx.next_id(mut ic: SchemaImportCtx) -> str {
+priv fn SchemaImportContext.next_id(mut ic: SchemaImportContext) -> str {
     loop {
         ic.anon_counter += 1
         let id = if ic.owner is .Some(owner) { "$owner.inline_${ic.anon_counter}" } else { "inline_${ic.anon_counter}" }
@@ -28,8 +28,8 @@ priv fn SchemaImportCtx.next_id(mut ic: SchemaImportCtx) -> str {
     }
 }
 
-priv fn SchemaImportCtx.define(
-    mut ic: SchemaImportCtx,
+priv fn SchemaImportContext.define(
+    mut ic: SchemaImportContext,
     requested: Option<str>,
     move kind: TypeKind,
     move metadata: Metadata,
@@ -48,7 +48,7 @@ priv fn SchemaImportCtx.define(
     .Named { id: id }
 }
 
-priv fn SchemaImportCtx.resolve_ref_id(ic: SchemaImportCtx, uri: str) -> str fails { Error } {
+priv fn SchemaImportContext.resolve_ref_id(ic: SchemaImportContext, uri: str) -> str fails { Error } {
     if uri == "#" {
         return ic.root_id.clone()
     }
@@ -74,7 +74,7 @@ priv fn SchemaImportCtx.resolve_ref_id(ic: SchemaImportCtx, uri: str) -> str fai
 }
 
 priv fn import_fields_from_object(
-    mut ic: SchemaImportCtx,
+    mut ic: SchemaImportContext,
     obj: std.json.Value,
     tag: Option<str>,
     depth: u64,
@@ -132,7 +132,7 @@ priv fn with_nullability(move ty: TypeRef, nullable: bool) -> TypeRef {
 // TypeRef has no place for its own constraints. Materialize a value type
 // wherever a constrained schema appears without a containing FieldSchema.
 priv fn import_standalone(
-    mut ic: SchemaImportCtx,
+    mut ic: SchemaImportContext,
     node: std.json.Value,
     name: Option<str>,
     depth: u64,
@@ -161,7 +161,7 @@ priv fn import_standalone(
 
 // The last value holds the annotations of the node, unless a new definition already has them.
 priv fn import_schema_node(
-    mut ic: SchemaImportCtx,
+    mut ic: SchemaImportContext,
     node: std.json.Value,
     name: Option<str>,
     depth: u64,
@@ -297,7 +297,7 @@ pub fn Description.from_json_schema_value(doc: std.json.Value) -> Description fa
         fail Error.single("", .UnsupportedProfile, "cannot combine definitions and $$defs")
     }
     let key = if legacy { "definitions" } else { "$$defs" }
-    let ic = SchemaImportCtx { legacy_defs: legacy }
+    let ic = SchemaImportContext { legacy_defs: legacy }
     if doc.get_view(key) is .Some(defs) {
         let .Object { keys, .. } = defs else {
             fail Error.single("", .Decode, "definitions must be an object")
@@ -791,7 +791,7 @@ priv fn import_string_enum(node: std.json.Value, ev: std.json.Value, depth: u64)
 }
 
 priv fn import_enum_branches(
-    mut ic: SchemaImportCtx,
+    mut ic: SchemaImportContext,
     branches: [std.json.Value],
     depth: u64,
 ) -> TypeKind fails { Error } {

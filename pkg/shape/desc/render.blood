@@ -131,7 +131,7 @@ priv fn ref_uri_for(id: str, root_id: Option<str>) -> str {
     "#/$$defs/${shape.internal.escape_ref_fragment(id)}"
 }
 
-priv struct RenderCtx {
+priv struct RenderContext {
     root_id: Option<str>
     // For `Profile.LlmStrict`: no limits, formats or defaults, every key required and no others allowed.
     strict: bool
@@ -141,7 +141,7 @@ priv fn push_type_ref(
     mut o: std.json.ObjectBuilder,
     ty: TypeRef,
     c: Constraints,
-    d: Description, ctx: RenderCtx,
+    d: Description, ctx: RenderContext,
     mut b: RenderBudget,
 ) fails { Error } {
     budget_enter(mut b)?
@@ -209,7 +209,7 @@ priv fn push_type_ref(
     budget_leave(mut b)
 }
 
-priv fn render_field(f: FieldSchema, d: Description, ctx: RenderCtx, mut b: RenderBudget) -> std.json.Value fails { Error } {
+priv fn render_field(f: FieldSchema, d: Description, ctx: RenderContext, mut b: RenderBudget) -> std.json.Value fails { Error } {
     budget_enter(mut b)?
     let o = std.json.object()
     if ctx.strict {
@@ -233,7 +233,7 @@ priv fn render_record_body(
     fields: [FieldSchema],
     tag: Option<(str, str)>,
     deny_unknown_fields: bool,
-    d: Description, ctx: RenderCtx,
+    d: Description, ctx: RenderContext,
     mut b: RenderBudget,
 ) fails { Error } {
     obj_push(mut o, "type", json_str_val("object", mut b)?, mut b)?
@@ -286,7 +286,7 @@ priv fn render_enum_body(
     variants: [VariantSchema],
     tag: Option<str>,
     deny_unknown_fields: bool,
-    d: Description, ctx: RenderCtx,
+    d: Description, ctx: RenderContext,
     mut b: RenderBudget,
 ) fails { Error } {
     if tag.is_none() && all_unit_variants(variants) {
@@ -323,7 +323,7 @@ priv fn render_enum_body(
 priv fn render_type_schema(
     mut o: std.json.ObjectBuilder,
     ts: TypeSchema,
-    d: Description, ctx: RenderCtx,
+    d: Description, ctx: RenderContext,
     mut b: RenderBudget,
 ) fails { Error } {
     budget_enter(mut b)?
@@ -350,7 +350,7 @@ priv fn render_type_schema(
 priv fn render_draft_2020_12(d: Description) -> std.json.Value fails { Error } {
     let b = RenderBudget {}
     let root_id: Option<str> = if d.root is .Named { id } { .Some(id.clone()) } else { .None }
-    let ctx = RenderCtx { root_id, strict: false }
+    let ctx = RenderContext { root_id, strict: false }
     let root_obj = std.json.object()
     obj_push(mut root_obj, "$$schema", json_str_val(DRAFT_2020_12_URI, mut b)?, mut b)?
     if ctx.root_id is .Some(id) {
@@ -367,7 +367,7 @@ priv fn render_draft_2020_12(d: Description) -> std.json.Value fails { Error } {
 // Add the used definitions, except the root, in the order of the description.
 priv fn finish_document(
     move root: std.json.ObjectBuilder,
-    d: Description, ctx: RenderCtx,
+    d: Description, ctx: RenderContext,
     used: [bool],
     mut b: RenderBudget,
 ) -> std.json.Value fails { Error } {
@@ -531,7 +531,7 @@ priv fn render_llm_strict(d: Description) -> std.json.Value fails { Error } {
     validate_strict_type_schema(d, d.defs[root_idx], mut walker, 0)?
 
     let b = RenderBudget {}
-    let ctx = RenderCtx { root_id: .Some(d.defs[root_idx].id.clone()), strict: true }
+    let ctx = RenderContext { root_id: .Some(d.defs[root_idx].id.clone()), strict: true }
     let root_obj = std.json.object()
     render_type_schema(mut root_obj, d.defs[root_idx], d, ctx, mut b)?
     // The walk above marked everything the root record uses.
