@@ -125,7 +125,7 @@ test "two fields cannot share a name or alias" {
     assert_refused(try base.clone().field(Field.str("a")).build(), "app.Form", "a")
     assert_refused(try base.clone().field(Field.str("b")).build(), "app.Form", "b")
     assert_refused(try base.clone().field(Field.str("c").alias("b")).build(), "app.Form", "b")
-    assert_refused(try base.clone().field(Field.str("c").rename("a")).build(), "app.Form", "a")
+    assert_refused(try base.clone().field(Field.str("c").name("a")).build(), "app.Form", "a")
     assert_refused(try one_field(Field.str("a").alias("a")), "app.Form", "a")
     assert base.field(Field.str("c").alias("d")).build()?.is_valid_json(r#"{"b":"1","d":"2"}"#)
 
@@ -180,8 +180,8 @@ test "an import keeps contradictory limits and keywords for other types" {
 
 @derive(Schema, Copy)
 priv struct ConflictingLimits {
-    @shape.Number(min: 5)
-    @shape.Decimal(max: "4.5")
+    @shape.number(min: 5)
+    @shape.decimal(max: "4.5")
     n: f64
 }
 

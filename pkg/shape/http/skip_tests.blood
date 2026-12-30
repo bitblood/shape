@@ -97,7 +97,7 @@ test "skipped inputs of every kind answer exactly like http.Api" {
 
 test "skipped inputs appear in OpenAPI only as an untyped path parameter" {
     let doc = Skipping.Http.openapi()?
-    assert std.json.encode(doc.get("paths")?.get("/drafts/{id}")?.get("post")?) == r#"{"operationId":"save","parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],"responses":{"200":{"description":"OK"}}}"#
+    assert std.json.encode(doc.get("paths")?.get("/drafts/{id}")?.get("post")?) == r#"{"operationId":"save","parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],"responses":{"200":{"description":"OK","content":{"text/plain":{"schema":{"type":"string"}}}}}}"#
     assert doc.get_view("components").is_none()
 }
 
@@ -106,7 +106,7 @@ test "skipped inputs appear in OpenAPI only as an untyped path parameter" {
 @derive(Copy, http.ParamValue, shape.Schema)
 @shape.Schema(transparent)
 pub struct Size {
-    @shape.Number(min: 2)
+    @shape.number(min: 2)
     pub value: u8
 }
 

@@ -39,7 +39,7 @@ priv fn read_slot_rules(
         refuse_borrowed_field(s, f)?
         let (carrier, inner) = unwrap_field_carrier(s, f.ty, allow_patch, f.name)?
         let (kind, ord) = classify_unwrapped_ty(s, inner, f.name)?
-        // `@shape.List` is about the collection. Every other rule is about its items.
+        // `@shape.list` is about the collection. Every other rule is about its items.
         let item: Option<ItemTarget> = if rule == .List { .None } else { item_target(s, inner, kind, f.name)? }
         let checked = match item { .Some(it) => it.kind, .None => kind }
         if item.is_some() && (checked == .Vec || checked == .Map) {
@@ -590,35 +590,6 @@ priv fn mk_rules_call(
 ) -> std.meta.Expr {
     let rules = std.meta.push_ty(mut b, .Named { def: custom.rules, args: [self_ty] })
     std.meta.push_expr(mut b, .Call { callee, type_args: [rules, custom.base], has_member: false, member: "", args })
-}
-
-// `None` marks a field without a third-party type.
-priv fn third_party_rules(fields: Vec<ParsedField>, uses: ThirdPartyUses, self_ty: std.meta.Ty) -> Vec<Option<SlotRule>> {
-    let out: Vec<Option<SlotRule>> = []
-    for f in fields {
-        let .Some(custom) = f.custom.clone() else {
-            out.push(.None)
-            continue
-        }
-        let check: SlotCheck = .ThirdParty { custom, uses, self_ty }
-        out.push(.Some(SlotRule { slot: f.slot, name: f.name.clone(), carrier: f.carrier, kind: f.target_kind, item: f.item, check }))
-    }
-    out
-}
-
-/// Build `impl shape.ThirdPartyRules` for `derive_core`. Models without third-party fields get
-/// one that does nothing.
-priv fn build_third_party_fns(
-    s: std.meta.Schema,
-    parsed: ParsedTarget,
-    mut b: std.meta.Builder,
-    checks: CheckUses,
-    uses: ThirdPartyUses,
-    self_ty: std.meta.Ty,
-) -> Vec<std.meta.ImplFn> {
-    let groups: Vec<Vec<Option<SlotRule>>> = [third_party_rules(v.fields, uses, self_ty) for v in parsed.variants]
-    if parsed.variants.len() == 0 { groups.push(third_party_rules(parsed.fields, uses, self_ty)) }
-    build_check_fns(s, mut b, checks, groups, true)
 }
 
 // --- Derives an annotation package uses ---

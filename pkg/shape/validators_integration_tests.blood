@@ -117,23 +117,23 @@ test "json_schema emits all 12 new format defs with their JSON Schema format nam
 
 @derive(shape.Schema)
 pub struct TextRulesModel {
-    @shape.Str(contains: "core")
+    @shape.str(contains: "core")
     pub contains_field: str
-    @shape.Str(not_blank: true)
+    @shape.str(not_blank: true)
     pub not_blank_field: str
-    @shape.Str(ascii: true)
+    @shape.str(ascii: true)
     pub ascii_field: str
-    @shape.Str(alphanumeric: true)
+    @shape.str(alphanumeric: true)
     pub alnum_field: str
-    @shape.Str(lowercase: true)
+    @shape.str(lowercase: true)
     pub lower_field: str
-    @shape.Str(uppercase: true)
+    @shape.str(uppercase: true)
     pub upper_field: str
-    @shape.Str(not_blank: true, alphanumeric: true)
+    @shape.str(not_blank: true, alphanumeric: true)
     pub opt_code: Option<str>
-    @shape.Str(contains: "v", ascii: true, lowercase: true)
+    @shape.str(contains: "v", ascii: true, lowercase: true)
     pub tags: Vec<str>
-    @shape.Str(contains: "api")
+    @shape.str(contains: "api")
     pub endpoint: shape.Slug
 }
 

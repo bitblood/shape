@@ -4,19 +4,19 @@ namespace shape_annotations
 
 @derive(shape.Schema, Eq)
 pub struct Signup {
-    @shape.Str(min_len: 2, max_len: 50)
+    @shape.str(min_len: 2, max_len: 50)
     pub name: str
 
-    @shape.Number(min: 18)
+    @shape.number(min: 18)
     pub age: u8
 
-    @shape.Decimal(min: "0.01", multiple_of: "0.01")
+    @shape.decimal(min: "0.01", multiple_of: "0.01")
     pub price: f64
 
-    @shape.List(min_items: 1, unique_items: true)
+    @shape.list(min_items: 1, unique_items: true)
     pub tags: Vec<str>
 
-    @shape.Schema(rename: "emailAddress")
+    @shape.field(name: "emailAddress")
     pub email: shape.Email
 }
 
@@ -49,14 +49,14 @@ test "one derive reads, checks and describes the example from the spec" {
 
 @derive(shape.Schema, Copy)
 pub struct Reading {
-    @shape.Number(min: -10, max: 10)
+    @shape.number(min: -10, max: 10)
     pub level: i16
-    @shape.Decimal(gt: "0", lt: "1")
+    @shape.decimal(gt: "0", lt: "1")
     pub ratio: f64
-    @shape.Number(max: 5)
+    @shape.number(max: 5)
     pub extra: Option<u8>
-    @shape.Number(min: 1)
-    @shape.Decimal(max: "9.5")
+    @shape.number(min: 1)
+    @shape.decimal(max: "9.5")
     pub both: std.FieldPatch<f32>
 }
 
@@ -71,11 +71,11 @@ test "a valid scalar model with every number carrier allocates nothing" {
 
 @derive(shape.Schema, Eq)
 pub struct Edit {
-    @shape.Str(min_len: 2)
+    @shape.str(min_len: 2)
     pub name: std.FieldPatch<str>
-    @shape.Str(starts_with: "a")
+    @shape.str(starts_with: "a")
     pub email: std.FieldPatch<shape.Email>
-    @shape.List(max_items: 1)
+    @shape.list(max_items: 1)
     pub tags: std.FieldPatch<Vec<str>>
 }
 
@@ -122,15 +122,15 @@ pub struct Plain { pub value: f64 }
 
 @derive(shape.Schema)
 pub struct Maybe {
-    @shape.Str(min_len: 2, ends_with: "z")
+    @shape.str(min_len: 2, ends_with: "z")
     pub text: Option<str>
-    @shape.Number(gt: 1)
+    @shape.number(gt: 1)
     pub number: Option<i64>
-    @shape.Decimal(multiple_of: "0.5")
+    @shape.decimal(multiple_of: "0.5")
     pub amount: Option<f32>
-    @shape.List(unique_items: true)
+    @shape.list(unique_items: true)
     pub list: Option<Vec<i32>>
-    @shape.List(min_items: 1)
+    @shape.list(min_items: 1)
     pub map: Option<Map<str, u8>>
 }
 
@@ -155,17 +155,17 @@ pub enum Event {
     Ping,
     Joined {
         pub note: str
-        @shape.Str(min_len: 3)
+        @shape.str(min_len: 3)
         pub name: str
-        @shape.Number(max: 9)
+        @shape.number(max: 9)
         pub seats: Option<u8>
     },
     Paid {
-        @shape.Decimal(min: "0.5")
+        @shape.decimal(min: "0.5")
         pub amount: f64
-        @shape.Str(max_len: 2)
+        @shape.str(max_len: 2)
         pub code: str
-        @shape.List(max_items: 1)
+        @shape.list(max_items: 1)
         pub items: Vec<str>
     },
 }
@@ -174,11 +174,11 @@ pub enum Event {
 @shape.Schema(tag: "kind")
 pub enum Tagged {
     Named {
-        @shape.Str(min_len: 3)
+        @shape.str(min_len: 3)
         pub name: str
     },
     Sized {
-        @shape.Number(min: 5)
+        @shape.number(min: 5)
         pub size: u32
     },
 }
@@ -207,19 +207,19 @@ test "each enum payload field runs its own rules" {
 
 @derive(shape.Schema)
 @shape.Schema(transparent)
-pub struct Code { @shape.Str(min_len: 3) pub value: str }
+pub struct Code { @shape.str(min_len: 3) pub value: str }
 
 @derive(shape.Schema, Copy)
 @shape.Schema(transparent)
-pub struct Percent { @shape.Number(max: 100) pub value: u8 }
+pub struct Percent { @shape.number(max: 100) pub value: u8 }
 
 @derive(shape.Schema, Copy)
 @shape.Schema(transparent)
-pub struct Rate { @shape.Decimal(lt: "1") pub value: f64 }
+pub struct Rate { @shape.decimal(lt: "1") pub value: f64 }
 
 @derive(shape.Schema)
 @shape.Schema(transparent)
-pub struct Names { @shape.List(min_items: 1) pub value: Vec<Code> }
+pub struct Names { @shape.list(min_items: 1) pub value: Vec<Code> }
 
 @derive(shape.Schema)
 pub struct Wrapped {
@@ -245,14 +245,14 @@ test "a transparent wrapper carries the rule of its inner field" {
 
 @derive(shape.Schema, Copy)
 pub struct Joined {
-    @shape.Number(min: 1, lt: 10, multiple_of: 3)
-    @shape.Decimal(gt: "1", max: "9.5", multiple_of: "0.5")
+    @shape.number(min: 1, lt: 10, multiple_of: 3)
+    @shape.decimal(gt: "1", max: "9.5", multiple_of: "0.5")
     pub mixed: f64
-    @shape.Number(min: 5)
-    @shape.Decimal(min: "2", max: "18446744073709551614")
+    @shape.number(min: 5)
+    @shape.decimal(min: "2", max: "18446744073709551614")
     pub wide: u64
-    @shape.Number(multiple_of: 4)
-    @shape.Decimal(gt: "0")
+    @shape.number(multiple_of: 4)
+    @shape.decimal(gt: "0")
     pub step: u32
 }
 
@@ -275,14 +275,14 @@ test "Number and Decimal on one field both validate and describe the tighter bou
 
 @derive(shape.Schema, Copy)
 pub struct Widths {
-    @shape.Number(max: 1) pub a: i8
-    @shape.Number(max: 2) pub b: i16
-    @shape.Number(max: 3) pub c: i32
-    @shape.Number(max: 4) pub d: i64
-    @shape.Decimal(max: "5") pub e: u8
-    @shape.Decimal(max: "6") pub f: u16
-    @shape.Decimal(max: "7") pub g: u32
-    @shape.Decimal(max: "8") pub h: u64
+    @shape.number(max: 1) pub a: i8
+    @shape.number(max: 2) pub b: i16
+    @shape.number(max: 3) pub c: i32
+    @shape.number(max: 4) pub d: i64
+    @shape.decimal(max: "5") pub e: u8
+    @shape.decimal(max: "6") pub f: u16
+    @shape.decimal(max: "7") pub g: u32
+    @shape.decimal(max: "8") pub h: u64
 }
 
 test "every integer width reads its own field and limit" {
@@ -303,8 +303,8 @@ pub trait Record {}
 
 @derive(Record)
 pub struct Bundled {
-    @shape.Schema(rename: "n")
-    @shape.Str(min_len: 2)
+    @shape.field(name: "n")
+    @shape.str(min_len: 2)
     pub name: str
 }
 
@@ -319,25 +319,25 @@ test "an application bundle keeps the options and rules of shape.Schema" {
 // would run another field's rule.
 @derive(shape.Schema)
 pub struct EveryOption {
-    @shape.List(unique_items: true) pub l3: Vec<str>
-    @shape.Str(min_len: 2) pub s1: str
+    @shape.list(unique_items: true) pub l3: Vec<str>
+    @shape.str(min_len: 2) pub s1: str
     pub free: str
-    @shape.Number(min: 5) pub n1: u8
-    @shape.Decimal(lt: "2.5") pub d4: f64
-    @shape.Str(max_len: 2) pub s2: str
-    @shape.Number(gt: 5) pub n2: i64
+    @shape.number(min: 5) pub n1: u8
+    @shape.decimal(lt: "2.5") pub d4: f64
+    @shape.str(max_len: 2) pub s2: str
+    @shape.number(gt: 5) pub n2: i64
     pub open: u8
-    @shape.List(min_items: 1) pub l1: Vec<u8>
-    @shape.Decimal(min: "0.5") pub d1: f32
-    @shape.Number(max: 5) pub n3: f64
-    @shape.Str(starts_with: "a") pub s3: str
-    @shape.Decimal(multiple_of: "0.25") pub d5: f64
-    @shape.Number(lt: 5) pub n4: i32
-    @shape.List(max_items: 1) pub l2: Map<str, bool>
-    @shape.Decimal(gt: "0.5") pub d2: f64
-    @shape.Number(multiple_of: 5) pub n5: u16
-    @shape.Str(ends_with: "z") pub s4: str
-    @shape.Decimal(max: "2.5") pub d3: f64
+    @shape.list(min_items: 1) pub l1: Vec<u8>
+    @shape.decimal(min: "0.5") pub d1: f32
+    @shape.number(max: 5) pub n3: f64
+    @shape.str(starts_with: "a") pub s3: str
+    @shape.decimal(multiple_of: "0.25") pub d5: f64
+    @shape.number(lt: 5) pub n4: i32
+    @shape.list(max_items: 1) pub l2: Map<str, bool>
+    @shape.decimal(gt: "0.5") pub d2: f64
+    @shape.number(multiple_of: 5) pub n5: u16
+    @shape.str(ends_with: "z") pub s4: str
+    @shape.decimal(max: "2.5") pub d3: f64
 }
 
 test "every rule option rejects its own violation in a model of mixed kinds" {
@@ -373,19 +373,19 @@ pub fn is_code(c: HexCode) -> bool { c.value.starts_with("0x") }
 pub struct HexCode { pub value: str }
 
 @derive(shape.Schema)
-@shape.Schema(rename_all: "camelCase", deny_unknown_fields, title: "All", deprecated, read_only)
+@shape.Schema(field_case: .CamelCase, deny_unknown_fields, title: "All", deprecated, read_only)
 pub struct Options {
     pub two_words: u8
-    @shape.Schema(rename: "a/b~c", alias: "abc", title: "Escaped")
-    @shape.Number(max: 3)
+    @shape.field(name: "a/b~c", alias: "abc", title: "Escaped")
+    @shape.number(max: 3)
     pub renamed: u8
-    @shape.Schema(default)
+    @shape.field(default)
     pub filled: u8
-    @shape.Schema(omit_empty)
+    @shape.field(omit_empty)
     pub hidden: str
-    @shape.Schema(check: is_even, message: "Use an even number")
+    @shape.field(check: is_even, message: "Use an even number")
     pub even: u8
-    @shape.Schema(deprecated, write_only)
+    @shape.field(deprecated, write_only)
     pub old: HexCode
 }
 
@@ -414,11 +414,11 @@ test "every shape.Schema option changes the result" {
 @shape.Schema(examples: r#"[{"name":"Ada"}]"#)
 pub struct Sampled {
     /// The full name.
-    @shape.Schema(examples: r#"["Ada", "Grace"]"#)
+    @shape.field(examples: r#"["Ada", "Grace"]"#)
     pub name: str
-    @shape.Schema(examples: "[18, 1.50]")
+    @shape.field(examples: "[18, 1.50]")
     pub score: Option<f64>
-    @shape.Schema(examples: r##"[{"$ref": "#/nowhere"}, null]"##)
+    @shape.field(examples: r##"[{"$ref": "#/nowhere"}, null]"##)
     pub color: HexCode
     pub plain: bool
 }
@@ -442,14 +442,14 @@ test "the LLM profile leaves examples out" {
 
 @derive(shape.Schema, Copy)
 pub struct Extremes {
-    @shape.Decimal(gt: "-128", lt: "127") pub a: i8
-    @shape.Decimal(min: "-32767", max: "32766") pub b: i16
-    @shape.Decimal(gt: "-2147483648", max: "2147483646") pub c: i32
-    @shape.Decimal(gt: "-9223372036854775808", max: "9223372036854775806") pub d: i64
-    @shape.Number(min: 1, max: 254) pub e: u8
-    @shape.Number(gt: 0, lt: 65535) pub f: u16
-    @shape.Number(min: 1, max: 4294967294) pub g: u32
-    @shape.Decimal(min: "9223372036854775808", lt: "18446744073709551615") pub h: u64
+    @shape.decimal(gt: "-128", lt: "127") pub a: i8
+    @shape.decimal(min: "-32767", max: "32766") pub b: i16
+    @shape.decimal(gt: "-2147483648", max: "2147483646") pub c: i32
+    @shape.decimal(gt: "-9223372036854775808", max: "9223372036854775806") pub d: i64
+    @shape.number(min: 1, max: 254) pub e: u8
+    @shape.number(gt: 0, lt: 65535) pub f: u16
+    @shape.number(min: 1, max: 4294967294) pub g: u32
+    @shape.decimal(min: "9223372036854775808", lt: "18446744073709551615") pub h: u64
 }
 
 @derive(shape.Schema, Copy)
@@ -480,10 +480,10 @@ test "limits hold at both ends of every integer width" {
 
 @derive(shape.Schema, Copy)
 pub struct Floats {
-    @shape.Decimal(min: "0.1", max: "0.3") pub tenth: f64
-    @shape.Decimal(gt: "0.1", lt: "0.3") pub open: f32
-    @shape.Number(min: 0) pub zero: f64
-    @shape.Number(gt: 0) pub positive: f64
+    @shape.decimal(min: "0.1", max: "0.3") pub tenth: f64
+    @shape.decimal(gt: "0.1", lt: "0.3") pub open: f32
+    @shape.number(min: 0) pub zero: f64
+    @shape.number(gt: 0) pub positive: f64
 }
 
 test "float limits compare as written, just inside and just outside" {
@@ -504,8 +504,8 @@ test "float limits compare as written, just inside and just outside" {
 
 @derive(shape.Schema)
 pub struct Text {
-    @shape.Str(min_len: 2, max_len: 2) pub pair: str
-    @shape.Str(starts_with: "é", ends_with: "👍") pub edges: Option<str>
+    @shape.str(min_len: 2, max_len: 2) pub pair: str
+    @shape.str(starts_with: "é", ends_with: "👍") pub edges: Option<str>
 }
 
 test "text limits count Unicode scalar values" {
@@ -525,7 +525,7 @@ test "text limits count Unicode scalar values" {
 
 @derive(shape.Schema)
 pub struct Lists {
-    @shape.List(min_items: 1, max_items: 2, unique_items: true) pub list: Vec<str>
+    @shape.list(min_items: 1, max_items: 2, unique_items: true) pub list: Vec<str>
 }
 
 test "list limits hold for empty, single, full and duplicate lists" {
@@ -538,20 +538,20 @@ test "list limits hold for empty, single, full and duplicate lists" {
 
 @derive(shape.Schema)
 pub struct Defaults {
-    @shape.Str(min_len: 2) pub text: str = "ab"
-    @shape.Number(min: 2) pub number: u8 = 2
-    @shape.Decimal(max: "0.5") pub amount: f64 = 0.5
-    @shape.List(max_items: 1) @shape.Str(min_len: 2) pub list: Vec<str> = []
+    @shape.str(min_len: 2) pub text: str = "ab"
+    @shape.number(min: 2) pub number: u8 = 2
+    @shape.decimal(max: "0.5") pub amount: f64 = 0.5
+    @shape.list(max_items: 1) @shape.str(min_len: 2) pub list: Vec<str> = []
 }
 
 @derive(shape.Schema)
 pub struct BrokenDefaults {
-    @shape.Str(min_len: 2) pub text: str = "a"
-    @shape.Number(min: 2) pub number: u8 = 1
+    @shape.str(min_len: 2) pub text: str = "a"
+    @shape.number(min: 2) pub number: u8 = 1
 }
 
 @derive(shape.Schema, Copy)
-pub struct BrokenFloatDefault { @shape.Decimal(max: "0.5") pub amount: f64 = 0.6 }
+pub struct BrokenFloatDefault { @shape.decimal(max: "0.5") pub amount: f64 = 0.6 }
 
 test "defaulted fields check the value they end up with" {
     agree<Defaults>("{}", "")?
@@ -582,14 +582,14 @@ pub struct Empty {}
 pub struct Untouched { pub name: str, pub sizes: Vec<u8>, pub email: Option<shape.Email> }
 
 @derive(shape.Schema)
-pub struct Single { @shape.Str(min_len: 1) pub only: str }
+pub struct Single { @shape.str(min_len: 1) pub only: str }
 
 @derive(shape.Schema)
 pub struct Ranges {
-    @shape.Number(max: 1) pub first: u8
-    @shape.Number(max: 2) pub second: u8
-    @shape.Str(min_len: 1) pub short: str
-    @shape.Str(min_len: 3) pub long: str
+    @shape.number(max: 1) pub first: u8
+    @shape.number(max: 2) pub second: u8
+    @shape.str(min_len: 1) pub short: str
+    @shape.str(min_len: 3) pub long: str
 }
 
 test "models with no fields, no rules, one field or repeated types keep their own rules" {
@@ -608,10 +608,10 @@ test "models with no fields, no rules, one field or repeated types keep their ow
 @shape.Schema(tag: "kind")
 pub enum Shapes {
     Dot,
-    Label { @shape.Str(max_len: 2) pub text: str, pub size: u8 },
+    Label { @shape.str(max_len: 2) pub text: str, pub size: u8 },
     Plain { pub text: str, pub size: u8 },
-    Box { pub text: str, @shape.Number(max: 9) pub size: u8, @shape.List(max_items: 1) @shape.Number(min: 1) pub sides: Vec<u8> },
-    Line { @shape.Decimal(gt: "0") pub size: f64, @shape.Str(min_len: 3) pub text: str },
+    Box { pub text: str, @shape.number(max: 9) pub size: u8, @shape.list(max_items: 1) @shape.number(min: 1) pub sides: Vec<u8> },
+    Line { @shape.decimal(gt: "0") pub size: f64, @shape.str(min_len: 3) pub text: str },
 }
 
 test "rules stay on their own field when several enum variants carry fields" {
@@ -627,8 +627,8 @@ test "rules stay on their own field when several enum variants carry fields" {
 
 @derive(shape.Schema)
 pub struct Tree {
-    @shape.Str(min_len: 2) pub name: str
-    @shape.List(max_items: 2) pub children: Vec<Tree> = []
+    @shape.str(min_len: 2) pub name: str
+    @shape.list(max_items: 2) pub children: Vec<Tree> = []
 }
 
 test "rules run at every level of a recursive model" {
@@ -639,13 +639,13 @@ test "rules run at every level of a recursive model" {
 
 @derive(shape.Schema)
 pub struct Secrets {
-    @shape.Str(max_len: 2) pub long: str
-    @shape.Str(starts_with: "a") pub prefix: str
-    @shape.Str(ends_with: "a") pub suffix: str
-    @shape.Number(max: 1) pub number: u64
-    @shape.Decimal(lt: "1") pub amount: f64
-    @shape.List(max_items: 1, unique_items: true) @shape.Str(max_len: 2) pub items: Vec<str>
-    @shape.Str(min_len: 99) pub values: Map<str, shape.Email>
+    @shape.str(max_len: 2) pub long: str
+    @shape.str(starts_with: "a") pub prefix: str
+    @shape.str(ends_with: "a") pub suffix: str
+    @shape.number(max: 1) pub number: u64
+    @shape.decimal(lt: "1") pub amount: f64
+    @shape.list(max_items: 1, unique_items: true) @shape.str(max_len: 2) pub items: Vec<str>
+    @shape.str(min_len: 99) pub values: Map<str, shape.Email>
     pub email: shape.Email
 }
 
@@ -661,8 +661,8 @@ test "no message repeats a submitted value" {
 
 @derive(shape.Schema, Copy)
 pub struct Precise {
-    @shape.Decimal(max: "0.3") pub wide: f64
-    @shape.Decimal(max: "0.3") pub narrow: f32
+    @shape.decimal(max: "0.3") pub wide: f64
+    @shape.decimal(max: "0.3") pub narrow: f32
 }
 
 test "a number with more digits than its float type holds agrees with the description" {
@@ -677,17 +677,17 @@ test "a number with more digits than its float type holds agrees with the descri
 
 @derive(shape.Schema, Copy)
 @shape.Schema(transparent)
-pub struct Tenths { @shape.Decimal(multiple_of: "0.1") pub value: f32 }
+pub struct Tenths { @shape.decimal(multiple_of: "0.1") pub value: f32 }
 
 @derive(shape.Schema)
 pub struct FloatPlaces {
-    @shape.Decimal(max: "0.3") pub wide: Option<f64>
-    @shape.Decimal(lt: "0.3") pub narrow: Option<f32>
-    @shape.Decimal(max: "0.3") pub list: Vec<f32> = []
-    @shape.Decimal(min: "0.1") pub map: Map<str, f64> = Map.new<str, f64>()
+    @shape.decimal(max: "0.3") pub wide: Option<f64>
+    @shape.decimal(lt: "0.3") pub narrow: Option<f32>
+    @shape.decimal(max: "0.3") pub list: Vec<f32> = []
+    @shape.decimal(min: "0.1") pub map: Map<str, f64> = Map.new<str, f64>()
     pub tenths: Option<Tenths>
-    @shape.List(unique_items: true) pub distinct: Vec<Option<f32>> = []
-    @shape.Number(max: 9007199254740992) pub whole: u64 = 0
+    @shape.list(unique_items: true) pub distinct: Vec<Option<f32>> = []
+    @shape.number(max: 9007199254740992) pub whole: u64 = 0
 }
 
 test "limits apply to the value a float type holds, wherever the float is" {
@@ -790,12 +790,12 @@ test "a literal float default appears in JSON Schema as the value the field hold
 
 @derive(shape.Schema, Copy)
 pub struct BadFloatDefaults {
-    @shape.Number(min: 0) pub below: f64 = -0.5
-    @shape.Number(gt: 0) pub zero: f32 = -0.0
-    @shape.Number(max: 1) pub huge: f64 = 1e300
-    @shape.Decimal(min: "0.2") pub narrow: f32 = 0.1
-    @shape.Decimal(gt: "1") pub rounded: f32 = 1.00000001
-    @shape.Decimal(min: "0.1", max: "0.1") pub fine: f32 = 0.1
+    @shape.number(min: 0) pub below: f64 = -0.5
+    @shape.number(gt: 0) pub zero: f32 = -0.0
+    @shape.number(max: 1) pub huge: f64 = 1e300
+    @shape.decimal(min: "0.2") pub narrow: f32 = 0.1
+    @shape.decimal(gt: "1") pub rounded: f32 = 1.00000001
+    @shape.decimal(min: "0.1", max: "0.1") pub fine: f32 = 0.1
 }
 
 test "missing floats check their default against their own rules" {
@@ -846,14 +846,14 @@ priv fn agree<T: std.Json + shape.Validate + shape.Describe + std.Storable>(
 
 @derive(shape.Schema)
 pub struct Basket {
-    @shape.List(min_items: 1, max_items: 3)
-    @shape.Str(min_len: 2, max_len: 3)
+    @shape.list(min_items: 1, max_items: 3)
+    @shape.str(min_len: 2, max_len: 3)
     pub tags: Vec<str>
-    @shape.Number(min: 1, multiple_of: 2)
+    @shape.number(min: 1, multiple_of: 2)
     pub counts: Vec<u8> = []
-    @shape.Decimal(min: "0.1", multiple_of: "0.1")
+    @shape.decimal(min: "0.1", multiple_of: "0.1")
     pub prices: Vec<f64> = []
-    @shape.Str(max_len: 6)
+    @shape.str(max_len: 6)
     pub emails: Vec<shape.Email> = []
 }
 
@@ -875,13 +875,13 @@ test "item rules check every item after the collection rules" {
 
 @derive(shape.Schema)
 pub struct Lookup {
-    @shape.List(min_items: 1)
-    @shape.Str(min_len: 2)
+    @shape.list(min_items: 1)
+    @shape.str(min_len: 2)
     pub names: Map<str, str>
-    @shape.Number(lt: 10)
-    @shape.Decimal(gt: "-2")
+    @shape.number(lt: 10)
+    @shape.decimal(gt: "-2")
     pub limits: Map<str, i32> = Map.new<str, i32>()
-    @shape.Str(max_len: 6)
+    @shape.str(max_len: 6)
     pub emails: Map<str, shape.Email> = Map.new<str, shape.Email>()
 }
 
@@ -895,14 +895,14 @@ test "item rules check each map value and escape its key" {
 
 @derive(shape.Schema)
 pub struct Optional {
-    @shape.List(max_items: 2)
-    @shape.Str(min_len: 2)
+    @shape.list(max_items: 2)
+    @shape.str(min_len: 2)
     pub tags: Option<Vec<str>>
-    @shape.Number(max: 5)
+    @shape.number(max: 5)
     pub scores: Option<Map<str, u8>>
-    @shape.Decimal(lt: "1")
+    @shape.decimal(lt: "1")
     pub ratios: Vec<Option<f32>> = []
-    @shape.Str(min_len: 2)
+    @shape.str(min_len: 2)
     pub notes: Map<str, Option<str>> = Map.new<str, Option<str>>()
 }
 
@@ -915,10 +915,10 @@ test "item rules look through Option around the collection and around an item" {
 
 @derive(shape.Schema)
 pub struct Patch {
-    @shape.List(max_items: 2)
-    @shape.Str(min_len: 2)
+    @shape.list(max_items: 2)
+    @shape.str(min_len: 2)
     pub tags: std.FieldPatch<Vec<str>>
-    @shape.Number(max: 5)
+    @shape.number(max: 5)
     pub scores: std.FieldPatch<Map<str, u8>>
 }
 
@@ -933,8 +933,8 @@ test "item rules look through a patch field" {
 @derive(shape.Schema)
 @shape.Schema(transparent)
 pub struct Aliases {
-    @shape.List(max_items: 2)
-    @shape.Str(min_len: 2)
+    @shape.list(max_items: 2)
+    @shape.str(min_len: 2)
     pub value: Vec<str>
 }
 
@@ -943,9 +943,9 @@ pub enum Batch {
     Plain { pub first: str, pub rest: Vec<str> },
     Checked {
         pub first: str
-        @shape.Str(min_len: 2)
+        @shape.str(min_len: 2)
         pub rest: Vec<str>
-        @shape.Number(max: 3)
+        @shape.number(max: 3)
         pub sizes: Map<str, u8>
     },
 }
@@ -954,9 +954,9 @@ pub enum Batch {
 pub struct Library {
     pub aliases: Aliases
     // A nested collection takes its item rule from a transparent type.
-    @shape.List(max_items: 1)
+    @shape.list(max_items: 1)
     pub groups: Vec<Aliases> = []
-    @shape.List(max_items: 1)
+    @shape.list(max_items: 1)
     pub grid: Vec<Vec<str>> = []
 }
 
@@ -1008,7 +1008,7 @@ test "limits stop work inside items" {
 @derive(shape.Schema)
 pub struct Samples {
     pub plain: Vec<f64>
-    @shape.Number(max: 1)
+    @shape.number(max: 1)
     pub limited: Vec<f32>
     pub named: Map<str, f64>
 }
@@ -1027,8 +1027,8 @@ test "a non-finite item reports one issue at its place, with or without a rule" 
 
 @derive(shape.Schema)
 pub struct Counters {
-    @shape.List(max_items: 4)
-    @shape.Number(min: 1)
+    @shape.list(max_items: 4)
+    @shape.number(min: 1)
     pub values: Vec<u32>
 }
 

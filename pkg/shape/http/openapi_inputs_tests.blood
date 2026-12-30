@@ -3,22 +3,22 @@ namespace shape_http_documents
 @derive(Copy, http.ParamValue, shape.Schema)
 @shape.Schema(transparent)
 pub struct Level {
-    @shape.Number(min: 2, max: 9)
+    @shape.number(min: 2, max: 9)
     pub value: u8
 }
 
 @derive(http.Query, shape.Schema)
 pub struct Login {
     @http.Query(name: "u")
-    @shape.Schema(rename: "u")
-    @shape.Str(min_len: 2, max_len: 4)
+    @shape.field(name: "u")
+    @shape.str(min_len: 2, max_len: 4)
     pub user: str
     pub level: Option<Level>
     pub remember: bool = false
-    @shape.List(min_items: 1, max_items: 2)
-    @shape.Str(max_len: 3)
+    @shape.list(min_items: 1, max_items: 2)
+    @shape.str(max_len: 3)
     pub tag: Vec<str>
-    @shape.List(max_items: 2)
+    @shape.list(max_items: 2)
     pub note: Vec<str>
 }
 
@@ -178,7 +178,7 @@ test "every reference resolves, and the operations refer to every component" {
 
 @derive(Copy, http.Query, shape.Schema)
 pub struct WithAlias {
-    @shape.Schema(alias: "lim")
+    @shape.field(alias: "lim")
     pub limit: u64 = 20
 }
 
@@ -200,7 +200,7 @@ test "a query struct or form with an option that works only in JSON is found" {
 // --- Enum names ---
 
 @derive(Copy, http.ParamValue, shape.Schema)
-@shape.Schema(rename_all: "snake_case")
+@shape.Schema(case: .SnakeCase)
 pub enum Bad { Red, DarkBlue }
 
 @derive(Copy, http.ParamValue, shape.Schema)
@@ -208,7 +208,7 @@ pub enum Bad { Red, DarkBlue }
 pub struct Wrapped { pub value: Bad }
 
 @derive(Copy, http.ParamValue, shape.Schema)
-@shape.Schema(rename_all: "snake_case")
+@shape.Schema(case: .SnakeCase)
 pub enum Good {
     Red,
     @http.ParamValue(name: "dark_blue")

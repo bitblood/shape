@@ -2,9 +2,9 @@ namespace shape.grpc
 
 @derive(Eq, Show, shape.Schema)
 priv struct CreateUserReq {
-    @shape.Str(trim: true, to_lower: true, min_len: 3, max_len: 32)
+    @shape.str(trim, to_lower, min_len: 3, max_len: 32)
     pub handle: str
-    @shape.Number(min: 18, max: 120)
+    @shape.number(min: 18, max: 120)
     pub age: i32
 }
 

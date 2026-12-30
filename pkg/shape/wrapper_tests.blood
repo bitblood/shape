@@ -3,27 +3,27 @@ namespace shape_wrapper_tests
 @derive(shape.Schema)
 @shape.Schema(transparent)
 pub struct Handle {
-    @shape.Str(min_len: 2, max_len: 16, starts_with: "@")
+    @shape.str(min_len: 2, max_len: 16, starts_with: "@")
     priv text: str
 }
 
 @derive(shape.Schema)
 @shape.Schema(transparent)
 pub struct LongHandle {
-    @shape.Str(min_len: 4, max_len: 16, starts_with: "@")
+    @shape.str(min_len: 4, max_len: 16, starts_with: "@")
     priv text: str
 }
 
 @derive(shape.Schema)
 @shape.Schema(transparent)
 pub struct ShortHandle {
-    @shape.Str(min_len: 2, max_len: 3, starts_with: "@")
+    @shape.str(min_len: 2, max_len: 3, starts_with: "@")
     priv text: str
 }
 
 @derive(shape.Schema)
 pub struct Contacts {
-    @shape.Schema(alias: "user", rename: "a/b~c")
+    @shape.field(alias: "user", name: "a/b~c")
     pub primary: LongHandle
     pub short: ShortHandle
     pub regular: Handle
@@ -54,14 +54,14 @@ test "wrapper types preserve independent constraints and canonical paths" {
 @derive(shape.Schema, Copy)
 @shape.Schema(transparent)
 pub struct Age {
-    @shape.Number(min: 18, lt: 100)
+    @shape.number(min: 18, lt: 100)
     pub years: i8
 }
 
 @derive(shape.Schema, Copy)
 @shape.Schema(transparent)
 pub struct Price {
-    @shape.Decimal(gt: "0", multiple_of: "0.25")
+    @shape.decimal(gt: "0", multiple_of: "0.25")
     pub amount: f64
 }
 
@@ -102,14 +102,14 @@ test "integer and exact decimal wrappers agree across typed, described and impor
 @derive(shape.Schema)
 @shape.Schema(transparent)
 pub struct Tags {
-    @shape.List(unique_items: true, min_items: 2)
+    @shape.list(unique_items: true, min_items: 2)
     pub entries: Vec<str>
 }
 
 @derive(shape.Schema)
 @shape.Schema(transparent)
 pub struct Directory {
-    @shape.List(max_items: 2)
+    @shape.list(max_items: 2)
     pub entries: Map<str, Handle>
 }
 
@@ -175,7 +175,7 @@ test "only present options patches and default values run wrapper constraints" {
 @derive(shape.Schema)
 @shape.Schema(transparent)
 pub struct Mailbox {
-    @shape.Str(min_len: 10, max_len: 40)
+    @shape.str(min_len: 10, max_len: 40)
     pub address: shape.Email
 }
 
@@ -185,7 +185,7 @@ pub fn can_signup(input: Signup) -> bool { input.email.address.value != "guest@e
 @derive(shape.Schema)
 @shape.Schema(check: can_signup, message: "Guest signups are closed")
 pub struct Signup {
-    @shape.Schema(check: work_mail, message: "Use a work address")
+    @shape.field(check: work_mail, message: "Use a work address")
     pub email: Mailbox
 }
 

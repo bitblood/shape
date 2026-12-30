@@ -1,0 +1,347 @@
+namespace shape_standardization_tests
+
+// --- A2: Field names, IDs, casing, aliases, versioning & runtime builder parity ---
+
+@derive(shape.Schema, Eq)
+pub struct FourCombos {
+    pub plain_key: str
+
+    @shape.field(name: "town")
+    pub city_name: str
+
+    @shape.field(id: 7)
+    pub postcode: str
+
+    @shape.field(name: "region", id: 8)
+    pub area_code: str
+}
+
+@derive(shape.Schema, Eq)
+@shape.Schema(name: "accounts.member", version: 2, field_case: .CamelCase)
+pub struct Member {
+    /// Address for account notifications.
+    @shape.field(id: 1, alias: "email_address")
+    @shape.str(trim)
+    pub email: shape.Email
+
+    @shape.field(id: 2, name: "nick", alias: "handle")
+    @shape.str(trim, min_len: 2)
+    pub display_name: str
+
+    @shape.field(id: 3, since: 2)
+    @shape.list(max_items: 5, unique_items)
+    @shape.str(trim, min_len: 2)
+    pub roles: Vec<str> = []
+
+    pub first_name: str
+}
+
+@derive(shape.Schema, Eq)
+@shape.Schema(name: "app.Profile", version: 3)
+pub struct ProfileParity {
+    @shape.field(id: 1)
+    @shape.str(min_len: 2)
+    pub name: str
+}
+
+@derive(shape.Schema, Eq)
+@shape.Schema(case: .SnakeCase)
+pub enum AccountState {
+    ActiveUser,
+
+    @shape.variant(name: "suspended_forever", description: "Account is permanently closed.", deprecated)
+    ClosedForever,
+
+    /// Temporarily paused.
+    PausedAccount {
+        @shape.field(name: "reason_text")
+        @shape.str(min_len: 2)
+        pub reason: str
+    },
+}
+
+test "A2: all four (name, id) combinations and metadata helpers" {
+    let raw = r#"{"plain_key":"a","town":"Ljubljana","postcode":"1000","region":"SI"}"#
+    let v = shape.parse<FourCombos>(raw)?
+    assert v.plain_key == "a"
+    assert v.city_name == "Ljubljana"
+    assert v.postcode == "1000"
+    assert v.area_code == "SI"
+    assert std.json.encode(v) == raw
+
+    assert shape.wire_name<FourCombos>(0) == "plain_key"
+    assert shape.wire_name<FourCombos>(1) == "town"
+    assert shape.wire_name<FourCombos>(2) == "postcode"
+    assert shape.wire_name<FourCombos>(3) == "region"
+
+    assert shape.field_id<FourCombos>(0).is_none()
+    assert shape.field_id<FourCombos>(1).is_none()
+    assert shape.field_id<FourCombos>(2) == .Some(7)
+    assert shape.field_id<FourCombos>(3) == .Some(8)
+
+    let d = shape.describe<FourCombos>()?
+    let .Named { id } = d.root() else { assert false; return }
+    let .Some(def) = d.find_def(id) else { assert false; return }
+    let .Record { fields, .. } = def.kind else { assert false; return }
+    assert fields[0].wire_name == "plain_key" && fields[0].id().is_none()
+    assert fields[1].wire_name == "town" && fields[1].id().is_none()
+    assert fields[2].wire_name == "postcode" && fields[2].id() == .Some(7)
+    assert fields[3].wire_name == "region" && fields[3].id() == .Some(8)
+}
+
+test "A2 & A3: field_case, name override, alias acceptance, duplicate rejection, and stacked rules" {
+    let raw = r#"{"email_address":" ada@example.com ","handle":" Ada ","firstName":"Ada","roles":[" admin "," user "]}"#
+    let m = shape.parse<Member>(raw)?
+    assert m.email.value == "ada@example.com"
+    assert m.display_name == "Ada"
+    assert m.first_name == "Ada"
+    assert m.roles == ["admin", "user"]
+
+    // Writer emits canonical names (`email`, `nick`, `roles`, `firstName`), never aliases
+    let out = std.json.encode(m)
+    assert out.contains(r#""email":"ada@example.com""#)
+    assert out.contains(r#""nick":"Ada""#)
+    assert out.contains(r#""firstName":"Ada""#)
+    assert !out.contains("email_address")
+    assert !out.contains("handle")
+
+    // Validation error on aliased field reports canonical wire name `/nick`
+    let bad = r#"{"email_address":"ada@example.com","handle":" A ","firstName":"Ada"}"#
+    match (try shape.parse<Member>(bad)) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.issues.len() == 1
+            assert err.issues[0].path == "/nick"
+            assert err.issues[0].code == .MinLen
+        }
+    }
+
+    // Supplying both canonical key and alias fails decode
+    let dup = r#"{"email":"ada@example.com","nick":"Ada","handle":"Ada","firstName":"Ada"}"#
+    assert (try shape.parse<Member>(dup)).is_err()
+
+    // Duplicate item in stacked @shape.list(unique_items) + @shape.str(trim)
+    let dup_role = r#"{"email":"ada@example.com","nick":"Ada","firstName":"Ada","roles":["admin"," admin "]}"#
+    match (try shape.parse<Member>(dup_role)) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.issues.len() == 1
+            assert err.issues[0].path == "/roles/1"
+            assert err.issues[0].code == .UniqueItems
+        }
+    }
+
+    // Metadata inspection: since, id, wire_name
+    assert shape.field_meta<Member>(2).since == .Some(2)
+    assert shape.field_id<Member>(1) == .Some(2)
+    assert shape.wire_name<Member>(1) == "nick"
+    assert shape.wire_name<Member>(3) == "firstName"
+}
+
+test "A2: typed ProfileParity matches runtime shape.Model builder with version and field id" {
+    let typed = shape.describe<ProfileParity>()?
+    let dynamic = shape.Model.record("app.Profile")
+        .version(3)
+        .field(shape.Field.str("name").id(1).min_len(2))
+        .build()?
+    assert typed == dynamic
+
+    // Runtime builder rejects duplicate field IDs and version 0
+    let dup_id = try shape.Model.record("app.Bad")
+        .field(shape.Field.str("a").id(5))
+        .field(shape.Field.str("b").id(5))
+        .build()
+    assert dup_id.is_err()
+
+    let bad_ver = try shape.Model.record("app.BadVer")
+        .version(0)
+        .field(shape.Field.str("a"))
+        .build()
+    assert bad_ver.is_err()
+}
+
+test "A2 & A6: enum case, @shape.variant name override, description, and deprecated" {
+    let a = shape.parse<AccountState>(r#""active_user""#)?
+    assert a == .ActiveUser
+    assert std.json.encode(a) == r#""active_user""#
+
+    let c = shape.parse<AccountState>(r#""suspended_forever""#)?
+    assert c == .ClosedForever
+    assert std.json.encode(c) == r#""suspended_forever""#
+
+    let p = shape.parse<AccountState>(r#"{"paused_account":{"reason_text":"vacation"}}"#)?
+    assert p == .PausedAccount { reason: "vacation" }
+    assert std.json.encode(p) == r#"{"paused_account":{"reason_text":"vacation"}}"#
+
+    let d = shape.describe<AccountState>()?
+    let .Named { id } = d.root() else { assert false; return }
+    let .Some(def) = d.find_def(id) else { assert false; return }
+    let .Enum { variants, .. } = def.kind else { assert false; return }
+    assert variants[0].wire_name == "active_user" && variants[0].metadata.description.is_none()
+    assert variants[1].wire_name == "suspended_forever"
+    assert variants[1].metadata.description == .Some("Account is permanently closed.")
+    assert variants[1].metadata.deprecated
+    assert variants[2].wire_name == "paused_account"
+    assert variants[2].metadata.description == .Some("Temporarily paused.")
+}
+
+// --- A6: Optional descriptions (/// only, override only, both, neither, multiline) ---
+
+/// Doc comment on model.
+/// Second line of model doc.
+@derive(shape.Schema)
+pub struct DocOnlyModel {
+    /// Doc comment on field.
+    /// Second line of field doc.
+    pub doc_only: str
+
+    /// Original source comment.
+    @shape.field(description: "Explicit override description.")
+    pub both: str
+
+    @shape.field(description: "Annotation only description.")
+    pub attr_only: str
+
+    pub neither: bool
+}
+
+/// Ignored source comment on model.
+@derive(Copy, shape.Schema)
+@shape.Schema(description: "Model explicit override.")
+pub struct OverrideModel {
+    pub x: u8
+}
+
+test "A6: descriptions resolve consistently for ///, explicit override, both, and neither" {
+    let d1 = shape.describe<DocOnlyModel>()?
+    let .Named { id: id1 } = d1.root() else { assert false; return }
+    let .Some(def1) = d1.find_def(id1) else { assert false; return }
+    assert def1.metadata.description == .Some("Doc comment on model.\nSecond line of model doc.")
+    let .Record { fields, .. } = def1.kind else { assert false; return }
+    assert fields[0].metadata.description == .Some("Doc comment on field.\nSecond line of field doc.")
+    assert fields[1].metadata.description == .Some("Explicit override description.")
+    assert fields[2].metadata.description == .Some("Annotation only description.")
+    assert fields[3].metadata.description.is_none()
+
+    let d2 = shape.describe<OverrideModel>()?
+    let .Named { id: id2 } = d2.root() else { assert false; return }
+    let .Some(def2) = d2.find_def(id2) else { assert false; return }
+    assert def2.metadata.description == .Some("Model explicit override.")
+
+    // Neither model nor field manufactures a description from identifier
+    let schema_json = std.json.encode(shape.json_schema<DocOnlyModel>()?)
+    assert schema_json.contains("Explicit override description.")
+    assert schema_json.contains("Annotation only description.")
+    assert !schema_json.contains("Original source comment.")
+}
+
+// --- A7: Deprecating fields and models ---
+
+@derive(shape.Schema, Eq)
+@shape.Schema(deprecated)
+pub struct ProfileDep {
+    pub name: str
+
+    /// Use name instead.
+    @shape.field(deprecated)
+    pub nickname: Option<str>
+}
+
+test "A7: deprecated preserves payload/validation and renders in Draft2020_12 but not LlmStrict" {
+    let raw = r#"{"name":"Ada","nickname":"Lady"}"#
+    let p = shape.parse<ProfileDep>(raw)?
+    assert p == ProfileDep { name: "Ada", nickname: .Some("Lady") }
+    assert std.json.encode(p) == raw
+
+    let draft = std.json.encode(shape.json_schema_with<ProfileDep>(.Draft2020_12)?)
+    assert draft.contains(r#""deprecated":true"#)
+    assert draft.contains("Use name instead.")
+
+    let strict = std.json.encode(shape.json_schema_with<ProfileDep>(.LlmStrict)?)
+    assert !strict.contains("deprecated")
+    assert strict.contains("Use name instead.")
+
+    let built = shape.Model.record("app.ProfileDep")
+        .deprecated()
+        .field(shape.Field.str("name"))
+        .field(shape.Field.str("nickname").optional().description("Use name instead.").deprecated())
+        .build()?
+    let built_draft = std.json.encode(built.render(.Draft2020_12)?)
+    let built_strict = std.json.encode(built.render(.LlmStrict)?)
+    assert built_draft.contains(r#""deprecated":true"#)
+    assert !built_strict.contains("deprecated")
+    assert built_strict.contains("Use name instead.")
+}
+
+// --- A8: Hook ordering on nested values, optional/patch fields, invalid field, failed model check, malformed input ---
+
+priv fn append_nested(mut s: str) { s = "${s}|nested" }
+priv fn append_field(mut s: str) { s = "${s}|field" }
+priv fn append_model(mut o: OuterHook) { o.label = "${o.label}|model" }
+priv fn check_outer_ok(o: OuterHook) -> bool { o.inner.tag != "blocked|nested" }
+
+@derive(shape.Schema, Eq)
+pub struct InnerHook {
+    @shape.str(trim, to_lower)
+    @shape.field(transform: append_nested)
+    pub tag: str
+}
+
+@derive(shape.Schema, Eq)
+@shape.Schema(transform: append_model, check: check_outer_ok, message: "blocked inner tag")
+pub struct OuterHook {
+    pub inner: InnerHook
+
+    @shape.str(trim, min_len: 3)
+    @shape.field(transform: append_field)
+    pub label: str
+
+    @shape.str(trim)
+    pub note: Option<str>
+
+    @shape.str(trim, min_len: 2)
+    pub patch_note: std.FieldPatch<str>
+}
+
+test "A8: hook order on nested, optional, patch, invalid field, failed model check, and malformed input" {
+    // 1. Non-idempotent transform runs exactly once in exact order
+    let ok = shape.parse<OuterHook>(r#"{"inner":{"tag":"  OK  "},"label":"  hi  ","note":"  n  ","patch_note":"  ab  "}"#)?
+    assert ok.inner.tag == "ok|nested"
+    assert ok.label == "hi|field|model"
+    assert ok.note == .Some("n")
+    assert ok.patch_note == .Set { value: "ab" }
+
+    // 2. Patch .Unchanged and .Clear skip validation
+    let clr = shape.parse<OuterHook>(r#"{"inner":{"tag":"ok"},"label":"hi","patch_note":null}"#)?
+    assert clr.patch_note == .Clear
+    assert clr.note.is_none()
+
+    // 3. Invalid field check skips model check
+    let bad_field = r#"{"inner":{"tag":"blocked"},"label":"hi","patch_note":"a"}"#
+    match (try shape.parse<OuterHook>(bad_field)) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.issues.len() == 1
+            assert err.issues[0].path == "/patch_note"
+            assert err.issues[0].code == .MinLen
+        }
+    }
+
+    // 4. All fields valid, model check fails
+    let bad_model = r#"{"inner":{"tag":"blocked"},"label":"hi"}"#
+    match (try shape.parse<OuterHook>(bad_model)) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.issues.len() == 1
+            assert err.issues[0].path == ""
+            assert err.issues[0].code == .Custom
+            assert err.issues[0].message == "blocked inner tag"
+        }
+    }
+
+    // 5. Malformed input fails decode before hooks
+    match (try shape.parse<OuterHook>("{not json")) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.issues[0].code == .Decode,
+    }
+}

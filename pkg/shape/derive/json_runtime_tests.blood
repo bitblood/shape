@@ -1,0 +1,20 @@
+namespace shape
+
+@derive(Schema)
+@Schema(deny_unknown_fields)
+priv struct EscapedKeys {
+    @field(name: "label", alias: "nick")
+    name: str
+}
+
+test "escaped JSON keys resolve canonical names and aliases before duplicate detection" {
+    let value = parse<EscapedKeys>(r#"{"ni\u0063k":"Ada"}"#)?
+    assert std.json.encode(value) == r#"{"label":"Ada"}"#
+    assert (try parse<EscapedKeys>(r#"{"name":"Ada"}"#)).is_err()
+    let duplicate = r#"{"la\u0062el":"Ada","ni\u0063k":"Grace"}"#
+    let .Err(err) = try parse<EscapedKeys>(duplicate) else { assert false; return }
+    assert err.issues[0].code == .Decode
+    // Decode errors carry the field and the byte position, before validation builds paths.
+    assert err.issues[0].field == .Some("label")
+    assert err.issues[0].path == "" && err.issues[0].at.is_some()
+}

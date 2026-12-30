@@ -82,7 +82,7 @@ priv fn push_metadata(mut o: std.json.ObjectBuilder, m: Metadata, strict: bool, 
     if m.examples.len() > 0 {
         let list = json_list_val(m.examples.clone(), mut b)?
         check_schema_tree(list, b.depth)?
-        budget_charge(mut b, std.json.encode(list).len())?
+        budget_charge(mut b, json_value_encoded_len(list, MAX_SCHEMA_BYTES)?)?
         obj_push(mut o, "examples", move list, mut b)?
     }
 }
@@ -219,7 +219,7 @@ priv fn render_field(f: FieldSchema, d: Description, ctx: RenderContext, mut b: 
     }
     if !ctx.strict && f.default_value is .Literal { value } {
         check_schema_tree(value, b.depth)?
-        budget_charge(mut b, std.json.encode(value).len())?
+        budget_charge(mut b, json_value_encoded_len(value, MAX_SCHEMA_BYTES)?)?
         obj_push(mut o, "default", value.clone(), mut b)?
     }
     push_metadata(mut o, f.metadata, ctx.strict, mut b)?

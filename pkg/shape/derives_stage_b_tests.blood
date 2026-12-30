@@ -1,0 +1,620 @@
+namespace shape_derives_stage_b_tests
+
+// =========================================================================
+// B1: One description for typed (@derive(Schema) / @derive(Descriptor)) and runtime Model
+// =========================================================================
+
+@derive(shape.Schema, Eq)
+@shape.Schema(name: "app.ProfileWithId")
+pub struct ProfileWithIdSchema {
+    @shape.field(id: 1)
+    @shape.str(min_len: 2)
+    pub name: str
+}
+
+@derive(shape.Descriptor, Eq)
+@shape.Descriptor(name: "app.ProfileWithId")
+pub struct ProfileWithIdDesc {
+    @shape.field(id: 1)
+    @shape.str(min_len: 2)
+    pub name: str
+}
+
+@derive(shape.Schema, Eq)
+@shape.Schema(name: "app.ProfileNoId")
+pub struct ProfileNoIdSchema {
+    @shape.str(min_len: 2)
+    pub name: str
+}
+
+@derive(shape.Descriptor, Eq)
+@shape.Descriptor(name: "app.ProfileNoId")
+pub struct ProfileNoIdDesc {
+    @shape.str(min_len: 2)
+    pub name: str
+}
+
+@derive(shape.Schema, Eq)
+@shape.Schema(name: "app.MixedIds", version: 2)
+pub struct MixedIdsSchema {
+    @shape.field(id: 0)
+    pub zero_id: str
+
+    pub no_id: bool = true
+
+    @shape.field(id: 7, name: "display", alias: "nick")
+    @shape.str(min_len: 2, max_len: 32)
+    pub label: str
+
+    @shape.field(description: "Optional note.")
+    pub note: Option<str>
+}
+
+@derive(shape.Descriptor, Eq)
+@shape.Descriptor(name: "app.MixedIds", version: 2)
+pub struct MixedIdsDesc {
+    @shape.field(id: 0)
+    pub zero_id: str
+
+    pub no_id: bool = true
+
+    @shape.field(id: 7, name: "display", alias: "nick")
+    @shape.str(min_len: 2, max_len: 32)
+    pub label: str
+
+    @shape.field(description: "Optional note.")
+    pub note: Option<str>
+}
+
+test "B1: typed Schema, standalone Descriptor, and runtime Model produce identical Descriptions (with ID, without ID, mixed IDs)" {
+    // 1. With numeric ID
+    let s_id = shape.describe<ProfileWithIdSchema>()?
+    let d_id = shape.describe<ProfileWithIdDesc>()?
+    let m_id = shape.Model.record("app.ProfileWithId")
+        .field(shape.Field.str("name").id(1).min_len(2))
+        .build()?
+    assert s_id == m_id
+    assert d_id == m_id
+
+    // 2. Without numeric ID
+    let s_no = shape.describe<ProfileNoIdSchema>()?
+    let d_no = shape.describe<ProfileNoIdDesc>()?
+    let m_no = shape.Model.record("app.ProfileNoId")
+        .field(shape.Field.str("name").min_len(2))
+        .build()?
+    assert s_no == m_no
+    assert d_no == m_no
+    assert s_id != s_no
+
+    // 3. Mixed IDs: explicit 0, absent None, explicit 7, plus defaults, rename, alias, description
+    let s_mix = shape.describe<MixedIdsSchema>()?
+    let d_mix = shape.describe<MixedIdsDesc>()?
+    let m_mix = shape.Model.record("app.MixedIds")
+        .version(2)
+        .field(shape.Field.str("zero_id").id(0))
+        .field(shape.Field.bool("no_id").default_bool(true))
+        .field(shape.Field.str("label").id(7).name("display").alias("nick").min_len(2).max_len(32))
+        .field(shape.Field.str("note").optional().description("Optional note."))
+        .build()?
+    assert s_mix == m_mix
+    assert d_mix == m_mix
+
+    // Absent ID (None) is distinct from explicit Some(0)
+    let .Some(def) = m_mix.find_def("app.MixedIds") else { assert false; return }
+    let .Record { fields, .. } = def.kind else { assert false; return }
+    assert fields[0].id() == .Some(0)
+    assert fields[1].id().is_none()
+    assert fields[2].id() == .Some(7)
+    assert fields[3].id().is_none()
+}
+
+test "B1: Model.build rejects duplicate active IDs (including 0) and duplicate active wire keys or aliases" {
+    let dup_zero = try shape.Model.record("app.DupZero")
+        .field(shape.Field.str("a").id(0))
+        .field(shape.Field.str("b").id(0))
+        .build()
+    assert dup_zero.is_err()
+
+    let dup_wire = try shape.Model.record("app.DupWire")
+        .field(shape.Field.str("a").name("same"))
+        .field(shape.Field.str("b").name("same"))
+        .build()
+    assert dup_wire.is_err()
+
+    let dup_alias = try shape.Model.record("app.DupAlias")
+        .field(shape.Field.str("a").alias("b"))
+        .field(shape.Field.str("b"))
+        .build()
+    assert dup_alias.is_err()
+}
+
+// =========================================================================
+// B2: Independent narrow derives (@derive(Validator) and @derive(Descriptor))
+// =========================================================================
+
+priv fn trim_tag_prefix(mut s: str) {
+    if s.starts_with("#") {
+        s = s[1..s.len()].clone()
+    }
+}
+
+priv fn check_no_admin(s: str) -> bool { s != "admin" }
+
+priv fn check_pair_ok(m: ValidateOnlyModel) -> bool { m.min_age <= m.max_age }
+
+@derive(shape.Validator, Eq)
+pub struct ValidateOnlyInner {
+    @shape.str(trim, to_lower, min_len: 2)
+    @shape.field(transform: trim_tag_prefix)
+    pub tag: str
+}
+
+@derive(shape.Validator, Eq)
+@shape.Validator(field_case: .CamelCase, check: check_pair_ok, message: "min_age must be <= max_age")
+pub struct ValidateOnlyModel {
+    @shape.field(id: 1, name: "nick", alias: "handle", check: check_no_admin, message: "reserved handle")
+    @shape.str(trim, min_len: 2)
+    pub display_name: str
+
+    @shape.number(min: 0, max: 120)
+    pub min_age: u8
+
+    @shape.number(min: 0, max: 120)
+    pub max_age: u8
+
+    @shape.list(min_items: 1, unique_items)
+    @shape.str(trim, min_len: 1)
+    pub tags: Vec<str>
+
+    pub inner: ValidateOnlyInner
+}
+
+@derive(shape.Descriptor, Eq)
+@shape.Descriptor(name: "app.DescOnlyInner")
+pub struct DescOnlyInner {
+    @shape.str(min_len: 1)
+    pub code: str
+}
+
+@derive(shape.Descriptor, Eq)
+@shape.Descriptor(name: "app.DescOnlyModel", version: 2, field_case: .CamelCase, description: "Describe without Json or Validate.")
+pub struct DescOnlyModel {
+    @shape.field(id: 1, name: "nick", alias: "handle")
+    @shape.str(min_len: 2)
+    pub display_name: str
+
+    @shape.field(id: 2, since: 2, historical_empty)
+    @shape.list(max_items: 5)
+    pub roles: Vec<str> = []
+
+    pub inner: DescOnlyInner
+}
+
+@derive(shape.Validator, shape.Descriptor, Eq)
+@shape.Descriptor(name: "app.BothNarrow")
+pub struct BothNarrow {
+    @shape.field(id: 1)
+    @shape.str(trim, min_len: 2)
+    pub name: str
+}
+
+pub struct HandValidated {
+    pub code: str
+}
+
+impl shape.Validate for HandValidated {
+    fn normalize(mut x: HandValidated) {
+        x.code = x.code.trim()
+    }
+    fn validate_into(x: HandValidated, mut ctx: shape.Context) {
+        if x.code.len() < 3 {
+            ctx.record(.MinLen, "code must be at least 3 chars")
+        }
+    }
+}
+
+@derive(Copy)
+pub struct HandDescribed {
+    pub id: u64
+}
+
+impl shape.Describe for HandDescribed {
+    fn describe_ref(mut g: shape.GraphBuilder) -> shape.TypeRef {
+        if g.begin_type("app.HandDescribed") {
+            g.add_type(shape.TypeSchema {
+                id: "app.HandDescribed",
+                name: "HandDescribed",
+                kind: .Record {
+                    fields: [shape.FieldSchema {
+                        name: "id",
+                        wire_name: "id",
+                        ty: .Int { signed: false, bits: 64 },
+                        presence: .Required,
+                        has_id: true,
+                        id_value: 1,
+                    }],
+                    deny_unknown_fields: false,
+                },
+            })
+        }
+        .Named { id: "app.HandDescribed" }
+    }
+}
+
+test "B2: standalone @derive(shape.Validator) validates and normalizes without Json or Describe" {
+    let raw = ValidateOnlyModel {
+        display_name: "  Ada  ",
+        min_age: 18,
+        max_age: 40,
+        tags: ["  eng  ", "core"],
+        inner: ValidateOnlyInner { tag: "  #VIP  " },
+    }
+    let cleaned = shape.clean(move raw)?
+    assert cleaned.display_name == "Ada"
+    assert cleaned.tags == ["eng", "core"]
+    assert cleaned.inner.tag == "vip"
+    assert shape.field_id<ValidateOnlyModel>(0) == .Some(1)
+    assert shape.field_meta<ValidateOnlyModel>(0).alias == .Some("handle")
+
+    // Field check failure reports canonical wire name `/nick`
+    let bad_field = ValidateOnlyModel {
+        display_name: "  admin  ",
+        min_age: 18,
+        max_age: 40,
+        tags: ["eng"],
+        inner: ValidateOnlyInner { tag: "ok" },
+    }
+    match (try shape.clean(move bad_field)) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.issues.len() == 1
+            assert err.issues[0].path == "/nick"
+            assert err.issues[0].message == "reserved handle"
+        }
+    }
+
+    // Model-level check failure
+    let bad_model = ValidateOnlyModel {
+        display_name: "Ada",
+        min_age: 50,
+        max_age: 40,
+        tags: ["eng"],
+        inner: ValidateOnlyInner { tag: "ok" },
+    }
+    match (try shape.clean(move bad_model)) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.issues.len() == 1
+            assert err.issues[0].path == ""
+            assert err.issues[0].message == "min_age must be <= max_age"
+        }
+    }
+}
+
+test "B2: standalone @derive(shape.Descriptor) builds Description without Json or Validate" {
+    let d = shape.describe<DescOnlyModel>()?
+    let .Some(def) = d.find_def("app.DescOnlyModel") else { assert false; return }
+    assert def.version() == .Some(2)
+    assert def.metadata.description == .Some("Describe without Json or Validate.")
+    let .Record { fields, .. } = def.kind else { assert false; return }
+    assert fields[0].wire_name == "nick"
+    assert fields[0].alias == .Some("handle")
+    assert fields[0].id() == .Some(1)
+    assert fields[0].constraints.min_len == .Some(2)
+    assert fields[1].id() == .Some(2)
+    assert fields[1].constraints.max_items == .Some(5)
+    assert d.effective_historical_default("app.DescOnlyModel", "roles") == .EmptyList
+
+    // Renders valid Draft 2020-12 JSON Schema
+    let schema_text = std.json.encode(shape.json_schema<DescOnlyModel>()?)
+    assert schema_text.contains("Describe without Json or Validate.")
+    assert schema_text.contains("app.DescOnlyInner")
+}
+
+test "B2: combining @derive(Validator, Descriptor) has no duplicate impls; handwritten impls and invalid rules" {
+    let cleaned = shape.clean(BothNarrow { name: "  Ada  " })?
+    assert cleaned.name == "Ada"
+    let d = shape.describe<BothNarrow>()?
+    assert d.find_def("app.BothNarrow").is_some()
+
+    // Handwritten Validate
+    let hv = shape.clean(HandValidated { code: "  abc  " })?
+    assert hv.code == "abc"
+    assert !shape.is_valid(HandValidated { code: "ab" })
+
+    // Handwritten Describe
+    let hd = shape.describe<HandDescribed>()?
+    let expected_hd = shape.Model.record("app.HandDescribed")
+        .field(shape.Field.u64("id").id(1))
+        .build()?
+    assert hd == expected_hd
+
+    // Unsupported rule combinations rejected cleanly
+    assert (try shape.Model.record("app.Bad1").field(shape.Field.str("x").min(5)).build()).is_err()
+    assert (try shape.Model.record("app.Bad2").field(shape.Field.i64("n").min_len(2)).build()).is_err()
+    assert (try shape.Model.record("app.Bad3").field(shape.Field.bool("b").unique_items()).build()).is_err()
+}
+
+// =========================================================================
+// B3: Container & wrapper rule propagation
+// =========================================================================
+
+priv fn check_handle_code(w: HandleCode) -> bool {
+    w.value.starts_with("h_")
+}
+
+@derive(shape.Schema, Eq)
+@shape.Schema(transparent, check: check_handle_code, message: "handle must start with h_")
+pub struct HandleCode {
+    @shape.str(trim, to_lower, min_len: 4, max_len: 16)
+    pub value: str
+}
+
+@derive(shape.Schema, Eq)
+pub struct ContainerPropagation {
+    @shape.str(trim, max_len: 30)
+    pub primary: Option<shape.Email>
+
+    @shape.list(min_items: 1, max_items: 4)
+    @shape.str(trim, max_len: 30)
+    pub emails: Vec<Option<shape.Email>>
+
+    @shape.list(min_items: 1, max_items: 3)
+    @shape.str(trim, max_len: 30)
+    pub contacts: Map<str, shape.Email>
+
+    @shape.list(min_items: 1, max_items: 3)
+    @shape.number(min: 0, max: 100)
+    pub scores: Map<str, i64>
+
+    @shape.str(trim, max_len: 30)
+    pub patch_email: std.FieldPatch<shape.Email>
+
+    @shape.list(min_items: 1, max_items: 3)
+    @shape.str(trim, max_len: 30)
+    pub patch_emails: std.FieldPatch<Vec<Option<shape.Email>>>
+
+    pub opt_handle: Option<HandleCode>
+    pub vec_handles: Vec<HandleCode>
+    pub map_handles: Map<str, HandleCode>
+    pub patch_handle: std.FieldPatch<HandleCode>
+}
+
+test "B3: Option<Email>, Vec<Option<Email>>, Map<str, Email/i64>, FieldPatch, and transparent wrappers" {
+    let raw = r#"{
+        "primary": "  ada@example.com  ",
+        "emails": ["  a@b.io ", null, " c@d.io "],
+        "contacts": {"work": "  work@example.com "},
+        "scores": {"math": 95, "art": 100},
+        "patch_email": "  patch@example.com ",
+        "patch_emails": ["  p@example.com ", null],
+        "opt_handle": "  H_ADA ",
+        "vec_handles": ["  H_ONE ", " H_TWO "],
+        "map_handles": {"main": "  H_MAIN "},
+        "patch_handle": "  H_PATCH "
+    }"#
+    let v = shape.parse<ContainerPropagation>(raw)?
+    assert v.primary == .Some(shape.Email { value: "ada@example.com" })
+    assert v.emails.len() == 3
+    assert v.emails[0] == .Some(shape.Email { value: "a@b.io" })
+    assert v.emails[1].is_none()
+    assert v.emails[2] == .Some(shape.Email { value: "c@d.io" })
+    assert v.contacts.get("work")? == shape.Email { value: "work@example.com" }
+    assert v.scores.get("math")? == 95
+    assert v.patch_email == .Set { value: shape.Email { value: "patch@example.com" } }
+    assert v.opt_handle == .Some(HandleCode { value: "h_ada" })
+    assert v.vec_handles[0] == HandleCode { value: "h_one" }
+    assert v.map_handles.get("main")? == HandleCode { value: "h_main" }
+    assert v.patch_handle == .Set { value: HandleCode { value: "h_patch" } }
+
+    // Format failure inside Vec<Option<Email>>
+    let bad_vec_email = r#"{
+        "primary": null,
+        "emails": [null, "not-an-email"],
+        "contacts": {"work": "w@e.io"},
+        "scores": {"math": 50},
+        "opt_handle": null,
+        "vec_handles": [],
+        "map_handles": {}
+    }"#
+    match (try shape.parse<ContainerPropagation>(bad_vec_email)) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.issues.len() == 1
+            assert err.issues[0].path == "/emails/1"
+            assert err.issues[0].code == .Format
+        }
+    }
+
+    // Text rule (max_len) reaches Email inside Map<str, Email>
+    let bad_map_len = r#"{
+        "primary": null,
+        "emails": [null],
+        "contacts": {"work": "very_long_email_address_1234567890@example.com"},
+        "scores": {"math": 50},
+        "opt_handle": null,
+        "vec_handles": [],
+        "map_handles": {}
+    }"#
+    match (try shape.parse<ContainerPropagation>(bad_map_len)) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.issues.len() == 1
+            assert err.issues[0].path == "/contacts/work"
+            assert err.issues[0].code == .MaxLen
+        }
+    }
+
+    // Numeric rule reaches Map<str, i64> value
+    let bad_score = r#"{
+        "primary": null,
+        "emails": [null],
+        "contacts": {"work": "w@e.io"},
+        "scores": {"math": 101},
+        "opt_handle": null,
+        "vec_handles": [],
+        "map_handles": {}
+    }"#
+    match (try shape.parse<ContainerPropagation>(bad_score)) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.issues.len() == 1
+            assert err.issues[0].path == "/scores/math"
+            assert err.issues[0].code == .Max
+        }
+    }
+
+    // Collection rule (min_items) applies to FieldPatch<Vec<...>>, while Clear/Unchanged skip validation
+    let bad_patch_list = r#"{
+        "primary": null,
+        "emails": [null],
+        "contacts": {"work": "w@e.io"},
+        "scores": {"math": 50},
+        "patch_email": null,
+        "patch_emails": [],
+        "opt_handle": null,
+        "vec_handles": [],
+        "map_handles": {}
+    }"#
+    match (try shape.parse<ContainerPropagation>(bad_patch_list)) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.issues.len() == 1
+            assert err.issues[0].path == "/patch_emails"
+            assert err.issues[0].code == .MinItems
+        }
+    }
+
+    // Transparent wrapper check preserved inside Map<str, HandleCode>
+    let bad_handle = r#"{
+        "primary": null,
+        "emails": [null],
+        "contacts": {"work": "w@e.io"},
+        "scores": {"math": 50},
+        "opt_handle": null,
+        "vec_handles": [],
+        "map_handles": {"main": "bad_prefix"}
+    }"#
+    match (try shape.parse<ContainerPropagation>(bad_handle)) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.issues.len() == 1
+            assert err.issues[0].path == "/map_handles/main"
+            assert err.issues[0].code == .Custom
+            assert err.issues[0].message == "handle must start with h_"
+        }
+    }
+}
+
+// =========================================================================
+// B5: Typed historical defaults (no JSON dependency required) & 3-version roles
+// =========================================================================
+
+priv fn computed_roles() -> Vec<str> { ["env_default"] }
+
+@derive(shape.Descriptor, Eq)
+@shape.Descriptor(name: "app.User", version: 1)
+pub struct RolesUserV1 {
+    pub name: str
+}
+
+@derive(shape.Descriptor, Eq)
+@shape.Descriptor(name: "app.User", version: 2)
+pub struct RolesUserV2Desc {
+    pub name: str
+
+    @shape.field(since: 2, historical_empty)
+    pub roles: Vec<str> = []
+}
+
+@derive(shape.Schema, Eq)
+@shape.Schema(name: "app.User", version: 3)
+pub struct RolesUserV3Schema {
+    pub name: str
+
+    @shape.field(since: 2, historical_empty)
+    pub roles: Vec<str> = ["guest"]
+}
+
+@derive(shape.Descriptor, Eq)
+@shape.Descriptor(name: "app.User", version: 4)
+pub struct RolesUserV4Computed {
+    pub name: str
+
+    @shape.field(since: 2)
+    pub roles: Vec<str> = computed_roles()
+}
+
+test "B5: HistoricalDefault variants, Field.default_empty rejects null, and 3-version roles" {
+    // 1. Typed HistoricalDefault constructors & properties
+    assert shape.HistoricalDefault.absent().is_known()
+    assert shape.HistoricalDefault.bool(true).is_known()
+    assert shape.HistoricalDefault.int(-5).is_known()
+    assert shape.HistoricalDefault.uint(42).is_known()
+    assert shape.HistoricalDefault.float(1.5).is_known()
+    assert shape.HistoricalDefault.str("guest").is_known()
+    assert shape.HistoricalDefault.empty_list().is_known()
+    assert shape.HistoricalDefault.empty_map().is_known()
+    assert !shape.HistoricalDefault.unknown().is_known()
+    assert shape.HistoricalDefault.absent().to_json_value().is_none()
+    assert shape.HistoricalDefault.unknown().to_json_value().is_none()
+    assert shape.HistoricalDefault.empty_list().to_json_value().is_some()
+    assert shape.HistoricalDefault.empty_map().to_json_value().is_some()
+
+    // 2. Field.default_empty() accepts absent and explicit [], but rejects explicit null
+    let dyn_v2 = shape.Model.record("app.User")
+        .version(2)
+        .field(shape.Field.str("name"))
+        .field(shape.Field.list("roles", .Str).default_empty())
+        .build()?
+    assert dyn_v2.is_valid_json(r#"{"name":"Ada"}"#)
+    assert dyn_v2.is_valid_json(r#"{"name":"Ada","roles":[]}"#)
+    assert dyn_v2.is_valid_json(r#"{"name":"Ada","roles":["admin"]}"#)
+    assert !dyn_v2.is_valid_json(r#"{"name":"Ada","roles":null}"#)
+    assert dyn_v2.effective_historical_default("app.User", "roles") == .EmptyList
+    assert dyn_v2.require_historical_default("app.User", "roles")? == .EmptyList
+
+    // default_empty() on unsupported type fails build
+    assert (try shape.Model.record("app.BadEmpty").field(shape.Field.i64("n").default_empty()).build()).is_err()
+
+    // 3. Three-version roles: V1 (no roles) -> V2 (historical []) -> V3 (new default ["guest"], historical [])
+    let typed_v1 = shape.describe<RolesUserV1>()?
+    let typed_v2 = shape.describe<RolesUserV2Desc>()?
+    let typed_v3 = shape.describe<RolesUserV3Schema>()?
+    let dyn_v3 = shape.Model.record("app.User")
+        .version(3)
+        .field(shape.Field.str("name"))
+        .field(shape.Field.list("roles", .Str).default_str_list(["guest"]).historical_default(.EmptyList))
+        .build()?
+
+    // V1 has no roles field
+    let .Some(def_v1) = typed_v1.find_def("app.User") else { assert false; return }
+    let .Record { fields: f_v1, .. } = def_v1.kind else { assert false; return }
+    assert f_v1.len() == 1
+
+    // V2 standalone Descriptor (no JSON!) and dynamic Model both know historical []
+    assert typed_v2.require_historical_default("app.User", "roles")? == .EmptyList
+    assert dyn_v2.require_historical_default("app.User", "roles")? == .EmptyList
+
+    // V3 new objects default to ["guest"], explicit V2 [] stays [], and V1 historical missing stays []
+    let new_v3 = RolesUserV3Schema { name: "Grace" }
+    assert new_v3.roles == ["guest"]
+    let explicit_empty_v2 = shape.parse<RolesUserV3Schema>(r#"{"name":"Ada","roles":[]}"#)?
+    assert explicit_empty_v2.roles == []
+    assert (try shape.parse<RolesUserV3Schema>(r#"{"name":"Ada","roles":null}"#)).is_err()
+    assert typed_v3.require_historical_default("app.User", "roles")? == .EmptyList
+    assert dyn_v3.require_historical_default("app.User", "roles")? == .EmptyList
+
+    // 4. Computed initializer without historical default is Unknown and rejects automatic conversion
+    let typed_v4 = shape.describe<RolesUserV4Computed>()?
+    assert typed_v4.effective_historical_default("app.User", "roles") == .Unknown
+    assert (try typed_v4.require_historical_default("app.User", "roles")).is_err()
+
+    let dyn_v4 = shape.Model.record("app.User")
+        .version(4)
+        .field(shape.Field.str("name"))
+        .field(shape.Field.list("roles", .Str).default_computed())
+        .build()?
+    assert dyn_v4.effective_historical_default("app.User", "roles") == .Unknown
+    assert (try dyn_v4.require_historical_default("app.User", "roles")).is_err()
+}

@@ -10,11 +10,11 @@ priv struct BaselineAddr {
 }
 
 @derive(Schema, Eq)
-@Schema(rename_all: "camelCase", deny_unknown_fields)
+@Schema(field_case: .CamelCase, deny_unknown_fields)
 priv struct SchemaAddr {
-    @Str(min_len: 1)
+    @str(min_len: 1)
     street_name: str
-    @Str(min_len: 3, max_len: 10)
+    @str(min_len: 3, max_len: 10)
     zip_code: str
 }
 
@@ -29,37 +29,37 @@ priv fn is_schema_e164(p: SchemaPhone) -> bool {
 }
 
 @derive(Schema, Eq)
-@Schema(rename_all: "camelCase", deny_unknown_fields)
+@Schema(field_case: .CamelCase, deny_unknown_fields)
 priv struct UserPatch {
-    @Str(min_len: 1)
-    @Schema(alias: "user_id")
+    @str(min_len: 1)
+    @field(alias: "user_id")
     id: str
 
-    @Str(min_len: 3, max_len: 16)
+    @str(min_len: 3, max_len: 16)
     display_name: std.FieldPatch<str>
 
     email: std.FieldPatch<Email>
     phone: std.FieldPatch<SchemaPhone>
 
-    @Schema(omit_empty)
+    @field(omit_empty)
     note: Option<str>
 }
 
 @derive(Copy, Schema, Eq)
 priv struct AllPatch {
-    @Number(min: 10)
+    @number(min: 10)
     score: std.FieldPatch<u8>
 }
 
 @derive(Copy, Schema, Eq)
 priv struct DefaultChecked {
-    @Number(min: 10)
+    @number(min: 10)
     count: u8 = 5
 }
 
 @derive(Schema, Eq)
 priv struct SchemaTree {
-    @Str(min_len: 1)
+    @str(min_len: 1)
     label: str
     children: Vec<SchemaTree> = []
 }
@@ -278,7 +278,7 @@ priv struct ValPhone {
 @derive(Schema)
 @Schema(transparent, check: WorkValEmail.is_corp)
 priv struct WorkValEmail {
-    @Str(max_len: 32)
+    @str(max_len: 32)
     value: Email
 }
 
@@ -289,14 +289,14 @@ priv fn WorkValEmail.is_corp(w: WorkValEmail) -> bool {
 @derive(Schema)
 @Schema(check: ValRecord.is_ok, message: "username cannot match email")
 priv struct ValRecord {
-    @Str(min_len: 3, max_len: 16)
+    @str(min_len: 3, max_len: 16)
     username: str
 
-    @Number(min: 18, max: 120)
+    @number(min: 18, max: 120)
     age: u8
 
-    @Str(max_len: 32)
-    @Schema(check: is_corp_email, message: "must be corp email")
+    @str(max_len: 32)
+    @field(check: is_corp_email, message: "must be corp email")
     email: Email
 
     phone: Option<ValPhone>
@@ -312,7 +312,7 @@ priv fn ValRecord.is_ok(r: ValRecord) -> bool {
 priv enum ExtAction {
     Ping,
     Move {
-        @Number(min: 1)
+        @number(min: 1)
         steps: u8
     },
 }
@@ -322,31 +322,31 @@ priv enum ExtAction {
 priv enum TagAction {
     Idle,
     Run {
-        @Str(min_len: 1)
+        @str(min_len: 1)
         cmd: str
     },
 }
 
 @derive(Schema)
 priv struct ValNode {
-    @Str(min_len: 1)
+    @str(min_len: 1)
     name: str
     children: Vec<ValNode> = []
 }
 
 @derive(Schema)
 priv struct ValPatch {
-    @Str(min_len: 3)
+    @str(min_len: 3)
     nick: std.FieldPatch<str>
 }
 
 @derive(Schema)
 priv struct FastScalar {
-    @Str(min_len: 3, max_len: 32)
+    @str(min_len: 3, max_len: 32)
     name: str
-    @Number(min: 18, max: 120, multiple_of: 2)
+    @number(min: 18, max: 120, multiple_of: 2)
     age: u8
-    @Decimal(min: "0.0", max: "1.0", multiple_of: "0.1")
+    @decimal(min: "0.0", max: "1.0", multiple_of: "0.1")
     ratio: f64
 }
 
@@ -535,7 +535,7 @@ priv struct DescPhone {
 @derive(Schema)
 @Schema(transparent)
 priv struct DescWorkEmail {
-    @Str(max_len: 120)
+    @str(max_len: 120)
     value: Email
 }
 
@@ -544,24 +544,24 @@ priv struct DescWorkEmail {
 @Schema(title: "Contact", deny_unknown_fields)
 priv struct DescContact {
     /// Doc comment for username.
-    @Str(min_len: 3, max_len: 32)
+    @str(min_len: 3, max_len: 32)
     username: str
 
     /// Age in whole years.
-    @Number(min: 18, max: 120)
+    @number(min: 18, max: 120)
     age: u8 = 21
 
-    @Str(max_len: 120)
-    @Schema(alias: "mail")
+    @str(max_len: 120)
+    @field(alias: "mail")
     email: Email
 
-    @Str(max_len: 120)
+    @str(max_len: 120)
     backup_email: Option<Email>
 
     work_email: DescWorkEmail
     phone: Option<DescPhone>
 
-    @Schema(read_only)
+    @field(read_only)
     id: str = "init"
 }
 
@@ -682,7 +682,7 @@ test "derive_describe_tagged_enum_and_recursive_node" {
 
 @derive(Copy, Schema)
 priv struct DescOmitted {
-    @Schema(omit_empty) left_out: Option<u8>
+    @field(omit_empty) left_out: Option<u8>
     written_as_null: Option<u8>
 }
 
@@ -699,4 +699,28 @@ test "a description says which empty values are left out" {
         assert fields[0].omit_empty && fields[0].presence == .Optional
         assert !fields[1].omit_empty && fields[1].presence == .Optional
     }
+}
+
+@derive(Schema)
+@Schema(name: "app.Entry", version: 1)
+priv struct OldEntry { name: str }
+
+@derive(Descriptor)
+@Descriptor(name: "app.Entry", version: 2)
+priv struct NewEntry { label: str }
+
+@derive(Descriptor)
+priv struct RepeatedEntry { left: OldEntry, right: OldEntry }
+
+@derive(Descriptor)
+priv struct MixedEntry { left: OldEntry, right: NewEntry }
+
+test "one description refuses different types claiming the same contract name" {
+    let repeated = describe<RepeatedEntry>()?
+    assert repeated.defs().len() == 2
+    assert repeated.is_valid_json(r#"{"left":{"name":"A"},"right":{"name":"B"}}"#)
+    assert describe<NewEntry>()?.is_valid_json(r#"{"label":"B"}"#)
+    let .Err(err) = try describe<MixedEntry>() else { assert false; return }
+    assert err.issues[0].code == .UnsupportedProfile
+    assert err.issues[0].message.contains("app.Entry")
 }

@@ -12,7 +12,7 @@ pub struct Numbers {
     pub unsigned: Option<u64>
     pub narrow: Option<i8>
     pub float: Option<f64>
-    @shape.Number(min: 0) pub list: Vec<i32> = []
+    @shape.number(min: 0) pub list: Vec<i32> = []
     pub map: Map<str, u16> = Map.new()
     pub patch: std.FieldPatch<i16>
 }
@@ -63,7 +63,7 @@ test "an imported JSON Schema reads 1.0 as an integer, also next to Blood types"
 }
 
 @derive(shape.Schema, Copy)
-pub enum Choice { Empty, Loose { pub a: Option<u8>, pub b: u8 = 1 }, Strict { pub a: u8 }, Ruled { @shape.Number(min: 5) pub a: u8 = 1 } }
+pub enum Choice { Empty, Loose { pub a: Option<u8>, pub b: u8 = 1 }, Strict { pub a: u8 }, Ruled { @shape.number(min: 5) pub a: u8 = 1 } }
 @derive(shape.Schema, Copy)
 @shape.Schema(deny_unknown_fields)
 pub enum Closed { Empty, Loose { pub a: Option<u8> } }
@@ -113,16 +113,16 @@ test "an imported variant keeps the one form its schema allows" {
 
 @derive(shape.Schema)
 pub struct Open {
-    @shape.Schema(alias: "b") pub a: u8
-    @shape.List(min_items: 2, max_items: 2) @shape.Number(max: 9) pub map: Map<str, u8> = Map.new()
+    @shape.field(alias: "b") pub a: u8
+    @shape.list(min_items: 2, max_items: 2) @shape.number(max: 9) pub map: Map<str, u8> = Map.new()
 }
 @derive(shape.Schema)
 @shape.Schema(deny_unknown_fields)
 pub struct Shut { pub a: u8, pub inner: Option<Open> }
 @derive(shape.Schema, Copy)
-pub struct Aliased { @shape.Schema(alias: "b") pub a: u8 }
+pub struct Aliased { @shape.field(alias: "b") pub a: u8 }
 @derive(shape.Schema)
-pub struct Maps { @shape.List(max_items: 1) pub models: Map<str, Shut> = Map.new(), pub nested: Map<str, Map<str, u8>> = Map.new() }
+pub struct Maps { @shape.list(max_items: 1) pub models: Map<str, Shut> = Map.new(), pub nested: Map<str, Map<str, u8>> = Map.new() }
 
 test "a map key that is sent twice counts once, and its last value is checked" {
     let maps = [r#"{"x":1,"x":2}"#, r#"{"x":1,"y":2,"x":3}"#, r#"{"x":1,"y":2}"#, r#"{"x":99,"y":2,"x":3}"#, r#"{"x":3,"y":2,"x":99}"#,
@@ -168,12 +168,12 @@ test "a repeated key is refused only if the model reads it or allows no unknown 
 
 @derive(shape.Schema, Eq)
 pub struct Leaf {
-    @shape.Schema(alias: "k") pub key: str
+    @shape.field(alias: "k") pub key: str
     pub size: u8 = 2
     pub rate: f32 = 0.5
     pub note: Option<str>
     pub hint: Option<str> = .Some("h")
-    @shape.Schema(omit_empty) pub tags: Vec<str>
+    @shape.field(omit_empty) pub tags: Vec<str>
     pub more: Map<str, Leaf> = Map.new()
 }
 @derive(shape.Schema, Eq)
@@ -183,11 +183,11 @@ pub enum Part { Empty, Leafy { pub leaf: Leaf, pub count: u8 = 1 }, Loose { pub 
 pub enum Tag { Empty, Sized { pub size: u8 = 1 } }
 @derive(shape.Schema)
 pub struct Distinct {
-    @shape.List(unique_items: true) pub leaves: Vec<Leaf> = []
-    @shape.List(unique_items: true) pub parts: Vec<Part> = []
-    @shape.List(unique_items: true) pub tags: Vec<Tag> = []
-    @shape.List(unique_items: true) pub maybe: Vec<Option<Leaf>> = []
-    @shape.List(unique_items: true) pub lists: Vec<Pack> = []
+    @shape.list(unique_items: true) pub leaves: Vec<Leaf> = []
+    @shape.list(unique_items: true) pub parts: Vec<Part> = []
+    @shape.list(unique_items: true) pub tags: Vec<Tag> = []
+    @shape.list(unique_items: true) pub maybe: Vec<Option<Leaf>> = []
+    @shape.list(unique_items: true) pub lists: Vec<Pack> = []
 }
 @derive(shape.Schema, Eq)
 @shape.Schema(transparent)

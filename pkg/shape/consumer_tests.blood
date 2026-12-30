@@ -17,18 +17,18 @@ pub fn is_e164(phone: E164Phone) -> bool {
 @derive(shape.Schema, Eq)
 @shape.Schema(check: Contact.is_valid, message: "username cannot match email")
 pub struct Contact {
-    @shape.Str(min_len: 3, max_len: 32)
+    @shape.str(min_len: 3, max_len: 32)
     pub username: str
 
-    @shape.Number(min: 18, max: 120)
+    @shape.number(min: 18, max: 120)
     pub age: u8
 
-    @shape.Str(max_len: 120)
+    @shape.str(max_len: 120)
     pub email: shape.Email
 
     pub phone: Option<E164Phone>
 
-    @shape.List(min_items: 1, max_items: 8)
+    @shape.list(min_items: 1, max_items: 8)
     pub tags: Vec<str>
 }
 
@@ -49,14 +49,14 @@ pub fn is_work_email_wrapped(w: WorkEmail) -> bool {
 @derive(shape.Schema, Eq)
 @shape.Schema(transparent, check: is_work_email_wrapped)
 pub struct WorkEmail {
-    @shape.Str(max_len: 40, starts_with: "eng.", ends_with: ".com")
+    @shape.str(max_len: 40, starts_with: "eng.", ends_with: ".com")
     pub value: shape.Email
 }
 
 @derive(shape.Schema, Eq)
 pub struct InlineEmailHolder {
-    @shape.Str(max_len: 40, starts_with: "eng.", ends_with: ".com")
-    @shape.Schema(check: is_work_email_inline)
+    @shape.str(max_len: 40, starts_with: "eng.", ends_with: ".com")
+    @shape.field(check: is_work_email_inline)
     pub email: shape.Email
 }
 
@@ -69,19 +69,19 @@ pub struct WrappedEmailHolder {
 
 @derive(shape.Schema, Eq)
 pub struct Address {
-    @shape.Str(min_len: 1)
+    @shape.str(min_len: 1)
     pub city: str
-    @shape.Str(min_len: 3, max_len: 12)
+    @shape.str(min_len: 3, max_len: 12)
     pub zip: str
 }
 
 @derive(shape.Schema, Eq)
 pub struct Company {
-    @shape.Str(min_len: 1)
+    @shape.str(min_len: 1)
     pub name: str
     pub hq: Address
     pub billing: Option<Address>
-    @shape.List(min_items: 1)
+    @shape.list(min_items: 1)
     pub offices: Vec<Address>
     pub by_region: Map<str, Address>
     pub teams: Map<str, Vec<Contact>>
@@ -89,7 +89,7 @@ pub struct Company {
 
 @derive(shape.Schema, Eq)
 pub struct Category {
-    @shape.Str(min_len: 1)
+    @shape.str(min_len: 1)
     pub name: str
     pub children: Vec<Category> = []
 }
@@ -107,24 +107,24 @@ pub struct MapCarrier {
 
 @derive(shape.Schema)
 pub struct Audit {
-    @shape.List(min_items: 1)
+    @shape.list(min_items: 1)
     pub roles: Vec<str>
 }
 
 @derive(shape.Schema)
 @shape.Schema(title: "Titled")
 pub struct TitledDoc {
-    @shape.Str(min_len: 1, max_len: 64)
+    @shape.str(min_len: 1, max_len: 64)
     pub slug: str
 }
 
 @derive(shape.Schema, Eq)
 pub struct ShallowScalar {
-    @shape.Str(min_len: 3, max_len: 32)
+    @shape.str(min_len: 3, max_len: 32)
     pub username: str
-    @shape.Number(min: 18, max: 120)
+    @shape.number(min: 18, max: 120)
     pub age: u8
-    @shape.Str(max_len: 120)
+    @shape.str(max_len: 120)
     pub email: shape.Email
 }
 
@@ -717,21 +717,21 @@ pub struct StrictSurvey {
 @derive(shape.Schema, Eq)
 @shape.Schema(transparent)
 pub struct ShortCode {
-    @shape.Str(min_len: 2, max_len: 8)
+    @shape.str(min_len: 2, max_len: 8)
     pub value: str
 }
 
 @derive(shape.Schema, Eq)
-@shape.Schema(tag: "kind", rename_all: "snake_case", deny_unknown_fields)
+@shape.Schema(tag: "kind", case: .SnakeCase, deny_unknown_fields)
 pub enum Action {
     Ping,
     SetNote {
         pub note: Option<str>
-        @shape.List(min_items: 1)
+        @shape.list(min_items: 1)
         pub codes: Vec<Option<ShortCode>>
     },
     SetRate {
-        @shape.Decimal(min: "0.0", max: "1.0", multiple_of: "0.1")
+        @shape.decimal(min: "0.0", max: "1.0", multiple_of: "0.1")
         pub rate: f64
         pub active: bool = true
     },
@@ -741,14 +741,14 @@ pub enum Action {
 @shape.Schema(deny_unknown_fields)
 pub struct Envelope {
     pub action: Action
-    @shape.Schema(omit_empty)
+    @shape.field(omit_empty)
     pub label: str
     pub retries: u8 = 3
 }
 
 @derive(shape.Schema, Eq)
 pub struct MiniUser {
-    @shape.Str(min_len: 1, max_len: 16)
+    @shape.str(min_len: 1, max_len: 16)
     pub name: str
 }
 
@@ -933,35 +933,35 @@ test "combinatorial_tagged_enum_defaults_wrappers_agree_with_schema" {
 // `eval_json_schema`, which reads the generated JSON Schema.
 
 @derive(shape.Schema)
-@shape.Schema(tag: "kind", rename_all: "snake_case")
+@shape.Schema(tag: "kind", case: .SnakeCase)
 pub enum QaPart {
     Bare,
     TextPart {
         pub note: str
-        @shape.Str(max_len: 2) pub text: str
-        @shape.Number(gt: 2) pub size: u8
+        @shape.str(max_len: 2) pub text: str
+        @shape.number(gt: 2) pub size: u8
     },
     SizePart {
-        @shape.Number(lt: 3) pub size: u8
+        @shape.number(lt: 3) pub size: u8
         pub spare: Option<u8>
-        @shape.Str(min_len: 2) pub text: str
+        @shape.str(min_len: 2) pub text: str
     },
 }
 
 @derive(shape.Schema)
 pub struct QaItem {
-    @shape.Str(min_len: 2, max_len: 3) pub name: str
-    @shape.Number(min: -3, lt: 3) pub level: i8
+    @shape.str(min_len: 2, max_len: 3) pub name: str
+    @shape.number(min: -3, lt: 3) pub level: i8
     pub free: u8
-    @shape.Decimal(min: "0.1", max: "0.3") pub ratio: f64
-    @shape.Str(max_len: 1) pub hint: Option<str>
-    @shape.Schema(default) @shape.List(max_items: 2) @shape.Decimal(multiple_of: "0.1") pub steps: Vec<f32>
-    @shape.Decimal(gt: "9223372036854775808") pub big: u64
-    @shape.List(min_items: 1, unique_items: true) @shape.Str(min_len: 1) pub tags: Vec<str>
-    @shape.Number(multiple_of: 7) pub change: std.FieldPatch<i16>
-    @shape.List(max_items: 1) @shape.Number(max: 2) pub counts: Map<str, u8>
+    @shape.decimal(min: "0.1", max: "0.3") pub ratio: f64
+    @shape.str(max_len: 1) pub hint: Option<str>
+    @shape.field(default) @shape.list(max_items: 2) @shape.decimal(multiple_of: "0.1") pub steps: Vec<f32>
+    @shape.decimal(gt: "9223372036854775808") pub big: u64
+    @shape.list(min_items: 1, unique_items: true) @shape.str(min_len: 1) pub tags: Vec<str>
+    @shape.number(multiple_of: 7) pub change: std.FieldPatch<i16>
+    @shape.list(max_items: 1) @shape.number(max: 2) pub counts: Map<str, u8>
     pub part: QaPart
-    @shape.List(max_items: 1) pub kids: Vec<QaItem>
+    @shape.list(max_items: 1) pub kids: Vec<QaItem>
 }
 
 // One JSON object under construction, and the issues it must cause, in order.

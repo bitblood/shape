@@ -2,9 +2,9 @@ namespace shape.grpc
 
 @derive(Eq, Show, shape.Schema)
 priv struct StreamEvent {
-    @shape.Str(trim: true, not_blank: true)
+    @shape.str(trim, not_blank)
     pub topic: str
-    @shape.Number(min: 1)
+    @shape.number(min: 1)
     pub seq: i32
 }
 
@@ -239,4 +239,150 @@ test "StreamValidator consumes an index for each malformed protobuf item" {
     let .Err(second) = order else { assert false; return }
     assert issues_from_status(second)[0].path == "/2"
     assert v.count() == 3
+}
+
+test "I4 server-streaming delivers valid prefix and ends with Internal on late invalid output" {
+    let call = grpc.ServerCall.new(
+        31u32,
+        "/events.v1.Events/Subscribe",
+        grpc.Metadata.new(),
+        .Identity,
+        .None,
+        grpc.EnvelopeLimits.default(),
+        .HalfClosed,
+    )
+    let out_validator = StreamValidator.new()
+    let items: Vec<StreamEvent> = [
+        StreamEvent { topic: "orders", seq: 1 },
+        StreamEvent { topic: "orders", seq: 2 },
+        StreamEvent { topic: "   ", seq: 0 },
+    ]
+    let fail_status: Option<grpc.Status> = .None
+    for ev in items {
+        let checked = try out_validator.check_response(ev)
+        match checked {
+            .Ok(_) => call.send_message(StreamEvent.encode(ev))?,
+            .Err(st) => {
+                fail_status = .Some(st.clone())
+                call.finish(st)
+                break
+            }
+        }
+    }
+    let .Some(st) = fail_status else { assert false; return }
+    assert st.code is .Internal
+    let issues = issues_from_status(st)
+    assert issues.len() == 2
+    assert issues[0].path == "/2/topic"
+    assert issues[1].path == "/2/seq"
+
+    // The 2 already-delivered messages remain delivered, followed by Internal trailers.
+    assert call.is_closed()
+    let actions = call.take_actions()
+    assert actions.len() == 3
+    assert actions[0] is .Message { .. }
+    assert actions[1] is .Message { .. }
+    match actions[2] {
+        .Trailers { status, .. } => assert status.code is .Internal,
+        _ => assert false,
+    }
+}
+
+test "I4 client-streaming checks each incoming message and validates final aggregated reply" {
+    // 1. Late invalid incoming message on client stream -> InvalidArgument at /2/seq.
+    let in_validator = StreamValidator.new()
+    let accepted: Vec<StreamEvent> = []
+    let incoming: Vec<Vec<u8>> = [
+        StreamEvent.encode(StreamEvent { topic: "  a  ", seq: 1 }),
+        StreamEvent.encode(StreamEvent { topic: "  b  ", seq: 2 }),
+        StreamEvent.encode(StreamEvent { topic: "c", seq: 0 }),
+    ]
+    let in_err: Option<grpc.Status> = .None
+    for raw in incoming {
+        match try in_validator.decode_and_clean(raw.view_of(), 1024, { d, o => try StreamEvent.decode(d, o) }) {
+            .Ok(ev) => accepted.push(move ev),
+            .Err(st) => { in_err = .Some(st); break }
+        }
+    }
+    assert accepted.len() == 2
+    assert accepted[0].topic == "a" && accepted[1].topic == "b"
+    let .Some(st_in) = in_err else { assert false; return }
+    assert st_in.code is .InvalidArgument
+    assert issues_from_status(st_in)[0].path == "/2/seq"
+
+    // 2. Valid client stream with external rules, but invalid aggregated output -> Internal.
+    let ext_validator = StreamValidator.new()
+    let order_wires: Vec<Vec<u8>> = [
+        encode_stream_order(StreamProtoOrder { order_id: "ord-1", items: [2] }),
+        encode_stream_order(StreamProtoOrder { order_id: "ord-2", items: [3] }),
+    ]
+    for raw in order_wires {
+        let _ = ext_validator.decode_and_check_with(
+            raw.view_of(),
+            1024,
+            { d, o => try decode_stream_order(d, o) },
+            check_stream_order,
+        )?
+    }
+    assert ext_validator.count() == 2
+    let bad_summary = try check_response(StreamEvent { topic: "", seq: 0 })
+    let .Err(st_out) = bad_summary else { assert false; return }
+    assert st_out.code is .Internal
+    assert issues_from_status(st_out)[0].path == "/topic"
+}
+
+test "I4 bidirectional streaming preserves delivered replies before late input or output failure" {
+    let call = grpc.ServerCall.new(
+        41u32,
+        "/events.v1.Events/Chat",
+        grpc.Metadata.new(),
+        .Identity,
+        .None,
+        grpc.EnvelopeLimits.default(),
+        .Open,
+    )
+    let in_v = StreamValidator.new()
+    let out_v = StreamValidator.new()
+    let client_msgs: Vec<StreamEvent> = [
+        StreamEvent { topic: "  ping  ", seq: 1 },
+        StreamEvent { topic: "  pong  ", seq: 2 },
+        StreamEvent { topic: "bad-reply", seq: 3 },
+    ]
+    let ended: Option<grpc.Status> = .None
+    for raw_ev in client_msgs {
+        let cleaned = match try in_v.decode_and_clean(
+            StreamEvent.encode(raw_ev).view_of(), 1024, { d, o => try StreamEvent.decode(d, o) },
+        ) {
+            .Ok(v) => v,
+            .Err(st) => { ended = .Some(st.clone()); call.finish(st); break }
+        }
+        let reply = if cleaned.topic == "bad-reply" {
+            StreamEvent { topic: "", seq: cleaned.seq }
+        } else {
+            StreamEvent { topic: "ack:${cleaned.topic}", seq: cleaned.seq }
+        }
+        match try out_v.check_response(reply) {
+            .Ok(_) => call.send_message(StreamEvent.encode(reply))?,
+            .Err(st) => { ended = .Some(st.clone()); call.finish(st); break }
+        }
+    }
+    let .Some(st) = ended else { assert false; return }
+    assert st.code is .Internal
+    assert issues_from_status(st)[0].path == "/2/topic"
+
+    // Replies 0 and 1 were delivered before message 2 failed; reply 2 was never sent.
+    let actions = call.take_actions()
+    assert actions.len() == 3
+    match actions[0] {
+        .Message { payload } => assert StreamEvent.decode(payload.view_of(), proto.Options.standard())?.topic == "ack:ping",
+        _ => assert false,
+    }
+    match actions[1] {
+        .Message { payload } => assert StreamEvent.decode(payload.view_of(), proto.Options.standard())?.topic == "ack:pong",
+        _ => assert false,
+    }
+    match actions[2] {
+        .Trailers { status, .. } => assert status.code is .Internal,
+        _ => assert false,
+    }
 }

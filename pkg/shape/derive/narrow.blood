@@ -1,0 +1,262 @@
+namespace shape
+
+// --- Standalone narrow derives: `@derive(shape.Validator)`, `@derive(shape.Descriptor)`, `shape.ThirdPartyRules` ---
+
+priv fn build_narrow_const_check(
+    parsed: ParsedTarget,
+    mut b: std.meta.Builder,
+    verify_struct: std.meta.Def,
+    verify_transparent: std.meta.Def,
+    verify_enum: std.meta.Def,
+    self_ty: std.meta.Ty,
+) -> std.meta.Expr {
+    if parsed.header.transparent {
+        return mk_call_typed(mut b, verify_transparent, [self_ty], [])
+    }
+    if parsed.variants.len() > 0 {
+        let vnames: Vec<str> = []
+        let counts: Vec<std.meta.ListItem> = []
+        let fkeys: Vec<str> = []
+        for v in parsed.variants {
+            vnames.push(v.default_wire_name.clone())
+            counts.push(.Value { expr: mk_u64_lit(mut b, v.fields.len()) })
+            for f in v.fields { fkeys.push(f.default_wire_name.clone()) }
+        }
+        let vnames_e = mk_str_list(mut b, vnames)
+        let counts_e = std.meta.push_expr(mut b, .List { items: counts, clause: .None })
+        let fkeys_e = mk_str_list(mut b, fkeys)
+        let tag_e = std.meta.str_lit(mut b, parsed.header.tag ?? "")
+        return mk_call_typed(mut b, verify_enum, [self_ty], [
+            std.meta.read_arg(vnames_e),
+            std.meta.read_arg(counts_e),
+            std.meta.read_arg(fkeys_e),
+            std.meta.read_arg(tag_e),
+        ])
+    }
+    let keys: Vec<str> = [f.default_wire_name.clone() for f in parsed.fields]
+    mk_call_typed(mut b, verify_struct, [self_ty], [std.meta.read_arg(mk_str_list(mut b, keys))])
+}
+
+priv fn emit_narrow_const_guard(
+    parsed: ParsedTarget,
+    mut b: std.meta.Builder,
+    check_const_fn: std.meta.Def,
+    verify_struct: std.meta.Def,
+    verify_transparent: std.meta.Def,
+    verify_enum: std.meta.Def,
+    self_ty: std.meta.Ty,
+) -> (std.meta.Expr, std.meta.Expr) {
+    let const_val = build_narrow_const_check(parsed, mut b, verify_struct, verify_transparent, verify_enum, self_ty)
+    let const_def = std.meta.emitted_def(0)
+    let use_const = std.meta.fn_call(mut b, check_const_fn, [
+        std.meta.read_arg(std.meta.push_expr(mut b, .Def { target: const_def })),
+    ])
+    (const_val, use_const)
+}
+
+/// Generator behind standalone `@derive(shape.Validator)`.
+/// Emits `const {T}_validate_is_valid`, `impl shape.ValidateCore for {T}`, and `impl shape.Validate for {T}`.
+@budget(max_steps: 4_000_000)
+priv fn derive_validate_core(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let parsed = parse_target(s) catch {
+        std.meta.Refused { field, reason } => return .Refuse { field, reason }
+    }
+
+    let validate_trait = s.uses[8]
+    let b = std.meta.builder(s)
+    let self_ty = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+    let info = s.defs[s.target.id]
+    let (const_val, use_const) = emit_narrow_const_guard(parsed, mut b, s.uses[11], s.uses[23], s.uses[24], s.uses[22], self_ty)
+
+    let v_uses = ValidateUses {
+        validate_trait,
+        field_trait: s.uses[10],
+        variant_trait: s.uses[29],
+        is_valid_fn: s.uses[25],
+        ctx_enter: s.uses[0],
+        ctx_leave: s.uses[2],
+        ctx_push_field_name: s.uses[14],
+        ctx_push_name: s.uses[15],
+        ctx_pop_seg: s.uses[3],
+        ctx_issue_count: s.uses[1],
+        ctx_stopped: s.uses[5],
+        ctx_record: s.uses[4],
+        issue_code_enum: s.uses[6],
+        f32_finite_fn: s.uses[12],
+        f64_finite_fn: s.uses[13],
+        option_enum: s.uses[31],
+        field_patch_enum: s.uses[30],
+        rules: RuleTraits {
+            text: s.uses[28],
+            number: s.uses[27],
+            decimal: s.uses[9],
+            list: s.uses[26],
+            third_party: s.uses[7],
+        },
+        text_list_fn: s.uses[20],
+        text_map_fn: s.uses[21],
+        number_list_fn: s.uses[18],
+        number_map_fn: s.uses[19],
+        custom_list_fn: s.uses[16],
+        custom_map_fn: s.uses[17],
+    }
+
+    let validate_fns = build_validate_fns(s, parsed, mut b, v_uses, self_ty)
+    let x_p = std.meta.param(mut b, 0)
+    let is_valid_call = std.meta.fn_call(mut b, v_uses.is_valid_fn, [std.meta.read_arg(x_p)])
+    let check_body = std.meta.block_tail(mut b, [use_const], is_valid_call)
+    let transform_body = std.meta.trait_call(mut b, validate_trait, "normalize", [std.meta.inout_arg(x_p)])
+    let core_fns: Vec<std.meta.ImplFn> = [
+        std.meta.ImplFn { name: "check", overflow: .Default, body: check_body },
+        std.meta.ImplFn { name: "transform", overflow: .Default, body: transform_body },
+    ]
+
+    let items: Vec<std.meta.Item> = [
+        .Const {
+            name: "${info.name}_validate_is_valid",
+            ty: std.meta.push_ty(mut b, .Bool),
+            value: const_val,
+        },
+        .Impl { trait_def: s.trait_def, self_type: self_ty, fns: core_fns },
+        .Impl { trait_def: validate_trait, self_type: self_ty, fns: validate_fns },
+    ]
+    std.meta.items(b, items)
+}
+
+/// Generator behind standalone `@derive(shape.Descriptor)`.
+/// Emits `const {T}_describe_is_valid`, `impl shape.DescribeCore for {T}`, and `impl shape.Describe for {T}`
+/// without requiring `std.Json` or `shape.Validate`.
+@budget(max_steps: 4_000_000)
+priv fn derive_describe_core(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let parsed = parse_target(s) catch {
+        std.meta.Refused { field, reason } => return .Refuse { field, reason }
+    }
+
+    let describe_trait = s.uses[0]
+    let b = std.meta.builder(s)
+    let self_ty = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+    let info = s.defs[s.target.id]
+    let (const_val, use_const) = emit_narrow_const_guard(parsed, mut b, s.uses[12], s.uses[31], s.uses[32], s.uses[30], self_ty)
+
+    let rules = RuleTraits {
+        text: s.uses[36],
+        number: s.uses[35],
+        decimal: s.uses[10],
+        list: s.uses[34],
+        third_party: s.uses[5],
+    }
+    let d_uses = DescribeUses {
+        describe_trait,
+        field_trait: s.uses[11],
+        variant_trait: s.uses[37],
+        gb_begin: s.uses[3],
+        gb_add: s.uses[2],
+        type_ref_enum: s.uses[7],
+        type_schema_ty: s.uses[8],
+        type_kind_enum: s.uses[6],
+        field_schema_ty: s.uses[1],
+        variant_schema_ty: s.uses[9],
+        metadata_ty: s.uses[4],
+        opt_str_some: s.uses[24],
+        opt_str_none: s.uses[23],
+        def_none: s.uses[17],
+        def_computed: s.uses[16],
+        def_bool: s.uses[15],
+        def_num: s.uses[18],
+        def_str: s.uses[19],
+        new_fields: s.uses[21],
+        push_field: s.uses[25],
+        new_variants: s.uses[22],
+        push_variant: s.uses[26],
+        vec_ty: s.uses[40],
+        no_constraints: s.uses[29],
+        join_numbers: s.uses[28],
+        with_items: s.uses[33],
+        option_ty: s.uses[39],
+        map_ty: s.uses[38],
+        gb_add_with_defaults: s.uses[2],
+        examples: s.uses[20],
+        build_field: s.uses[13],
+        build_variant: s.uses[14],
+        record_hist_empty: s.uses[27],
+        use_json_defaults: false,
+        rules,
+    }
+
+    let describe_fns = build_describe_fns(s, parsed, mut b, d_uses)
+    let core_fns: Vec<std.meta.ImplFn> = [
+        std.meta.ImplFn { name: "check", overflow: .Default, body: std.meta.block_tail(mut b, [use_const], std.meta.bool_lit(mut b, true)) },
+        std.meta.ImplFn { name: "transform", overflow: .Default, body: std.meta.unit(mut b) },
+    ]
+
+    let items: Vec<std.meta.Item> = [
+        .Const {
+            name: "${info.name}_describe_is_valid",
+            ty: std.meta.push_ty(mut b, .Bool),
+            value: const_val,
+        },
+        .Impl { trait_def: s.trait_def, self_type: self_ty, fns: core_fns },
+        .Impl { trait_def: describe_trait, self_type: self_ty, fns: describe_fns },
+    ]
+    std.meta.items(b, items)
+}
+
+priv fn read_custom_field_group(
+    s: std.meta.Schema,
+    fields: Vec<std.meta.Field>,
+    first_slot: u64,
+    allow_patch: bool,
+    uses: ThirdPartyUses,
+    self_ty: std.meta.Ty,
+) -> Vec<Option<SlotRule>> fails { std.meta.Refused } {
+    let out: Vec<Option<SlotRule>> = []
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let (carrier, unwrapped) = unwrap_field_carrier(s, f.ty, allow_patch, f.name)?
+        let (kind, _ord) = classify_unwrapped_ty(s, unwrapped, f.name)?
+        let item = item_target(s, unwrapped, kind, f.name)?
+        let .Some(custom) = field_custom_type(s, unwrapped, kind, item, f.name)? else {
+            out.push(.None)
+            continue
+        }
+        let check: SlotCheck = .ThirdParty { custom, uses, self_ty }
+        out.push(.Some(SlotRule { slot: first_slot + i, name: f.name.clone(), carrier, kind, item, check }))
+    }
+    out
+}
+
+priv fn build_third_party_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let self_ty = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+    let checks = CheckUses {
+        option_enum: s.uses[0],
+        patch_enum: s.uses[1],
+        vec_item: s.uses[2],
+        map_item: s.uses[3],
+        no_constraints: s.uses[4],
+    }
+    let third_party = ThirdPartyUses { check_fn: s.uses[5], constraints_fn: s.uses[6] }
+    let groups: Vec<Vec<Option<SlotRule>>> = match s.defs[s.target.id].shape {
+        .Struct { fields, .. } => [read_custom_field_group(s, fields, 0, true, third_party, self_ty)?],
+        .Enum { variants, .. } => {
+            let out: Vec<Vec<Option<SlotRule>>> = []
+            let next_slot: u64 = 0
+            for v in variants {
+                out.push(read_custom_field_group(s, v.fields, next_slot, false, third_party, self_ty)?)
+                next_slot += v.fields.len()
+            }
+            out
+        }
+        _ => fail std.meta.Refused { field: "", reason: "derive target must be a concrete struct or enum" },
+    }
+    let fns = build_check_fns(s, mut b, checks, groups, true)
+    std.meta.emit(b, fns)
+}
+
+/// Standalone generator for `shape.ThirdPartyRules`, shared by `shape.Schema`, `shape.Validate`, and `shape.Describe`.
+@budget(max_steps: 2_000_000)
+priv fn derive_third_party(s: std.meta.Schema) -> std.meta.DerivePlan {
+    build_third_party_plan(s) catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}

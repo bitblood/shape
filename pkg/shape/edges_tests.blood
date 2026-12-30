@@ -23,38 +23,38 @@ priv fn agree<T: std.Json + shape.Validate + shape.Describe + std.Storable>(
 
 @derive(shape.Schema)
 pub struct Plain {
-    @shape.Str(min_len: 2) pub text: str
-    @shape.Number(max: 5) pub number: i32
-    @shape.Decimal(max: "0.5") pub decimal: f64
-    @shape.List(max_items: 1) pub list: Vec<u8>
-    @shape.List(max_items: 1) pub map: Map<str, u8>
+    @shape.str(min_len: 2) pub text: str
+    @shape.number(max: 5) pub number: i32
+    @shape.decimal(max: "0.5") pub decimal: f64
+    @shape.list(max_items: 1) pub list: Vec<u8>
+    @shape.list(max_items: 1) pub map: Map<str, u8>
 }
 
 @derive(shape.Schema)
 pub struct Optional {
-    @shape.Str(min_len: 2) pub text: Option<str>
-    @shape.Number(max: 5) pub number: Option<i32>
-    @shape.Decimal(max: "0.5") pub decimal: Option<f64>
-    @shape.List(max_items: 1) pub list: Option<Vec<u8>>
-    @shape.List(max_items: 1) pub map: Option<Map<str, u8>>
+    @shape.str(min_len: 2) pub text: Option<str>
+    @shape.number(max: 5) pub number: Option<i32>
+    @shape.decimal(max: "0.5") pub decimal: Option<f64>
+    @shape.list(max_items: 1) pub list: Option<Vec<u8>>
+    @shape.list(max_items: 1) pub map: Option<Map<str, u8>>
 }
 
 @derive(shape.Schema)
 pub struct Patched {
-    @shape.Str(min_len: 2) pub text: std.FieldPatch<str>
-    @shape.Number(max: 5) pub number: std.FieldPatch<i32>
-    @shape.Decimal(max: "0.5") pub decimal: std.FieldPatch<f64>
-    @shape.List(max_items: 1) pub list: std.FieldPatch<Vec<u8>>
-    @shape.List(max_items: 1) pub map: std.FieldPatch<Map<str, u8>>
+    @shape.str(min_len: 2) pub text: std.FieldPatch<str>
+    @shape.number(max: 5) pub number: std.FieldPatch<i32>
+    @shape.decimal(max: "0.5") pub decimal: std.FieldPatch<f64>
+    @shape.list(max_items: 1) pub list: std.FieldPatch<Vec<u8>>
+    @shape.list(max_items: 1) pub map: std.FieldPatch<Map<str, u8>>
 }
 
 @derive(shape.Schema)
 pub struct Defaulted {
-    @shape.Str(min_len: 2) pub text: str = "ab"
-    @shape.Number(max: 5) pub number: i32 = 5
-    @shape.Decimal(max: "0.5") pub decimal: f64 = 0.5
-    @shape.List(max_items: 1) pub list: Vec<u8> = [1]
-    @shape.List(max_items: 1) pub map: Map<str, u8> = Map.new<str, u8>()
+    @shape.str(min_len: 2) pub text: str = "ab"
+    @shape.number(max: 5) pub number: i32 = 5
+    @shape.decimal(max: "0.5") pub decimal: f64 = 0.5
+    @shape.list(max_items: 1) pub list: Vec<u8> = [1]
+    @shape.list(max_items: 1) pub map: Map<str, u8> = Map.new<str, u8>()
 }
 
 test "every annotation handles missing, null, good and bad values in every carrier" {
@@ -93,12 +93,12 @@ test "every annotation handles missing, null, good and bad values in every carri
 
 @derive(shape.Schema)
 pub struct Zeros {
-    @shape.Number(min: 0) pub at_least: i8
-    @shape.Number(max: 0) pub at_most: u8
-    @shape.Number(gt: 0) pub above: u64
-    @shape.Decimal(lt: "0") pub below: f32
-    @shape.Str(max_len: 0) pub text: str
-    @shape.List(max_items: 0) pub list: Vec<u8>
+    @shape.number(min: 0) pub at_least: i8
+    @shape.number(max: 0) pub at_most: u8
+    @shape.number(gt: 0) pub above: u64
+    @shape.decimal(lt: "0") pub below: f32
+    @shape.str(max_len: 0) pub text: str
+    @shape.list(max_items: 0) pub list: Vec<u8>
 }
 
 test "a limit of zero is a limit" {
@@ -115,13 +115,13 @@ test "a limit of zero is a limit" {
 
 @derive(shape.Schema, Copy)
 pub struct Texts {
-    @shape.Decimal(min: "1e2", max: "2.50e2", multiple_of: "5.0") pub short: u8
-    @shape.Decimal(gt: "-1E-3") pub small: f32
-    @shape.Decimal(multiple_of: "0.01") pub cents: f64
-    @shape.Number(multiple_of: 3) pub three: i64
-    @shape.Decimal(multiple_of: "9223372036854775808") pub half: u64
-    @shape.Decimal(multiple_of: "9223372036854775808") pub lowest: i64
-    @shape.Decimal(max: "1.7976931348623157e308", min: "-1.7976931348623157e308") pub widest: f64
+    @shape.decimal(min: "1e2", max: "2.50e2", multiple_of: "5.0") pub short: u8
+    @shape.decimal(gt: "-1E-3") pub small: f32
+    @shape.decimal(multiple_of: "0.01") pub cents: f64
+    @shape.number(multiple_of: 3) pub three: i64
+    @shape.decimal(multiple_of: "9223372036854775808") pub half: u64
+    @shape.decimal(multiple_of: "9223372036854775808") pub lowest: i64
+    @shape.decimal(max: "1.7976931348623157e308", min: "-1.7976931348623157e308") pub widest: f64
 }
 
 test "exponents, trailing zeros and extreme divisors mean the number they write" {
@@ -136,14 +136,14 @@ test "exponents, trailing zeros and extreme divisors mean the number they write"
 
 @derive(shape.Schema)
 pub enum Node {
-    Leaf { @shape.Number(min: 1) pub n: u8 },
-    Branch { @shape.List(min_items: 1) pub kids: Vec<Node> },
+    Leaf { @shape.number(min: 1) pub n: u8 },
+    Branch { @shape.list(min_items: 1) pub kids: Vec<Node> },
     Index { pub by_key: Map<str, Node>, pub more: Option<Vec<Node>> },
     Other { pub back: Vec<Holder> },
 }
 
 @derive(shape.Schema)
-pub struct Holder { @shape.Schema(rename: "in/ner~") pub inner: Node, @shape.Str(max_len: 1) pub tag: str = "" }
+pub struct Holder { @shape.field(name: "in/ner~") pub inner: Node, @shape.str(max_len: 1) pub tag: str = "" }
 
 test "rules run through mutual recursion, maps and options, with escaped paths" {
     agree<Node>(r#"{"Branch":{"kids":[{"Leaf":{"n":1}},{"Index":{"by_key":{"a":{"Leaf":{"n":1}}}}}]}}"#, "")?
@@ -152,9 +152,9 @@ test "rules run through mutual recursion, maps and options, with escaped paths" 
 }
 
 @derive(shape.Schema)
-pub struct Chain { @shape.List(max_items: 1) pub next: Vec<Chain> = [] }
+pub struct Chain { @shape.list(max_items: 1) pub next: Vec<Chain> = [] }
 @derive(shape.Schema)
-pub struct PatchChain { @shape.List(max_items: 1) pub next: std.FieldPatch<Vec<PatchChain>> }
+pub struct PatchChain { @shape.list(max_items: 1) pub next: std.FieldPatch<Vec<PatchChain>> }
 
 test "the default depth is reached at the same level on every path" {
     let chain = shape.describe<Chain>()?
@@ -174,8 +174,8 @@ test "the default depth is reached at the same level on every path" {
 
 @derive(shape.Schema)
 pub struct Bounded {
-    @shape.List(unique_items: true) @shape.Str(min_len: 2) pub list: Vec<str>
-    @shape.Number(max: 1) pub map: Map<str, u8>
+    @shape.list(unique_items: true) @shape.str(min_len: 2) pub list: Vec<str>
+    @shape.number(max: 1) pub map: Map<str, u8>
 }
 
 test "each limit allows its exact value and stops one step below" {
@@ -231,7 +231,7 @@ test "a value that cannot be read is not repeated in the message" {
 
 @derive(shape.Schema)
 @shape.Schema(transparent, check: Few.short, message: "Use at most two")
-pub struct Few { @shape.List(unique_items: true) @shape.Str(min_len: 1) pub all: Vec<str> }
+pub struct Few { @shape.list(unique_items: true) @shape.str(min_len: 1) pub all: Vec<str> }
 
 pub fn Few.short(f: Few) -> bool { f.all.len() < 3 }
 
@@ -239,8 +239,8 @@ pub fn Few.short(f: Few) -> bool { f.all.len() < 3 }
 pub struct Hold {
     pub few: Few
     pub by_name: Map<str, Few>
-    @shape.List(min_items: 1) pub many: std.FieldPatch<Vec<Few>>
-    @shape.Str(starts_with: "a", max_len: 7, ends_with: "z") pub hosts: Option<Map<str, Option<shape.Hostname>>>
+    @shape.list(min_items: 1) pub many: std.FieldPatch<Vec<Few>>
+    @shape.str(starts_with: "a", max_len: 7, ends_with: "z") pub hosts: Option<Map<str, Option<shape.Hostname>>>
 }
 
 test "wrappers and formats keep their rules inside every container" {
@@ -271,13 +271,13 @@ test "a PATCH field elsewhere in the model does not change the default of an Opt
 }
 
 @derive(shape.Schema)
-pub struct ListDefault { @shape.List(min_items: 1) pub list: Vec<u8> = [] }
+pub struct ListDefault { @shape.list(min_items: 1) pub list: Vec<u8> = [] }
 @derive(shape.Schema, Copy)
-pub struct TypeDefault { @shape.Schema(default) @shape.Number(min: 1) pub number: u8 }
+pub struct TypeDefault { @shape.field(default) @shape.number(min: 1) pub number: u8 }
 @derive(shape.Schema)
-pub struct Omitted { @shape.Schema(omit_empty) @shape.Str(min_len: 1) pub text: str }
+pub struct Omitted { @shape.field(omit_empty) @shape.str(min_len: 1) pub text: str }
 @derive(shape.Schema)
-pub struct OptionDefault { @shape.Str(min_len: 2) pub text: Option<str> = .Some("a") }
+pub struct OptionDefault { @shape.str(min_len: 2) pub text: Option<str> = .Some("a") }
 
 test "a list default that breaks its rule is refused by parse and by the description" {
     assert verdicts<ListDefault>("{}")? == (false, false)
@@ -308,7 +308,7 @@ test "parse and the description agree on whole numbers written with a fraction o
 @derive(shape.Schema, Eq, Copy)
 pub struct Point { pub x: u8, pub y: u8 = 0 }
 @derive(shape.Schema)
-pub struct Points { @shape.List(unique_items: true) pub points: Vec<Point> }
+pub struct Points { @shape.list(unique_items: true) pub points: Vec<Point> }
 
 test "parse and the description agree on duplicate models that spell a default differently" {
     let (typed, described) = verdicts<Points>(r#"{"points":[{"x":1},{"x":1,"y":0}]}"#)?
@@ -317,7 +317,7 @@ test "parse and the description agree on duplicate models that spell a default d
 }
 
 @derive(shape.Schema)
-pub struct Table { @shape.List(max_items: 1) pub cells: Map<str, u8> }
+pub struct Table { @shape.list(max_items: 1) pub cells: Map<str, u8> }
 
 test "parse and the description agree on a map key that is sent twice" {
     let (typed, described) = verdicts<Table>(r#"{"cells":{"a":1,"a":2}}"#)?

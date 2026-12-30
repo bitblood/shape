@@ -15,7 +15,7 @@ pub struct Member {
     pub code: shape_fixture_code.CodeStr
     @shape_fixture_code.Code(min_len: 3)
     pub hint: Option<shape_fixture_code.CodeStr>
-    @shape.List(min_items: 1, max_items: 2)
+    @shape.list(min_items: 1, max_items: 2)
     @shape_fixture_code.Code(min_len: 5)
     pub old: Vec<shape_fixture_code.CodeStr>
     @shape_fixture_level.Level(highest: 9)
@@ -43,12 +43,12 @@ impl http.ParamValue for Floor {
 @derive(http.Query, shape.Schema, shape_fixture_code.Code)
 pub struct Filter {
     @http.Query(name: "c")
-    @shape.Schema(rename: "c")
+    @shape.field(name: "c")
     @shape_fixture_code.Code(min_len: 6)
     pub code: shape_fixture_code.CodeStr
     @shape_fixture_code.Code(min_len: 3, require_digit: true)
     pub hint: Option<shape_fixture_code.CodeStr>
-    @shape.List(max_items: 2)
+    @shape.list(max_items: 2)
     pub tag: Vec<shape_fixture_code.CodeStr>
     pub floor: Option<Floor>
 }

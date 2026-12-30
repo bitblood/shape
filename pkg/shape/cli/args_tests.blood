@@ -7,18 +7,18 @@ namespace shape_cli_test
 pub struct NewUser {
     /// Full name
     @cli.Command(positional: true)
-    @shape.Str(min_len: 2, max_len: 50)
+    @shape.str(min_len: 2, max_len: 50)
     pub name: str
     /// Age in years
     @cli.Command(short: "a")
-    @shape.Number(min: 18)
+    @shape.number(min: 18)
     pub age: u8
     pub email: Option<shape.Email>
-    @shape.List(max_items: 2, unique_items: true)
-    @shape.Str(min_len: 3)
+    @shape.list(max_items: 2, unique_items)
+    @shape.str(min_len: 3)
     pub tag: Vec<str>
     /// How many copies
-    @shape.Number(min: 1)
+    @shape.number(min: 1)
     pub copies: u64 = 1
     pub admin: bool
 }
@@ -90,13 +90,13 @@ test "a format type is checked as it is read" {
 priv fn is_forward(r: Range) -> bool { r.from <= r.to }
 
 @derive(shape.cli.Args, shape.Schema, Copy)
-@shape.Schema(check: is_forward, message: "`from` must not be above `to`", rename_all: "camelCase")
+@shape.Schema(check: is_forward, message: "`from` must not be above `to`", field_case: .CamelCase)
 pub struct Range {
     pub from: u64
     pub to: u64
     @cli.Command(long: "step")
-    @shape.Schema(rename: "every/n")
-    @shape.Number(gt: 0, multiple_of: 5)
+    @shape.field(name: "every/n")
+    @shape.number(gt: 0, multiple_of: 5)
     pub step_size: u64 = 5
 }
 
@@ -145,7 +145,7 @@ test "every format type reads its text and refuses anything else" {
 @derive(shape.cli.Args, shape.Schema, Copy)
 pub struct Page {
     pub range: Range
-    @shape.Number(min: 1)
+    @shape.number(min: 1)
     pub size: u64
 }
 
@@ -172,7 +172,7 @@ test "a Shape command can flatten a native command" {
 @derive(shape.Schema)
 @shape.Schema(transparent)
 pub struct Label {
-    @shape.Str(min_len: 2)
+    @shape.str(min_len: 2)
     pub value: str
 }
 
@@ -198,7 +198,7 @@ test "an annotated value struct stays a single option" {
 @shape.Schema(transparent)
 pub struct Threshold {
     /// Age in years
-    @shape.Number(min: 18)
+    @shape.number(min: 18)
     pub age: u64
 }
 
@@ -209,8 +209,8 @@ test "a transparent command shows its sole field's rules" {
 
 @derive(shape.cli.Args, shape.Schema)
 pub struct Filter {
-    @shape.List(max_items: 3)
-    @shape.Str(min_len: 2)
+    @shape.list(max_items: 3)
+    @shape.str(min_len: 2)
     pub tags: Option<Vec<str>>
 }
 
@@ -255,7 +255,7 @@ pub struct DeployArgs {
     /// Accent color
     pub color: shape.HexColor
     /// Environment name
-    @shape.Str(contains: "prod", not_blank: true, alphanumeric: true, lowercase: true)
+    @shape.str(contains: "prod", not_blank, alphanumeric, lowercase)
     pub env: str
 }
 
@@ -316,14 +316,14 @@ pub fn normalize_tag_prefix(mut s: str) {
 @derive(shape.cli.Args, shape.Schema)
 pub struct TagArgs {
     /// Target environment
-    @shape.Str(trim: true, to_lower: true, not_blank: true, lowercase: true)
+    @shape.str(trim, to_lower, not_blank, lowercase)
     pub env: str
     /// Release tag
-    @shape.Str(trim: true, to_lower: true, not_blank: true, starts_with: "v-")
-    @shape.Schema(transform: normalize_tag_prefix)
+    @shape.str(trim, to_lower, not_blank, starts_with: "v-")
+    @shape.field(transform: normalize_tag_prefix)
     pub tag: str
     /// Optional note
-    @shape.Str(trim: true, to_lower: true, not_blank: true)
+    @shape.str(trim, to_lower, not_blank)
     pub note: Option<str>
 }
 
@@ -349,9 +349,9 @@ pub fn mark_once(mut text: str) { text.push("!") }
 
 @derive(shape.cli.Args, shape.Schema)
 pub struct ChildArgs {
-    @shape.Schema(transform: mark_once)
+    @shape.field(transform: mark_once)
     pub note: str
-    @shape.Str(min_len: 2)
+    @shape.str(min_len: 2)
     pub title: str
 }
 
@@ -374,11 +374,11 @@ test "flattened arguments normalize once and validate after the parent transform
 
 @derive(shape.cli.Args, shape.Schema)
 pub struct FormatArgs {
-    @shape.Str(trim: true, to_lower: true)
+    @shape.str(trim, to_lower)
     pub env: shape.Slug
-    @shape.Str(trim: true, to_lower: true)
+    @shape.str(trim, to_lower)
     pub email: Option<shape.Email>
-    @shape.Str(trim: true, to_lower: true)
+    @shape.str(trim, to_lower)
     pub tag: Vec<shape.Slug>
 }
 

@@ -3,21 +3,21 @@ namespace shape_http_field_rules
 @derive(http.ParamValue, shape.Schema)
 @shape.Schema(transparent)
 pub struct Term {
-    @shape.Str(min_len: 2)
+    @shape.str(min_len: 2)
     pub value: str
 }
 
 @derive(shape.Schema)
 @shape.Schema(transparent)
 pub struct Labels {
-    @shape.List(min_items: 1)
+    @shape.list(min_items: 1)
     pub values: Map<str, str>
 }
 
 @derive(shape.Schema)
 pub struct Item {
     pub name: Term
-    @shape.Str(max_len: 8)
+    @shape.str(max_len: 8)
     pub contact: shape.Email
     pub labels: Labels
 }
@@ -25,8 +25,8 @@ pub struct Item {
 @derive(http.Query, shape.Schema)
 pub struct Filters {
     @http.Query(name: "q")
-    @shape.Schema(rename: "q")
-    @shape.Str(min_len: 4)
+    @shape.field(name: "q")
+    @shape.str(min_len: 4)
     pub prefix: Option<str>
     pub near: Option<Term>
 }

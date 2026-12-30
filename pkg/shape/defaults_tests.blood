@@ -28,7 +28,7 @@ pub struct Size { pub width: u8 = 2, pub unit: Option<str> = .Some("cm"), pub ta
 pub enum Look { Plain, Boxed { pub border: Option<u8> = .Some(1), pub size: Size = Size { width: 9 }, pub sides: Vec<u8> = [4] } }
 
 @derive(shape.Schema)
-@shape.Schema(rename_all: "camelCase")
+@shape.Schema(field_case: .CamelCase)
 pub struct Everything {
     pub needed: str
     pub is_on: bool = true
@@ -51,18 +51,18 @@ pub struct Everything {
     pub maybe_model: Option<Size> = .Some(Size { width: 6 })
     pub maybe_none: Option<u8> = .None
     pub maybe: Option<u8>
-    @shape.Schema(default) pub zero: u8
-    @shape.Schema(default) pub no_text: str
-    @shape.Schema(default) pub no_option: Option<u8>
-    @shape.Schema(omit_empty) pub short: str
-    @shape.Schema(omit_empty) pub few: Vec<u8>
-    @shape.Schema(omit_empty) pub named: Map<str, u8>
-    @shape.Schema(omit_empty) pub option: Option<u8>
+    @shape.field(default) pub zero: u8
+    @shape.field(default) pub no_text: str
+    @shape.field(default) pub no_option: Option<u8>
+    @shape.field(omit_empty) pub short: str
+    @shape.field(omit_empty) pub few: Vec<u8>
+    @shape.field(omit_empty) pub named: Map<str, u8>
+    @shape.field(omit_empty) pub option: Option<u8>
 }
 
 // The same fields again, and one `std.FieldPatch`.
 @derive(shape.Schema)
-@shape.Schema(rename_all: "camelCase")
+@shape.Schema(field_case: .CamelCase)
 pub struct EverythingPatch {
     pub needed: str
     pub is_on: bool = true
@@ -85,13 +85,13 @@ pub struct EverythingPatch {
     pub maybe_model: Option<Size> = .Some(Size { width: 6 })
     pub maybe_none: Option<u8> = .None
     pub maybe: Option<u8>
-    @shape.Schema(default) pub zero: u8
-    @shape.Schema(default) pub no_text: str
-    @shape.Schema(default) pub no_option: Option<u8>
-    @shape.Schema(omit_empty) pub short: str
-    @shape.Schema(omit_empty) pub few: Vec<u8>
-    @shape.Schema(omit_empty) pub named: Map<str, u8>
-    @shape.Schema(omit_empty) pub option: Option<u8>
+    @shape.field(default) pub zero: u8
+    @shape.field(default) pub no_text: str
+    @shape.field(default) pub no_option: Option<u8>
+    @shape.field(omit_empty) pub short: str
+    @shape.field(omit_empty) pub few: Vec<u8>
+    @shape.field(omit_empty) pub named: Map<str, u8>
+    @shape.field(omit_empty) pub option: Option<u8>
     pub note: std.FieldPatch<str>
 }
 
@@ -120,31 +120,31 @@ test "a PATCH model still refuses a missing or repeated field with a default els
 // Every default below breaks the rule of its field.
 
 @derive(shape.Schema, Copy)
-pub struct BadCall { @shape.Number(min: 4) pub v: u8 = three() }
+pub struct BadCall { @shape.number(min: 4) pub v: u8 = three() }
 @derive(shape.Schema, Copy)
-pub struct BadOption { @shape.Number(min: 6) pub v: Option<u8> = .Some(5) }
+pub struct BadOption { @shape.number(min: 6) pub v: Option<u8> = .Some(5) }
 @derive(shape.Schema)
 pub struct BadFormat { pub v: shape.Email = shape.Email { value: "oops" } }
 @derive(shape.Schema)
-pub struct BadItems { @shape.Number(min: 2) pub v: Vec<u8> = [1] }
+pub struct BadItems { @shape.number(min: 2) pub v: Vec<u8> = [1] }
 @derive(shape.Schema)
-pub struct BadUnique { @shape.List(unique_items: true) pub v: Vec<f64> = [1.0, 1.0] }
+pub struct BadUnique { @shape.list(unique_items: true) pub v: Vec<f64> = [1.0, 1.0] }
 @derive(shape.Schema)
-pub struct BadMap { @shape.List(min_items: 2) pub v: Map<str, u8> = labels() }
+pub struct BadMap { @shape.list(min_items: 2) pub v: Map<str, u8> = labels() }
 @derive(shape.Schema)
-pub struct BadOmittedList { @shape.Schema(omit_empty) @shape.List(min_items: 1) pub v: Vec<u8> }
+pub struct BadOmittedList { @shape.field(omit_empty) @shape.list(min_items: 1) pub v: Vec<u8> }
 @derive(shape.Schema)
-pub struct BadOmittedMap { @shape.Schema(omit_empty) @shape.List(min_items: 1) pub v: Map<str, u8> }
+pub struct BadOmittedMap { @shape.field(omit_empty) @shape.list(min_items: 1) pub v: Map<str, u8> }
 @derive(shape.Schema)
-pub struct BadTypeDefault { @shape.Schema(default) @shape.Str(min_len: 1) pub v: str }
+pub struct BadTypeDefault { @shape.field(default) @shape.str(min_len: 1) pub v: str }
 @derive(shape.Schema, Copy)
-pub struct BadPatchModel { @shape.Number(min: 6) pub v: Option<u8> = .Some(5), pub p: std.FieldPatch<u8> }
+pub struct BadPatchModel { @shape.number(min: 6) pub v: Option<u8> = .Some(5), pub p: std.FieldPatch<u8> }
 @derive(shape.Schema, Copy)
 pub struct BadInside { pub v: BadInner = BadInner { n: 1 } }
 @derive(shape.Schema, Copy)
-pub struct BadInner { @shape.Number(min: 2) pub n: u8 }
+pub struct BadInner { @shape.number(min: 2) pub n: u8 }
 @derive(shape.Schema)
-pub struct BadRenamed { @shape.Schema(rename: "other", alias: "more") @shape.List(min_items: 1) pub v: Vec<u8> = [] }
+pub struct BadRenamed { @shape.field(name: "other", alias: "more") @shape.list(min_items: 1) pub v: Vec<u8> = [] }
 @derive(shape.Schema, shape_fixture_password.Password)
 pub struct BadThirdParty {
     pub v: shape_fixture_password.PasswordStr = shape_fixture_password.PasswordStr { value: "short" }
@@ -194,13 +194,13 @@ pub struct Paint {
     pub near: Map<str, Paint>
     pub other: Option<Shade>
     pub inner: Everything
-    @shape.List(min_items: 1) pub coats: Vec<u8> = []
+    @shape.list(min_items: 1) pub coats: Vec<u8> = []
 }
 @derive(shape.Schema)
 @shape.Schema(tag: "kind")
-pub enum Tagged { Off, On { pub level: u8, @shape.List(min_items: 1) pub steps: Vec<u8> = [] } }
+pub enum Tagged { Off, On { pub level: u8, @shape.list(min_items: 1) pub steps: Vec<u8> = [] } }
 @derive(shape.Schema)
-pub enum Untagged { Off, On { pub level: u8, @shape.List(min_items: 1) pub steps: Vec<u8> = [] } }
+pub enum Untagged { Off, On { pub level: u8, @shape.list(min_items: 1) pub steps: Vec<u8> = [] } }
 
 test "a default next to required fields of every kind is still checked" {
     let paint = r#"{"shade":{"Named":{"name":"123e4567-e89b-12d3-a456-426614174000"}},"flag":true,"ratio":1,"near":{},"inner":{"needed":""}"#

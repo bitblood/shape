@@ -4,10 +4,10 @@ namespace shape_cli_app_test
 pub struct NewUser {
     /// Full name
     @cli.Command(positional: true)
-    @shape.Str(min_len: 2)
+    @shape.str(min_len: 2)
     pub name: str
     /// Age in years
-    @shape.Number(min: 18)
+    @shape.number(min: 18)
     pub age: u8
 }
 
@@ -198,7 +198,7 @@ impl shape.Validate for Choice {
 @shape.Schema(transparent)
 pub struct Native {
     @cli.Command(short: "v", count: true)
-    @shape.Number(max: 2)
+    @shape.number(max: 2)
     pub verbose: u8
 }
 

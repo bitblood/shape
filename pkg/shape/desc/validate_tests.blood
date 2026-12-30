@@ -488,7 +488,7 @@ test "count bounds cannot be reinterpreted when importing an incompatible refere
 test "defaults and alias inputs enforce base then field rules in declaration order" {
     let name = Model.value("Name", .Str).min_len(2).build()?
     let form = Model.record("Document").include(name)
-        .field(Field.model("first", "Name").rename("a~/b").alias("user").min_len(3).default_str("ab"))
+        .field(Field.model("first", "Name").name("a~/b").alias("user").min_len(3).default_str("ab"))
         .field(Field.model("last", "Name").min_len(4).patch())
         .build()?
     let .Err(def) = try form.validate_json("{}") else { assert(false); return }

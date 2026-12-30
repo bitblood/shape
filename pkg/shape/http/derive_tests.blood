@@ -2,22 +2,22 @@ namespace shape_http_derive_tests
 
 @derive(shape.Schema)
 pub struct Item {
-    @shape.Str(trim: true, min_len: 2)
+    @shape.str(trim, min_len: 2)
     pub name: str
 }
 
 @derive(Copy, http.Query, shape.Schema)
 pub struct Page {
     @http.Query(name: "size")
-    @shape.Schema(rename: "size")
-    @shape.Number(min: 1, max: 10)
+    @shape.field(name: "size")
+    @shape.number(min: 1, max: 10)
     pub page_size: u64 = 5
 }
 
 @derive(http.ParamValue, shape.Schema)
 @shape.Schema(transparent)
 pub struct Term {
-    @shape.Str(trim: true, min_len: 2)
+    @shape.str(trim, min_len: 2)
     pub value: str
 }
 
@@ -115,15 +115,15 @@ test "the native API contract and derived descriptions agree on body and query b
 @derive(http.Query, shape.Schema)
 pub struct Filters {
     @http.Query(name: "q")
-    @shape.Schema(omit_empty)
+    @shape.field(omit_empty)
     pub term: str
 
-    @shape.Schema(default)
+    @shape.field(default)
     pub count: u64
 
     pub cursor: Option<str>
 
-    @shape.List(min_items: 1)
+    @shape.list(min_items: 1)
     pub tags: Vec<str> = ["all"]
 }
 

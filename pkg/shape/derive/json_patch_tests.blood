@@ -1,0 +1,19 @@
+namespace shape
+
+// A space before the closing brace is legal JSON. It must not cause the
+// decoder to rebuild an already decoded subtree at every level.
+@budget(max_heap_allocs: 64)
+priv fn read_nested_nodes(raw: str) -> bool {
+    let node = std.json.decode<DescNode>(raw) catch { std.json.Bad { .. } => return false }
+    node.name == "branch" && node.children.len() == 1
+}
+
+test "reading nested records has a similar allocation budget with or without whitespace" {
+    for space in ["", " "] {
+        let raw = r#"{"name":"leaf","children":[]}"#
+        for _i in 0..8 {
+            raw = "{\"name\":\"branch\",\"children\":[$raw]$space}"
+        }
+        assert read_nested_nodes(raw)
+    }
+}

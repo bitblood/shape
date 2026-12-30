@@ -1,28 +1,28 @@
 namespace shape_normalize_tests
 
-// --- 1. @shape.Str(trim, to_lower, to_upper) across str, formats, carriers, and collections ---
+// --- 1. @shape.str(trim, to_lower, to_upper) across str, formats, carriers, and collections ---
 
 @derive(shape.Schema, Eq)
 pub struct StrNormAll {
-    @shape.Str(trim: true)
+    @shape.str(trim: true)
     pub trimmed: str
-    @shape.Str(to_lower: true)
+    @shape.str(to_lower: true)
     pub lowered: str
-    @shape.Str(to_upper: true)
+    @shape.str(to_upper: true)
     pub uppered: str
-    @shape.Str(trim: true, to_lower: true)
+    @shape.str(trim: true, to_lower: true)
     pub email: shape.Email
-    @shape.Str(trim: true, to_lower: true)
+    @shape.str(trim: true, to_lower: true)
     pub slug: shape.Slug
-    @shape.Str(trim: true, to_upper: true)
+    @shape.str(trim: true, to_upper: true)
     pub opt_str: Option<str>
-    @shape.Str(trim: true, to_lower: true)
+    @shape.str(trim: true, to_lower: true)
     pub patch_str: std.FieldPatch<str>
-    @shape.Str(trim: true, to_lower: true)
+    @shape.str(trim: true, to_lower: true)
     pub tags: Vec<str>
-    @shape.Str(trim: true, to_upper: true)
+    @shape.str(trim: true, to_upper: true)
     pub labels: Map<str, str>
-    @shape.Str(trim: true, to_lower: true)
+    @shape.str(trim: true, to_lower: true)
     pub nested_emails: Vec<Option<shape.Email>>
 }
 
@@ -95,11 +95,11 @@ test "Str normalizers leave Option.None, FieldPatch.Clear, and FieldPatch.Unchan
 
 @derive(shape.Schema)
 pub struct PostNormValidated {
-    @shape.Str(trim: true, not_blank: true, min_len: 1)
+    @shape.str(trim: true, not_blank: true, min_len: 1)
     pub title: str
-    @shape.Str(trim: true, to_lower: true, lowercase: true)
+    @shape.str(trim: true, to_lower: true, lowercase: true)
     pub email: shape.Email
-    @shape.Str(trim: true, to_upper: true, uppercase: true, min_len: 3, max_len: 3)
+    @shape.str(trim: true, to_upper: true, uppercase: true, min_len: 3, max_len: 3)
     pub code: str
 }
 
@@ -128,7 +128,7 @@ test "validation runs after normalization so trimmed blanks fail and normalized 
     assert err.issues[2].path == "/code" && err.issues[2].code == .MinLen
 }
 
-// --- 3. Stacking @shape.Str + field transform/check + whole-model transform/check (exact order) ---
+// --- 3. Stacking @shape.str + field transform/check + whole-model transform/check (exact order) ---
 
 pub fn collapse_spaces(mut s: str) {
     s = std.text.join(std.text.split_whitespace(s), " ")
@@ -149,7 +149,7 @@ pub fn ticket_audit_matches(t: StackedTicket) -> bool {
 
 @derive(shape.Schema)
 pub struct TicketOwner {
-    @shape.Str(trim: true, to_lower: true, not_blank: true)
+    @shape.str(trim: true, to_lower: true, not_blank: true)
     pub code: str
 }
 
@@ -157,8 +157,8 @@ pub struct TicketOwner {
 @shape.Schema(transform: finalize_ticket, check: ticket_audit_matches, message: "audit must match normalized fields")
 pub struct StackedTicket {
     pub owner: TicketOwner
-    @shape.Str(trim: true, to_lower: true, not_blank: true)
-    @shape.Schema(transform: collapse_spaces, check: is_open, message: "must start with open and have single spaces")
+    @shape.str(trim: true, to_lower: true, not_blank: true)
+    @shape.field(transform: collapse_spaces, check: is_open, message: "must start with open and have single spaces")
     pub title: str
     pub audit: str = ""
 }
@@ -218,7 +218,7 @@ pub fn check_order_chain(m: OrderChain) -> bool {
 
 @derive(shape.Schema)
 pub struct OrderInner {
-    @shape.Str(trim: true, to_lower: true)
+    @shape.str(trim: true, to_lower: true)
     pub label: str
 }
 
@@ -226,8 +226,8 @@ pub struct OrderInner {
 @shape.Schema(transform: tag_model_step, check: check_order_chain, message: "unexpected normalization order")
 pub struct OrderChain {
     pub nested: OrderInner
-    @shape.Str(trim: true, to_lower: true)
-    @shape.Schema(transform: tag_field_step)
+    @shape.str(trim: true, to_lower: true)
+    @shape.field(transform: tag_field_step)
     pub field: str
     pub trace: str = ""
 }
@@ -243,9 +243,9 @@ test "normalization order is strictly nested then Str then field transform then 
 
 @derive(shape.Schema, Eq)
 pub struct Child {
-    @shape.Str(trim: true, to_lower: true, not_blank: true)
+    @shape.str(trim: true, to_lower: true, not_blank: true)
     pub name: str
-    @shape.Str(trim: true, to_lower: true)
+    @shape.str(trim: true, to_lower: true)
     pub slug: shape.Slug
 }
 
@@ -303,12 +303,12 @@ test "nested normalization runs before validation and reports nested paths on fa
     }
 }
 
-// --- 5. Transparent structs with @shape.Str and @shape.Schema(transparent: true, transform: ...) ---
+// --- 5. Transparent structs with @shape.str and @shape.Schema(transparent: true, transform: ...) ---
 
 @derive(shape.Schema, Eq)
 @shape.Schema(transparent: true)
 pub struct CleanHandle {
-    @shape.Str(trim: true, to_lower: true, not_blank: true, lowercase: true)
+    @shape.str(trim: true, to_lower: true, not_blank: true, lowercase: true)
     pub value: str
 }
 
@@ -323,7 +323,7 @@ pub fn ensure_at_prefix(mut h: AtHandle) {
 @derive(shape.Schema, Eq)
 @shape.Schema(transparent: true, transform: ensure_at_prefix)
 pub struct AtHandle {
-    @shape.Str(trim: true, to_lower: true, starts_with: "@", min_len: 2)
+    @shape.str(trim: true, to_lower: true, starts_with: "@", min_len: 2)
     pub value: str
 }
 
@@ -374,7 +374,7 @@ pub fn normalize_target(mut t: Target) {
 pub enum Target {
     Default,
     Alias {
-        @shape.Str(not_blank: true, lowercase: true)
+        @shape.str(not_blank: true, lowercase: true)
         pub name: str
     },
 }
@@ -399,9 +399,9 @@ test "whole-enum transform normalizes enum values on shape.parse before validati
 
 @derive(shape.Schema, Eq)
 pub struct Contact {
-    @shape.Str(trim: true, to_lower: true, not_blank: true, lowercase: true)
+    @shape.str(trim: true, to_lower: true, not_blank: true, lowercase: true)
     pub name: str
-    @shape.Str(trim: true, to_lower: true)
+    @shape.str(trim: true, to_lower: true)
     pub email: shape.Email
 }
 
@@ -465,17 +465,17 @@ test "is_valid and validate are read-only while normalize mutates in place and c
 
 @derive(shape.Schema)
 pub struct CleanBudgetModel {
-    @shape.Str(trim: true, to_lower: true)
+    @shape.str(trim: true, to_lower: true)
     pub bio: str
-    @shape.Str(trim: true, to_upper: true)
+    @shape.str(trim: true, to_upper: true)
     pub code: str
-    @shape.Str(trim: true, to_lower: true)
+    @shape.str(trim: true, to_lower: true)
     pub email: shape.Email
-    @shape.Str(trim: true, to_lower: true)
+    @shape.str(trim: true, to_lower: true)
     pub opt: Option<str>
-    @shape.Str(trim: true, to_lower: true)
+    @shape.str(trim: true, to_lower: true)
     pub tags: Vec<str>
-    @shape.Str(trim: true, to_lower: true)
+    @shape.str(trim: true, to_lower: true)
     pub meta: Map<str, str>
 }
 
@@ -507,8 +507,8 @@ test "shape.normalize performs zero heap allocations on an already-normalized st
 @derive(shape.Schema)
 @shape.Schema(transparent)
 pub struct TaggedStep {
-    @shape.Str(trim: true, to_lower: true, ends_with: "+field")
-    @shape.Schema(transform: tag_field_step)
+    @shape.str(trim: true, to_lower: true, ends_with: "+field")
+    @shape.field(transform: tag_field_step)
     pub value: str
 }
 
@@ -568,31 +568,31 @@ test "the stacked transform preserves non-ASCII text" {
     assert parsed.title == "open café 最終"
 }
 
-// --- 9. Unicode NFC normalization (@shape.Str(nfc: true)) ---
+// --- 9. Unicode NFC normalization (@shape.str(nfc: true)) ---
 
 @derive(shape.Schema, Eq)
 pub struct NfcText {
-    @shape.Str(nfc: true)
+    @shape.str(nfc: true)
     pub text: str
 }
 
 @derive(shape.Schema, Eq)
 pub struct NfcLengthBounded {
-    @shape.Str(nfc: true, min_len: 4, max_len: 4)
+    @shape.str(nfc: true, min_len: 4, max_len: 4)
     pub word: str
 }
 
 @derive(shape.Schema, Eq)
 pub struct NfcCombo {
-    @shape.Str(trim: true, to_lower: true, nfc: true)
+    @shape.str(trim: true, to_lower: true, nfc: true)
     pub lowered: str
-    @shape.Str(trim: true, to_upper: true, nfc: true)
+    @shape.str(trim: true, to_upper: true, nfc: true)
     pub uppered: str
-    @shape.Str(nfc: true)
+    @shape.str(nfc: true)
     pub opt: Option<str>
-    @shape.Str(nfc: true)
+    @shape.str(nfc: true)
     pub items: Vec<str>
-    @shape.Str(nfc: true)
+    @shape.str(nfc: true)
     pub patch: std.FieldPatch<str>
 }
 

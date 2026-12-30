@@ -3,12 +3,15 @@ namespace shape.http
 // Services that must not compile. A test cannot contain one, so these run the deriver on a
 // hand-made schema, and change the code from http.derive_api to a layout it does not know.
 
-priv const USES: [str; 147] = [
+priv const USES: [str; 152] = [
     "shape.http.skip", "shape.http.internal.prepare", "std.json.Value", "shape.http.internal.body", "shape.http.internal.form", "shape.http.internal.path",
     "shape.http.internal.header", "shape.http.internal.header_optional", "shape.http.internal.cookie", "shape.http.internal.cookie_optional",
     "shape.http.internal.query_pairs", "shape.http.internal.query", "shape.http.internal.query_optional", "shape.http.internal.query_list",
     "shape.http.internal.query_struct", "shape.http.internal.InputTable", "shape.http.internal.openapi", "shape.http.internal.begin_route",
-    "shape.http.internal.route_input", "shape.http.internal.route_group", "shape.http.internal.mount_input",
+    "shape.http.internal.route_input", "shape.http.internal.route_group",
+    "shape.http.internal.route_output", "shape.http.internal.route_text_output", "shape.http.internal.route_bytes_output",
+    "shape.http.internal.response_json", "shape.http.internal.with_json",
+    "shape.http.internal.mount_input",
     "shape.http.internal.skipped_mount_input", "shape.http.internal.mount", "shape.http.internal.skipped_mount",
     "shape.http.internal.require_same_names", "shape.http.internal.require_description", "shape.http.internal.require_no_json_only_options", "shape.http.internal.build_checked", "http.api", "http.get", "http.post", "http.put", "http.patch",
     "http.delete", "http.head", "http.options", "http.query", "http.connect", "http.trace", "http.mount", "http.query_params", "http.query_struct",

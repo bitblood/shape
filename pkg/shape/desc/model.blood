@@ -36,10 +36,10 @@ pub struct Constraints {
     pub alphanumeric: bool = false
     pub lowercase: bool = false
     pub uppercase: bool = false
-    pub min_items: Option<u64> = .None
-    pub max_items: Option<u64> = .None
     pub unique_items: bool = false
     pub unique_items_schema: bool = false
+    pub min_items: Option<u64> = .None
+    pub max_items: Option<u64> = .None
     /// Rules for each item of a `Vec` or each value of a `Map`.
     pub items: Option<Box<Constraints>> = .None
 }
@@ -81,12 +81,18 @@ pub struct FieldSchema {
     pub presence: Presence
     /// An empty value is left out when written. `presence` does not say so for an `Option` field.
     pub omit_empty: bool = false
+    pub has_field_check: bool = false
+    pub has_id: bool = false
+    pub id_value: u32 = 0
     pub default_value: DefaultValue = .None
     pub constraints: Constraints = Constraints {}
     pub metadata: Metadata = Metadata {}
-    pub has_field_check: bool = false
     /// What a typed model holds after this key was missing, if `default_value` does not say.
     pub missing_value: Option<std.json.Value> = .None
+}
+
+pub fn FieldSchema.id(f: FieldSchema) -> Option<u32> {
+    if f.has_id { .Some(f.id_value) } else { .None }
 }
 
 @derive(Eq)
@@ -114,6 +120,12 @@ pub struct TypeSchema {
     /// From `Description.from_json_schema`. JSON Schema reads `1.0` as an integer, and a variant
     /// has one form. Blood types follow `std.json` instead.
     pub imported: bool = false
+    /// Schema version (`0` = unspecified).
+    pub version_number: u32 = 0
+}
+
+pub fn TypeSchema.version(t: TypeSchema) -> Option<u32> {
+    if t.version_number > 0 { .Some(t.version_number) } else { .None }
 }
 
 /// A finished model with everything it refers to. It is always valid: every reference resolves,
@@ -124,6 +136,7 @@ pub struct Description {
     priv root: TypeRef
     priv defs: Vec<TypeSchema>
     priv index: DefinitionIndex
+    priv historical_defaults: Vec<HistoricalDefaultEntry> = []
 }
 
 /// Collects the definitions of one description. `finish` checks them.
@@ -132,10 +145,15 @@ pub struct GraphBuilder {
     priv defs: Vec<Option<TypeSchema>> = []
     // By ID. Not a `Map`: its hash has no seed, and an imported schema chooses its IDs.
     priv positions: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    // Only renamed contracts need a separate source type to recognize repeated references.
+    priv owners: std.BTreeMap<str, str> = std.BTreeMap.new()
+    priv conflict: Option<str> = .None
     // Every type of the graph, when it is built for the second time.
     priv known: Vec<Option<TypeSchema>> = []
     // A default depends on a type that is not described yet.
     priv incomplete: bool = false
+    // Out-of-band typed historical defaults (empty when unused -> 0 heap bytes).
+    priv historical_defaults: Vec<HistoricalDefaultEntry> = []
 }
 
 pub fn GraphBuilder.new() -> GraphBuilder {
@@ -144,7 +162,17 @@ pub fn GraphBuilder.new() -> GraphBuilder {
 
 /// Reserve a place for a type. It returns `false` if the type is there already.
 pub fn GraphBuilder.begin_type(mut g: GraphBuilder, id: str) -> bool {
-    if g.positions.contains(id) { return false }
+    GraphBuilder.begin_derived_type(mut g, id, id)
+}
+
+/// Reuse references, including recursive ones, only for the same Blood type.
+pub fn GraphBuilder.begin_derived_type(mut g: GraphBuilder, id: str, source: str) -> bool {
+    if g.positions.contains(id) {
+        let same = if g.owners.get_view(id) is .Some(owner) { owner == source } else { id == source }
+        if !same && g.conflict.is_none() { g.conflict = .Some(id.clone()) }
+        return false
+    }
+    if id != source { g.owners.insert(id.clone(), source.clone()) }
     g.positions.insert(id.clone(), g.defs.len())
     g.defs.push(.None)
     true
@@ -153,8 +181,11 @@ pub fn GraphBuilder.begin_type(mut g: GraphBuilder, id: str) -> bool {
 /// Add a definition. Call it only if `begin_type` returned `true` for its ID: a second definition
 /// of one ID makes `finish` fail.
 pub fn GraphBuilder.add_type(mut g: GraphBuilder, move ts: TypeSchema) {
-    let _new = g.begin_type(ts.id)
-    let at = g.positions.get_cloned(ts.id) ?? 0
+    let at = g.positions.get_cloned(ts.id) ?? {
+        let next = g.defs.len()
+        let _new = g.begin_type(ts.id)
+        next
+    }
     // Keep a second definition of one ID too, so that `finish` refuses it.
     if g.defs[at].is_some() { g.defs.push(.Some(ts)) } else { g.defs[at] = .Some(ts) }
 }
@@ -175,30 +206,31 @@ priv fn known_type(mut g: GraphBuilder, id: str) -> Option<TypeSchema> {
 /// Check the graph and seal it. It fails on a missing or repeated definition, a rule that does not
 /// fit its type, a limit that is no number and two fields with one name.
 pub fn GraphBuilder.finish(move g: GraphBuilder, move root: TypeRef) -> Description fails { Error } {
+    if g.conflict is .Some(id) {
+        fail unsound("Different types use the contract name `$id`. Give each type a distinct name within this description")
+    }
     let defs: Vec<TypeSchema> = []
     for def in move g.defs {
         if def is .Some(ts) { defs.push(move ts) }
     }
-    checked_description(move root, move defs)?
+    let desc = checked_description(move root, move defs)?
+    desc.historical_defaults = move g.historical_defaults
+    desc
 }
 
 /// One record with a field for each description. Shape MCP calls it for the arguments of a tool.
 /// A field that accepts null is optional.
 pub fn shape.internal.describe_record(id: str, names: [str], values: [Description]) -> Description fails { Error } {
-    let defs: Vec<TypeSchema> = []
-    let known: Set<str> = Set.new()
+    let g = GraphBuilder.new()
     let fields: Vec<FieldSchema> = []
     for i in 0..names.len() {
         let ty = values[i].root.clone()
         let presence: Presence = if ty is .Nullable { .. } { .Optional } else { .Required }
         fields.push(FieldSchema { name: names[i].clone(), wire_name: names[i].clone(), ty, presence })
-        // One type can be in several arguments. Its ID stands for one definition.
-        for def in values[i].defs {
-            if known.insert(def.id.clone()) { defs.push(def.clone()) }
-        }
+        add_all_definitions(mut g, values[i])?
     }
-    defs.push(TypeSchema { id: id.clone(), name: id.clone(), kind: .Record { fields, deny_unknown_fields: false } })
-    checked_description(.Named { id: id.clone() }, move defs)?
+    g.add_type(TypeSchema { id: id.clone(), name: id.clone(), kind: .Record { fields, deny_unknown_fields: false } })
+    g.finish(.Named { id: id.clone() })?
 }
 
 /// The type this description is about.
@@ -320,15 +352,94 @@ priv fn obj_push(mut o: std.json.ObjectBuilder, key: str, move val: std.json.Val
     o.values.push(move val)
 }
 
-// The budget counts text before escaping. An escape writes at most six bytes for one, and every
-// quote, colon, comma and brace is covered by what its string, key or list was charged. So the
-// document is at most six times as long as the budget says. Only encode it when that can be too long.
-priv fn verify_final_size(v: std.json.Value, b: RenderBudget) fails { Error } {
-    if b.used_bytes <= MAX_SCHEMA_BYTES / 8 { return }
-    let encoded = std.json.encode(v)
-    if encoded.len() > MAX_SCHEMA_BYTES {
+// Exact RFC 8259 JSON string length (including quotes) without allocating an encoded buffer.
+priv fn json_str_encoded_len(s: str) -> u64 {
+    let bytes: [u8] = s
+    let n = bytes.len
+    let extra: u64 = 0
+    let i: u64 = 0
+    while i + 64 <= n {
+        let v = std.simd.u8x64.load(bytes, i)
+        let ctrl_mask = std.simd.u8x64.in_range(v, 0u8, 31u8).bitmask()
+        let qb_mask = ((v == 0x22u8) | (v == 0x5cu8)).bitmask()
+        if qb_mask != 0 {
+            extra += qb_mask.popcount()
+        }
+        if ctrl_mask != 0 {
+            let short_mask = (
+                (v == 8u8) | (v == 9u8) | (v == 10u8) | (v == 12u8) | (v == 13u8)
+            ).bitmask()
+            extra += ctrl_mask.popcount() * 5 - short_mask.popcount() * 4
+        }
+        i += 64
+    }
+    while i < n {
+        let b = bytes[i]
+        if b == 0x22 || b == 0x5c || b == 8 || b == 9 || b == 10 || b == 12 || b == 13 {
+            extra += 1
+        } else if b < 0x20 {
+            extra += 5
+        }
+        i += 1
+    }
+    n + 2 + extra
+}
+
+priv fn json_value_encoded_len_into(v: std.json.Value, mut acc: u64, limit: u64) fails { Error } {
+    let add: u64 = match v {
+        .Null => 4,
+        .Bool { value } => if value { 4 } else { 5 },
+        .Number { value } => value.text.len(),
+        .Str { value } => json_str_encoded_len(value),
+        .List { items } => {
+            let n = items.len()
+            let overhead = if n > 1 { 2 + (n - 1) } else { 2 }
+            if overhead > limit || acc > limit - overhead {
+                fail Error.single("", .LimitExceeded, "rendered JSON Schema exceeds 4 MiB limit")
+            }
+            acc += overhead
+            for i in 0..n {
+                json_value_encoded_len_into(items[i], mut acc, limit)?
+            }
+            return
+        }
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let overhead = if n > 1 { 2 + (n - 1) } else { 2 }
+            if overhead > limit || acc > limit - overhead {
+                fail Error.single("", .LimitExceeded, "rendered JSON Schema exceeds 4 MiB limit")
+            }
+            acc += overhead
+            for i in 0..n {
+                let klen = json_str_encoded_len(keys[i]) + 1
+                if klen > limit || acc > limit - klen {
+                    fail Error.single("", .LimitExceeded, "rendered JSON Schema exceeds 4 MiB limit")
+                }
+                acc += klen
+                json_value_encoded_len_into(values[i], mut acc, limit)?
+            }
+            return
+        }
+    }
+    if add > limit || acc > limit - add {
         fail Error.single("", .LimitExceeded, "rendered JSON Schema exceeds 4 MiB limit")
     }
+    acc += add
+}
+
+priv fn json_value_encoded_len(v: std.json.Value, limit: u64) -> u64 fails { Error } {
+    let acc: u64 = 0
+    json_value_encoded_len_into(v, mut acc, limit)?
+    acc
+}
+
+// The budget counts text before escaping. An escape writes at most six bytes for one, and every
+// quote, colon, comma and brace is covered by what its string, key or list was charged. So the
+// document is at most six times as long as the budget says. Only measure the exact escaped size
+// when that worst case can exceed the limit.
+priv fn verify_final_size(v: std.json.Value, b: RenderBudget) fails { Error } {
+    if b.used_bytes <= MAX_SCHEMA_BYTES / 8 { return }
+    let _len = json_value_encoded_len(v, MAX_SCHEMA_BYTES)?
 }
 
 // --- Models built at run time ---
@@ -381,6 +492,8 @@ pub struct Field {
     priv schema: FieldSchema
     // What the type needs, from `Field.of`.
     priv uses: Vec<Description> = []
+    // Optional typed historical missing-value rule (kept out-of-band on `Description`).
+    priv historical: Option<HistoricalDefault> = .None
     // The first mistake that a method found. `Model.build` reports it.
     priv mistake: Option<str> = .None
 }
@@ -489,8 +602,14 @@ pub fn Field.omit_empty(move f: Field) -> Field {
     f
 }
 
-pub fn Field.rename(move f: Field, wire_name: str) -> Field {
+pub fn Field.name(move f: Field, wire_name: str) -> Field {
     f.schema.wire_name = wire_name.clone()
+    f
+}
+
+pub fn Field.id(move f: Field, tag: u32) -> Field {
+    f.schema.has_id = true
+    f.schema.id_value = tag
     f
 }
 
@@ -523,6 +642,57 @@ pub fn Field.default_exact(move f: Field, num_text: str) -> Field {
     if f.mistake.is_none() && (try shape.internal.parse_exact_decimal(num_text)).is_err() {
         f.mistake = .Some("`default_exact` needs a JSON number")
     }
+    f
+}
+
+/// Record an empty value (`""`, `[]`, or `{}`) as the default for an absent key while
+/// still rejecting explicit `null`. Also pins the typed historical missing value.
+pub fn Field.default_empty(move f: Field) -> Field {
+    f.set_presence(.Defaulted)
+    match f.schema.ty {
+        .Vec { .. } => {
+            let empty: Vec<std.json.Value> = []
+            f.schema.default_value = .Literal { value: .List { items: empty.items } }
+            if f.historical.is_none() { f.historical = .Some(.EmptyList) }
+        }
+        .Map { .. } => {
+            f.schema.default_value = .Literal { value: std.json.object().finish() }
+            if f.historical.is_none() { f.historical = .Some(.EmptyMap) }
+        }
+        .Str => {
+            f.schema.default_value = .Literal { value: .Str { value: "" } }
+            if f.historical.is_none() { f.historical = .Some(.Str { value: "" }) }
+        }
+        _ => {
+            if f.mistake.is_none() {
+                f.mistake = .Some("`default_empty` is only supported on non-nullable `str`, list, or map fields")
+            }
+        }
+    }
+    f
+}
+
+/// Record a fixed list of strings as the default for new objects (e.g. `["guest"]`).
+pub fn Field.default_str_list(move f: Field, values: [str]) -> Field {
+    f.set_presence(.Defaulted)
+    let items: Vec<std.json.Value> = []
+    for s in values { items.push(.Str { value: s.clone() }) }
+    f.schema.default_value = .Literal { value: .List { items: items.items } }
+    f
+}
+
+/// Mark the default for new objects as computed / environment-dependent.
+/// Unless `historical_default` is also set, the historical missing value is `.Unknown`.
+pub fn Field.default_computed(move f: Field) -> Field {
+    f.set_presence(.Defaulted)
+    f.schema.default_value = .Computed
+    f
+}
+
+/// Pin the typed historical missing-value rule for older records independently of the
+/// default used for newly constructed objects.
+pub fn Field.historical_default(move f: Field, move value: HistoricalDefault) -> Field {
+    f.historical = .Some(move value)
     f
 }
 
@@ -697,6 +867,7 @@ priv enum ModelBuilderKind {
 pub struct Model {
     priv id: str
     priv short_name: str
+    priv version_num: Option<u32> = .None
     priv kind: ModelBuilderKind
     priv fields: Vec<FieldSchema> = []
     priv variants: Vec<VariantSchema> = []
@@ -707,6 +878,7 @@ pub struct Model {
     priv metadata: Metadata = Metadata {}
     priv included: Vec<Description> = []
     priv siblings: Vec<Model> = []
+    priv historical_defaults: Vec<HistoricalDefaultEntry> = []
     // The first mistake of its fields.
     priv mistake: Option<str> = .None
 }
@@ -749,6 +921,15 @@ pub fn Model.name(move m: Model, short_name: str) -> Model {
     m
 }
 
+pub fn Model.version(move m: Model, v: u32) -> Model {
+    if v == 0 {
+        if m.mistake.is_none() { m.mistake = .Some("`version` must be >= 1") }
+    } else {
+        m.version_num = .Some(v)
+    }
+    m
+}
+
 pub fn Model.deny_unknown_fields(move m: Model) -> Model {
     m.deny_unknown = true
     m
@@ -768,6 +949,15 @@ pub fn Model.field(move m: Model, move f: Field) -> Model {
 priv fn Model.take_field(mut m: Model, move f: Field, variant: Option<view str>) -> FieldSchema {
     if m.mistake.is_none() {
         if f.mistake is .Some(mistake) { m.mistake = .Some(field_message(f.schema, m.id, variant, mistake)) }
+    }
+    if f.historical is .Some(h) {
+        let vname: Option<str> = if variant is .Some(v) { .Some(v.to_owned()) } else { .None }
+        m.historical_defaults.push(HistoricalDefaultEntry {
+            type_id: m.id.clone(),
+            variant_name: vname,
+            field_name: f.schema.name.clone(),
+            value: move h,
+        })
     }
     for d in move f.uses { m.included.push(move d) }
     f.schema
@@ -1008,7 +1198,10 @@ priv fn Model.add_to(mut m: Model, mut g: GraphBuilder) fails { Error } {
             constraints: m.constraints.clone(),
         },
     }
-    let ts = TypeSchema { id: m.id.clone(), name: m.short_name.clone(), kind, metadata: m.metadata.clone() }
+    let ts = TypeSchema { id: m.id.clone(), name: m.short_name.clone(), version_number: m.version_num ?? 0, kind, metadata: m.metadata.clone() }
+    for h in move std.mem.take(mut m.historical_defaults) {
+        merge_historical_default(mut g, move h)?
+    }
     if fresh {
         g.add_type(move ts)
     } else if !add_definition(mut g, ts) {
@@ -1024,6 +1217,9 @@ priv fn Model.add_to(mut m: Model, mut g: GraphBuilder) fails { Error } {
 priv fn add_all_definitions(mut g: GraphBuilder, d: Description) fails { Error } {
     for ts in d.defs {
         if !add_definition(mut g, ts) { fail conflict_error(ts.id, written_name(d, ts)) }
+    }
+    for h in d.historical_defaults {
+        merge_historical_default(mut g, h.clone())?
     }
 }
 
@@ -1105,7 +1301,17 @@ pub fn Description.scoped(d: Description, name: str) -> Description fails { Erro
         }
         defs.push(move copy)
     }
-    checked_description(renamed(d, d.root.clone(), names), move defs)?
+    let out = checked_description(renamed(d, d.root.clone(), names), move defs)?
+    for h in d.historical_defaults {
+        let renamed_id = if position_of(d, h.type_id) is .Some(at) { names[at].clone() } else { h.type_id.clone() }
+        out.historical_defaults.push(HistoricalDefaultEntry {
+            type_id: renamed_id,
+            variant_name: h.variant_name.clone(),
+            field_name: h.field_name.clone(),
+            value: h.value.clone(),
+        })
+    }
+    out
 }
 
 priv fn rename_fields(d: Description, mut fields: Vec<FieldSchema>, names: [str]) {
@@ -1141,19 +1347,33 @@ priv fn renamed(d: Description, move ty: TypeRef, names: [str]) -> TypeRef {
 // has only the required keys, then encode the result.
 
 /// Add a model with defaults that its derive cannot see. Called by generated code.
+priv fn any_unread_default(fields: [FieldSchema]) -> bool {
+    for f in fields {
+        if has_unread_default(f) { return true }
+    }
+    false
+}
+
 pub fn shape.internal.desc_add_with_defaults<T: std.Json>(mut g: GraphBuilder, move ts: TypeSchema) {
     match ts.kind {
         .Record { fields, deny_unknown_fields } => {
-            let filled = fields.clone()
-            read_defaults<T>(mut g, mut filled, .None, .None)
-            ts.kind = .Record { fields: filled, deny_unknown_fields }
+            if any_unread_default(fields) {
+                let filled = fields.clone()
+                read_defaults<T>(mut g, mut filled, .None, .None)
+                ts.kind = .Record { fields: filled, deny_unknown_fields }
+            }
         }
         .Enum { variants, tag, deny_unknown_fields } => {
-            let filled = variants.clone()
-            for v in mut filled {
-                read_defaults<T>(mut g, mut v.fields, .Some(v.wire_name.clone()), tag)
+            let needs = for v in variants {
+                if any_unread_default(v.fields) { break true }
+            } else { false }
+            if needs {
+                let filled = variants.clone()
+                for v in mut filled {
+                    read_defaults<T>(mut g, mut v.fields, .Some(v.wire_name.clone()), tag)
+                }
+                ts.kind = .Enum { variants: filled, tag: tag.clone(), deny_unknown_fields }
             }
-            ts.kind = .Enum { variants: filled, tag: tag.clone(), deny_unknown_fields }
         }
         // A transparent type has no key that could be missing.
         .Value { .. } => {}

@@ -96,22 +96,22 @@ priv fn accepts(rule: RuleKind, ty: u64, opts: Vec<std.meta.AttrArg>) -> bool {
 test "each annotation accepts only its own field types" {
     for ty in [T_STR, T_EMAIL, T_OPT_STR] {
         assert accepts(.Str, ty, [int_opt("min_len", 1)])
-        refuses(.Number, ty, [int_opt("min", 1)], "@shape.Number is only for number fields")
-        refuses(.Decimal, ty, [text_opt("min", "1")], "@shape.Decimal is only for number fields")
-        refuses(.List, ty, [int_opt("min_items", 1)], "@shape.List is only for Vec and Map fields")
+        refuses(.Number, ty, [int_opt("min", 1)], "@shape.number is only for number fields")
+        refuses(.Decimal, ty, [text_opt("min", "1")], "@shape.decimal is only for number fields")
+        refuses(.List, ty, [int_opt("min_items", 1)], "@shape.list is only for Vec and Map fields")
     }
     for ty in [T_U8, T_I8, T_F64, T_PATCH_U8] {
         assert accepts(.Number, ty, [int_opt("min", 1)])
         assert accepts(.Decimal, ty, [text_opt("min", "1")])
-        refuses(.Str, ty, [int_opt("min_len", 1)], "@shape.Str is only for text fields")
-        refuses(.List, ty, [int_opt("min_items", 1)], "@shape.List is only for Vec and Map fields")
+        refuses(.Str, ty, [int_opt("min_len", 1)], "@shape.str is only for text fields")
+        refuses(.List, ty, [int_opt("min_items", 1)], "@shape.list is only for Vec and Map fields")
     }
     for ty in [T_VEC, T_MAP] {
         assert accepts(.List, ty, [int_opt("min_items", 1)])
         assert accepts(.Str, ty, [int_opt("min_len", 1)])
-        refuses(.Number, ty, [int_opt("min", 1)], "@shape.Number is only for number fields")
+        refuses(.Number, ty, [int_opt("min", 1)], "@shape.number is only for number fields")
     }
-    refuses(.Str, T_BOOL, [int_opt("min_len", 1)], "@shape.Str is only for text fields")
+    refuses(.Str, T_BOOL, [int_opt("min_len", 1)], "@shape.str is only for text fields")
     assert accepts(.List, T_VEC, [bool_opt("unique_items", true)])
     refuses(.List, T_MAP, [bool_opt("unique_items", true)], "`unique_items` is only for Vec fields")
     refuses(.List, T_MAP, [bool_opt("unique_items", false)], "`unique_items` is only for Vec fields")
@@ -121,7 +121,7 @@ test "text and number rules reach the items of one collection" {
     assert accepts(.Number, T_VEC_U8, [int_opt("min", 1)])
     assert accepts(.Decimal, T_VEC_U8, [text_opt("min", "1")])
     assert accepts(.Str, T_VEC_OPT, [int_opt("min_len", 1)])
-    refuses(.Str, T_VEC_U8, [int_opt("min_len", 1)], "@shape.Str is only for text fields")
+    refuses(.Str, T_VEC_U8, [int_opt("min_len", 1)], "@shape.str is only for text fields")
     refuses(.Number, T_VEC_U8, [int_opt("min", 256)], "out of target type range")
     refuses(.Str, T_VEC_HANDLE, [int_opt("min_len", 1)], "put the rule on the field inside that type")
     for ty in [T_VEC_VEC, T_MAP_VEC, T_OPT_VEC_VEC] {
@@ -134,10 +134,10 @@ test "text and number rules reach the items of one collection" {
 }
 
 test "a field cannot change the rules of a user-defined wrapper" {
-    refuses(.Str, T_HANDLE, [int_opt("min_len", 4)], "@shape.Str is only for text fields; put the rule on the field inside")
-    refuses(.Number, T_HANDLE, [int_opt("min", 4)], "@shape.Number is only for number fields")
-    refuses(.Decimal, T_HANDLE, [text_opt("min", "4")], "@shape.Decimal is only for number fields")
-    refuses(.List, T_HANDLE, [int_opt("min_items", 4)], "@shape.List is only for Vec and Map fields")
+    refuses(.Str, T_HANDLE, [int_opt("min_len", 4)], "@shape.str is only for text fields; put the rule on the field inside")
+    refuses(.Number, T_HANDLE, [int_opt("min", 4)], "@shape.number is only for number fields")
+    refuses(.Decimal, T_HANDLE, [text_opt("min", "4")], "@shape.decimal is only for number fields")
+    refuses(.List, T_HANDLE, [int_opt("min_items", 4)], "@shape.list is only for Vec and Map fields")
 }
 
 test "limits that cannot work are refused" {
@@ -169,7 +169,7 @@ test "limits that cannot work are refused" {
 
 test "a trait function name is not an option" {
     refuses(.Str, T_STR, [std.meta.AttrArg { key: "validate_slot", value: .Fn { def: std.meta.Def { id: 0 } } }],
-        "@shape.Str has no option `validate_slot`")
+        "@shape.str has no option `validate_slot`")
 }
 
 test "rules on a type or a variant say to move to the field" {
@@ -203,10 +203,10 @@ test "ignored schema options on a transparent field or a variant are refused" {
         assert err.reason.contains("put `@shape.Schema` options on the transparent type")
     }
     for (opt, want) in [
-        (check, "not supported on an enum variant"),
-        (text_opt("message", "no"), "not supported on an enum variant"),
-        (text_opt("format", "code"), "not on an enum variant"),
-        (text_opt("rename_all", "camelCase"), "put `rename_all` on the enum"),
+        (check, "use `@shape.variant(...)`"),
+        (text_opt("message", "no"), "use `@shape.variant(...)`"),
+        (text_opt("format", "code"), "use `@shape.variant(...)`"),
+        (text_opt("rename_all", "camelCase"), "use `@shape.variant(...)`"),
     ] {
         let s = sample([], [])
         s.defs[0].shape = .Enum {
@@ -326,7 +326,8 @@ test "a third-party annotation accepts its own type in every supported carrier" 
     for ty in [C_PASSWORD, C_OPT, C_PATCH, C_VEC, C_MAP, C_OPT_VEC, C_PATCH_MAP, C_VEC_OPT] {
         let s = third_party([], [mk_field("target", ty, [int_opt("min_len", 1)])])
         assert derive_options(s) is .Emit { .. }
-        let parsed = parse_target(s)?
+        let core_s = third_party([], [mk_field("target", ty, [])])
+        let parsed = parse_target(core_s)?
         assert parsed.fields[0].custom.is_some()
     }
 }
@@ -502,15 +503,21 @@ test "incompatible case transforms and transforms directly on variants are refus
     refuses(.Str, T_STR, [bool_opt("to_lower", true), bool_opt("to_upper", true)], "cannot both be true")
     let s = sample([], [])
     let transform = std.meta.AttrArg { key: "transform", value: .Fn { def: std.meta.Def { id: 0 } } }
-    for on_variant in [false, true] {
-        let v = std.meta.Variant {
-            name: "Note", attrs: if on_variant { [transform.clone()] } else { [] },
-            fields: [mk_field("text", T_STR, if on_variant { [] } else { [transform.clone()] })],
-        }
-        s.defs[0].shape = .Enum { linear: false, variants: [v] }
-        let .Err(err) = try parse_target(s) else { assert(false); return }
-        assert err.reason.contains("`transform` is not supported")
+    let v_field_tr = std.meta.Variant {
+        name: "Note", attrs: [],
+        fields: [mk_field("text", T_STR, [transform.clone()])],
     }
+    s.defs[0].shape = .Enum { linear: false, variants: [v_field_tr] }
+    let .Err(err_f) = try parse_field_attr_groups(s) else { assert(false); return }
+    assert err_f.reason.contains("`transform` is not supported")
+
+    let v_schema_tr = std.meta.Variant {
+        name: "Note", attrs: [transform.clone()],
+        fields: [mk_field("text", T_STR, [])],
+    }
+    s.defs[0].shape = .Enum { linear: false, variants: [v_schema_tr] }
+    let .Err(err_v) = try parse_target(s) else { assert(false); return }
+    assert err_v.reason.contains("@shape.variant")
     assert accepts(.Str, T_STR, [bool_opt("nfc", true)])
     for key in ["trim", "to_upper", "to_lower", "nfc"] {
         s.defs[0].shape = .Enum {

@@ -1,0 +1,38 @@
+namespace shape
+
+test "historical defaults preserve explicit rules across composition and scoping" {
+    let profile = Model.record("app.Profile")
+        .field(Field.list("roles", .Str).default_empty())
+        .field(Field.str("name").optional())
+        .build()?
+    let scoped = profile.scoped("legacy.Profile")?
+    let account = Model.record("app.Account")
+        .field(Field.of("before", scoped))
+        .field(Field.of("after", profile))
+        .build()?
+    let entries = account.historical_defaults()
+    assert entries.len() == 2
+    assert entries[0].type_id == "legacy.Profile"
+    assert entries[1].type_id == "app.Profile"
+    for entry in entries {
+        assert entry.field_name == "roles"
+        assert entry.variant_name.is_none()
+        assert entry.value == .EmptyList
+        assert account.require_historical_default(entry.type_id, "name")? == .Absent
+    }
+}
+
+test "historical defaults cannot conflict when two models share the same type" {
+    let legacy = Model.record("app.Profile")
+        .field(Field.str("label").historical_default(.Str { value: "legacy" }))
+        .build()?
+    let current = Model.record("app.Profile")
+        .field(Field.str("label").historical_default(.Str { value: "current" }))
+        .build()?
+    let .Err(err) = try Model.record("app.Account")
+        .field(Field.of("before", legacy))
+        .field(Field.of("after", current))
+        .build() else { assert false; return }
+    assert err.issues[0].code == .UnsupportedProfile
+    assert err.issues[0].message.contains("app.Profile")
+}

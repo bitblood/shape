@@ -3,7 +3,7 @@ namespace shape_http_mounts
 @derive(Copy, http.ParamValue, shape.Schema)
 @shape.Schema(transparent)
 pub struct Id {
-    @shape.Number(min: 2, max: 9)
+    @shape.number(min: 2, max: 9)
     pub value: u8
 }
 

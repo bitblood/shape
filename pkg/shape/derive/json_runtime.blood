@@ -1,0 +1,693 @@
+namespace shape
+
+// --- Direct JSON runtime & compile-time const-check helpers ---
+
+pub fn shape.internal.check_const(_ok: bool) {}
+
+pub fn shape.internal.resolve_key_owned(ovr: str, def_key: str) -> str {
+    if ovr.len() > 0 { ovr.clone() } else { def_key.clone() }
+}
+
+pub fn shape.internal.matches_variant_name(key: str, ovr: str, def_name: str) -> bool {
+    let wire = if ovr.len() > 0 { ovr } else { def_name }
+    key == wire
+}
+
+pub fn shape.internal.push_field_name(
+    mut ctx: Context,
+    ovr: str,
+    def_key: str,
+    def_escaped_len: u64,
+) -> bool {
+    if ovr.len() > 0 {
+        shape.internal.push_name(mut ctx, ovr, shape.internal.escaped_segment_len(ovr))
+    } else {
+        shape.internal.push_name(mut ctx, def_key, def_escaped_len)
+    }
+}
+
+// --- Compile-time const cross-checks (evaluated at `blood check` time) ---
+
+priv fn assert_unique_field_keys<T: shape.field>(
+    start_slot: u64,
+    count: u64,
+    default_keys: Vec<str>,
+    tag: str,
+) {
+    let seen: Vec<str> = []
+    for i in 0..count {
+        let slot = start_slot + i
+        let ovr = shape.field.name_override<T>(slot)
+        let wire = shape.internal.resolve_key_owned(ovr, default_keys[slot])
+        if tag.len() > 0 { assert(wire != tag) }
+        for k in seen { assert(k != wire) }
+        seen.push(wire.clone())
+        let al = shape.field.alias_name<T>(slot)
+        if al.len() > 0 {
+            assert(al != wire)
+            if tag.len() > 0 { assert(al != tag) }
+            for k in seen { assert(k != al) }
+            seen.push(al.clone())
+        }
+    }
+}
+
+pub fn shape.internal.verify_struct_keys<T: shape.field>(default_keys: Vec<str>) -> bool {
+    assert_unique_field_keys<T>(0, default_keys.len(), default_keys, "")
+    true
+}
+
+pub fn shape.internal.verify_transparent_field<T: shape.field>() -> bool {
+    let meta = shape.field.field_meta<T>(0)
+    assert(meta.name.is_none())
+    assert(meta.alias.is_none())
+    assert(meta.id.is_none())
+    assert(meta.since.is_none())
+    assert(meta.version.is_none())
+    assert(!meta.omit_empty)
+    assert(!meta.has_default)
+    assert(!meta.has_check)
+    assert(meta.title.is_none())
+    assert(meta.description.is_none())
+    assert(!meta.deprecated)
+    assert(!meta.read_only)
+    assert(!meta.write_only)
+    assert(meta.examples.len() == 0)
+    true
+}
+
+pub fn shape.internal.verify_enum_keys<T: shape.field + shape.variant>(
+    default_vnames: Vec<str>,
+    variant_field_counts: Vec<u64>,
+    default_fkeys: Vec<str>,
+    tag: str,
+) -> bool {
+    let seen_v: Vec<str> = []
+    let next_slot: u64 = 0
+    for vi in 0..default_vnames.len() {
+        let ovr = shape.variant.name_override<T>(vi)
+        let vwire = shape.internal.resolve_key_owned(ovr, default_vnames[vi])
+        for prev in seen_v { assert(prev != vwire) }
+        seen_v.push(vwire)
+        let count = variant_field_counts[vi]
+        assert_unique_field_keys<T>(next_slot, count, default_fkeys, tag)
+        next_slot += count
+    }
+    true
+}
+
+// --- Zero-allocation JSON encode helpers ---
+
+priv fn jp_put_sep(mut out: [u8], mut at: u64, mut first: bool) {
+    if first {
+        first = false
+    } else {
+        std.json.put(mut out, mut at, ",")
+    }
+}
+
+priv fn jp_put_key(mut out: [u8], mut at: u64, mut first: bool, wire_name: str) {
+    jp_put_sep(mut out, mut at, mut first)
+    std.json.put_str(mut out, mut at, wire_name)
+    std.json.put(mut out, mut at, ":")
+}
+
+pub fn shape.internal.jp_put_patch_static<T: std.Json>(
+    val: std.FieldPatch<T>,
+    wire: str,
+    mut out: [u8],
+    mut at: u64,
+    mut first: bool,
+) {
+    match val {
+        .Unchanged => {}
+        .Clear => {
+            jp_put_key(mut out, mut at, mut first, wire)
+            std.json.put(mut out, mut at, "null")
+        }
+        .Set { value } => {
+            jp_put_key(mut out, mut at, mut first, wire)
+            std.Json.to_json(value, mut out, mut at)
+        }
+    }
+}
+
+pub fn shape.internal.jp_put_plain_static<T: std.Json>(
+    val: T,
+    wire: str,
+    mut out: [u8],
+    mut at: u64,
+    mut first: bool,
+) {
+    jp_put_key(mut out, mut at, mut first, wire)
+    std.Json.to_json(val, mut out, mut at)
+}
+
+pub fn shape.internal.jp_put_patch_k<T: std.Json>(
+    val: std.FieldPatch<T>,
+    ovr: str,
+    def_key: str,
+    mut out: [u8],
+    mut at: u64,
+    mut first: bool,
+) {
+    let wire = if ovr.len() > 0 { ovr } else { def_key }
+    shape.internal.jp_put_patch_static(val, wire, mut out, mut at, mut first)
+}
+
+pub fn shape.internal.jp_put_plain_k<T: std.Json>(
+    val: T,
+    ovr: str,
+    def_key: str,
+    mut out: [u8],
+    mut at: u64,
+    mut first: bool,
+) {
+    let wire = if ovr.len() > 0 { ovr } else { def_key }
+    jp_put_key(mut out, mut at, mut first, wire)
+    std.Json.to_json(val, mut out, mut at)
+}
+
+pub fn shape.internal.jp_put_opt_k<T: std.Json>(
+    val: Option<T>,
+    flags: u8,
+    ovr: str,
+    def_key: str,
+    mut out: [u8],
+    mut at: u64,
+    mut first: bool,
+) {
+    if (flags & FIELD_FLAG_OMIT_EMPTY) != 0 && val.is_none() { return }
+    shape.internal.jp_put_plain_k(val, ovr, def_key, mut out, mut at, mut first)
+}
+
+pub fn shape.internal.jp_put_str_k(
+    val: str,
+    flags: u8,
+    ovr: str,
+    def_key: str,
+    mut out: [u8],
+    mut at: u64,
+    mut first: bool,
+) {
+    if (flags & FIELD_FLAG_OMIT_EMPTY) != 0 && val.len() == 0 { return }
+    shape.internal.jp_put_plain_k(val, ovr, def_key, mut out, mut at, mut first)
+}
+
+pub fn shape.internal.jp_put_vec_k<T: std.Json>(
+    val: Vec<T>,
+    flags: u8,
+    ovr: str,
+    def_key: str,
+    mut out: [u8],
+    mut at: u64,
+    mut first: bool,
+) {
+    if (flags & FIELD_FLAG_OMIT_EMPTY) != 0 && val.len() == 0 { return }
+    shape.internal.jp_put_plain_k(val, ovr, def_key, mut out, mut at, mut first)
+}
+
+pub fn shape.internal.jp_put_map_k<T: std.Json>(
+    val: Map<str, T>,
+    flags: u8,
+    ovr: str,
+    def_key: str,
+    mut out: [u8],
+    mut at: u64,
+    mut first: bool,
+) {
+    if (flags & FIELD_FLAG_OMIT_EMPTY) != 0 && val.len() == 0 { return }
+    shape.internal.jp_put_plain_k(val, ovr, def_key, mut out, mut at, mut first)
+}
+
+pub fn shape.internal.jp_put_enum_unit(ovr: str, def_name: str, mut out: [u8], mut at: u64) {
+    let wire = if ovr.len() > 0 { ovr } else { def_name }
+    std.json.put_str(mut out, mut at, wire)
+}
+
+pub fn shape.internal.jp_put_enum_ext_open(ovr: str, def_name: str, mut out: [u8], mut at: u64) {
+    let wire = if ovr.len() > 0 { ovr } else { def_name }
+    std.json.put(mut out, mut at, "{")
+    std.json.put_str(mut out, mut at, wire)
+    std.json.put(mut out, mut at, ":{")
+}
+
+pub fn shape.internal.jp_put_enum_tag_open(tag: str, ovr: str, def_name: str, mut out: [u8], mut at: u64) {
+    let wire = if ovr.len() > 0 { ovr } else { def_name }
+    std.json.put(mut out, mut at, "{")
+    std.json.put_str(mut out, mut at, tag)
+    std.json.put(mut out, mut at, ":")
+    std.json.put_str(mut out, mut at, wire)
+}
+
+// --- Zero-allocation JSON decode helpers ---
+
+priv fn skip_ws_fast(bytes: [u8], at: u64) -> u64 {
+    if at < bytes.len() && bytes[at] > 0x20 { return at }
+    std.json.skip_ws(bytes, at)
+}
+
+priv fn jp_expect_open_slow(bytes: [u8], mut at: u64, depth: u64) fails { std.json.Bad } {
+    if depth + 1 >= std.json.MAX_DEPTH {
+        std.json.check_depth_at(bytes, at, depth)?
+    }
+    let start = std.json.skip_ws(bytes, at)
+    let tok = std.json.lex(bytes, mut at)
+    if tok != .Open {
+        fail std.json.Bad { at: start, field: .None, expected: "{", found: tok }
+    }
+}
+
+pub fn shape.internal.jp_match_exact(bytes: [u8], mut at: u64, prefix: str) -> bool {
+    let pb: [u8] = prefix
+    let n = pb.len()
+    let pos = at
+    if pos > bytes.len() || bytes.len() - pos < n { return false }
+    let diff: u8 = 0
+    let i: u64 = 0
+    while i < n {
+        diff |= bytes[pos + i] ^ pb[i]
+        i += 1
+    }
+    if diff != 0 { return false }
+    at = pos + n
+    true
+}
+
+pub fn shape.internal.jp_try_open_first(bytes: [u8], mut at: u64, depth: u64, prefix: str) -> bool {
+    if depth + 1 >= std.json.MAX_DEPTH { return false }
+    shape.internal.jp_match_exact(bytes, mut at, prefix)
+}
+
+pub fn shape.internal.jp_match_close(bytes: [u8], mut at: u64) -> bool {
+    if at < bytes.len() && bytes[at] == '}' {
+        at += 1
+        return true
+    }
+    false
+}
+
+pub fn shape.internal.jp_expect_open(bytes: [u8], mut at: u64, depth: u64) fails { std.json.Bad } {
+    if depth + 1 < std.json.MAX_DEPTH {
+        let p = skip_ws_fast(bytes, at)
+        if p < bytes.len() && bytes[p] == '{' {
+            at = p + 1
+            return
+        }
+    }
+    jp_expect_open_slow(bytes, mut at, depth)?
+}
+
+priv fn jp_next_key_slow(
+    bytes: [u8],
+    mut at: u64,
+    p_in: u64,
+    expected: str,
+    mut state: u64,
+) -> [u8] from { bytes } fails { std.json.Bad } {
+    if expected.len() > 0 {
+        let probe = p_in
+        let tok = std.json.lex(bytes, mut probe)
+        fail std.json.Bad { at: p_in, field: .None, expected: expected.clone(), found: tok }
+    }
+    let p = p_in
+    let kprobe = p
+    let ktok = std.json.lex(bytes, mut kprobe)
+    if ktok != .Str {
+        fail std.json.Bad { at: p_in, field: .None, expected: "field name", found: ktok }
+    }
+    let _decoded = std.Json.from_json_at<str>(bytes, mut p, 0)?
+    let span_end = p
+    let after = skip_ws_fast(bytes, p)
+    if after < bytes.len() && bytes[after] == ':' {
+        at = after + 1
+    } else {
+        let probe = after
+        let ctok = std.json.lex(bytes, mut probe)
+        fail std.json.Bad { at: after, field: .None, expected: ":", found: ctok }
+    }
+    state = 3
+    bytes[p_in..span_end]
+}
+
+pub fn shape.internal.jp_next_key_raw(
+    bytes: [u8],
+    mut at: u64,
+    mut state: u64,
+) -> Option<[u8]> from { bytes } fails { std.json.Bad } {
+    let p = skip_ws_fast(bytes, at)
+    if p < bytes.len() && bytes[p] == '}' {
+        at = p + 1
+        return .None
+    }
+    if (state & 1) != 0 {
+        if p < bytes.len() && bytes[p] == ',' {
+            p = skip_ws_fast(bytes, p + 1)
+        } else {
+            return .Some(jp_next_key_slow(bytes, mut at, p, ",", mut state)?)
+        }
+    }
+    if p >= bytes.len() || bytes[p] != '"' {
+        return .Some(jp_next_key_slow(bytes, mut at, p, "field name", mut state)?)
+    }
+    let start = p + 1
+    let end = std.json.find_escape(bytes, start)
+    if end < bytes.len() && bytes[end] == '"' && std.bytes.is_valid_utf8_range(bytes, start, end) {
+        let after = skip_ws_fast(bytes, end + 1)
+        if after < bytes.len() && bytes[after] == ':' {
+            state = 1
+            at = after + 1
+            return .Some(bytes[start..end])
+        }
+        return .Some(jp_next_key_slow(bytes, mut at, after, ":", mut state)?)
+    }
+    .Some(jp_next_key_slow(bytes, mut at, p, "", mut state)?)
+}
+
+priv fn jp_raw_key_eq_escaped(raw: [u8], want: str) -> bool {
+    let pos: u64 = 0
+    let decoded = std.Json.from_json_at<str>(raw, mut pos, 0) catch { std.json.Bad { .. } => return false }
+    decoded == want
+}
+
+pub fn shape.internal.jp_raw_key_eq(raw: [u8], state: u64, want: str) -> bool {
+    if (state & 2) == 0 {
+        let wb: [u8] = want
+        return raw == wb
+    }
+    jp_raw_key_eq_escaped(raw, want)
+}
+
+pub fn shape.internal.jp_raw_key_matches(raw: [u8], state: u64, ovr: str, alias: str, def_key: str) -> bool {
+    let wire = if ovr.len() > 0 { ovr } else { def_key }
+    if (state & 2) == 0 {
+        let wb: [u8] = wire
+        if raw == wb { return true }
+        if alias.len() > 0 {
+            let ab: [u8] = alias
+            return raw == ab
+        }
+        return false
+    }
+    let pos: u64 = 0
+    let decoded = std.Json.from_json_at<str>(raw, mut pos, 0) catch { std.json.Bad { .. } => return false }
+    if decoded == wire { return true }
+    alias.len() > 0 && decoded == alias
+}
+
+pub fn shape.internal.jp_unknown_raw_error(at: u64, raw: [u8], state: u64) fails { std.json.Bad } {
+    let key = if (state & 2) == 0 {
+        std.text.from_utf8_lossy(raw)
+    } else {
+        let pos: u64 = 0
+        std.Json.from_json_at<str>(raw, mut pos, 0)?
+    }
+    fail std.json.Bad {
+        at,
+        field: .Some(key),
+        expected: "a known field",
+        found: .Str,
+    }
+}
+
+pub fn shape.internal.jp_decode_patch_static<T: std.Json>(
+    bytes: [u8],
+    mut at: u64,
+    depth: u64,
+    def_key: str,
+) -> std.FieldPatch<T> fails { std.json.Bad } {
+    let p = skip_ws_fast(bytes, at)
+    if p + 4 <= bytes.len() && bytes[p] == 'n' {
+        let probe = p
+        let tok = std.json.lex(bytes, mut probe)
+        if tok == .Null {
+            at = probe
+            return .Clear
+        }
+    }
+    .Set { value: shape.internal.jp_decode_field_static<T>(bytes, mut at, depth, def_key)? }
+}
+
+priv fn jp_bad_with_field(bad: std.json.Bad, def_key: str) -> std.json.Bad {
+    let f = match bad.field {
+        .Some(existing) => Option.Some(existing.clone()),
+        .None => Option.Some(def_key.clone()),
+    }
+    std.json.Bad { at: bad.at, field: f, expected: bad.expected.clone(), found: bad.found }
+}
+
+pub fn shape.internal.jp_decode_field_static<T: std.Json>(
+    bytes: [u8],
+    mut at: u64,
+    depth: u64,
+    def_key: str,
+) -> T fails { std.json.Bad } {
+    std.Json.from_json_at<T>(bytes, mut at, depth + 1) catch {
+        bad => fail jp_bad_with_field(bad, def_key)
+    }
+}
+
+pub fn shape.internal.jp_dup_error_static(at: u64, def_key: str) fails { std.json.Bad } {
+    fail std.json.Bad {
+        at,
+        field: .Some(def_key.clone()),
+        expected: "a unique field",
+        found: .Str,
+    }
+}
+
+pub fn shape.internal.jp_unwrap_plain_static<T>(
+    move opt: Option<T>,
+    at: u64,
+    def_key: str,
+) -> T fails { std.json.Bad } {
+    match opt {
+        .Some(v) => v,
+        .None => fail std.json.Bad {
+            at,
+            field: .Some(def_key.clone()),
+            expected: "a required field",
+            found: .Missing,
+        },
+    }
+}
+
+pub fn shape.internal.jp_next_key(bytes: [u8], mut at: u64, mut first: bool) -> Option<str> fails { std.json.Bad } {
+    let probe = at
+    let tok = std.json.lex(bytes, mut probe)
+    if tok == .Close {
+        at = probe
+        return .None
+    }
+    if !first {
+        if tok != .Comma {
+            fail std.json.Bad { at: std.json.skip_ws(bytes, at), field: .None, expected: ",", found: tok }
+        }
+        at = probe
+    } else {
+        first = false
+    }
+    let key_start = std.json.skip_ws(bytes, at)
+    let key_probe = key_start
+    let ktok = std.json.lex(bytes, mut key_probe)
+    if ktok != .Str {
+        fail std.json.Bad { at: key_start, field: .None, expected: "field name", found: ktok }
+    }
+    let key = std.Json.from_json_at<str>(bytes, mut at, 0)?
+    let colon_pos = std.json.skip_ws(bytes, at)
+    let ctok = std.json.lex(bytes, mut at)
+    if ctok != .Colon {
+        fail std.json.Bad { at: colon_pos, field: .None, expected: ":", found: ctok }
+    }
+    .Some(key)
+}
+
+pub fn shape.internal.jp_decode_patch_k<T: std.Json>(
+    bytes: [u8],
+    mut at: u64,
+    depth: u64,
+    ovr: str,
+    def_key: str,
+) -> std.FieldPatch<T> fails { std.json.Bad } {
+    let start = std.json.skip_ws(bytes, at)
+    let probe = start
+    let tok = std.json.lex(bytes, mut probe)
+    if tok == .Null {
+        at = probe
+        return .Clear
+    }
+    .Set { value: shape.internal.jp_decode_field_k<T>(bytes, mut at, depth, ovr, def_key)? }
+}
+
+pub fn shape.internal.jp_decode_field_k<T: std.Json>(
+    bytes: [u8],
+    mut at: u64,
+    depth: u64,
+    ovr: str,
+    def_key: str,
+) -> T fails { std.json.Bad } {
+    std.Json.from_json_at<T>(bytes, mut at, depth + 1) catch {
+        std.json.Bad { at: bat, field, expected, found } => {
+            let f = match field {
+                .Some(existing) => Option.Some(existing),
+                .None => Option.Some(shape.internal.resolve_key_owned(ovr, def_key)),
+            }
+            fail std.json.Bad { at: bat, field: f, expected, found }
+        }
+    }
+}
+
+pub fn shape.internal.jp_dup_error_k(at: u64, ovr: str, def_key: str) fails { std.json.Bad } {
+    fail std.json.Bad {
+        at,
+        field: .Some(shape.internal.resolve_key_owned(ovr, def_key)),
+        expected: "a unique field",
+        found: .Str,
+    }
+}
+
+pub fn shape.internal.jp_unknown_error(at: u64, key: str) fails { std.json.Bad } {
+    fail std.json.Bad {
+        at,
+        field: .Some(key.clone()),
+        expected: "a known field",
+        found: .Str,
+    }
+}
+
+pub fn shape.internal.jp_absent_error<T>() -> T fails { std.json.Bad } {
+    fail std.json.Bad {
+        at: 0,
+        field: .None,
+        expected: "object",
+        found: .Missing,
+    }
+}
+
+pub fn shape.internal.jp_unwrap_plain_defaultable<T: std.Default>(
+    move opt: Option<T>,
+    flags: u8,
+    at: u64,
+    ovr: str,
+    def_key: str,
+) -> T fails { std.json.Bad } {
+    match opt {
+        .Some(v) => v,
+        .None => {
+            if (flags & (FIELD_FLAG_DEFAULT | FIELD_FLAG_OMIT_EMPTY)) != 0 {
+                std.Default.default<T>()
+            } else {
+                fail std.json.Bad {
+                    at,
+                    field: .Some(shape.internal.resolve_key_owned(ovr, def_key)),
+                    expected: "a required field",
+                    found: .Missing,
+                }
+            }
+        }
+    }
+}
+
+pub fn shape.internal.jp_unwrap_plain_named<M: shape.field, T: std.Json>(
+    move opt: Option<T>,
+    slot: u64,
+    flags: u8,
+    at: u64,
+    ovr: str,
+    def_key: str,
+) -> T fails { std.json.Bad } {
+    match opt {
+        .Some(v) => v,
+        .None => {
+            if (flags & FIELD_FLAG_DEFAULT) != 0 {
+                let raw = shape.field.default_json<M>(slot)
+                let pos: u64 = 0
+                std.Json.from_json<T>(raw, mut pos)?
+            } else {
+                fail std.json.Bad {
+                    at,
+                    field: .Some(shape.internal.resolve_key_owned(ovr, def_key)),
+                    expected: "a required field",
+                    found: .Missing,
+                }
+            }
+        }
+    }
+}
+
+pub fn shape.internal.jp_set_if_sent<T>(mut field: T, move sent: Option<T>) {
+    if sent is .Some(v) { field = v }
+}
+
+pub fn shape.internal.jp_opt_some<T>(move v: T) -> Option<T> { .Some(v) }
+pub fn shape.internal.jp_opt_none<T>() -> Option<T> { .None }
+pub fn shape.internal.jp_patch_unchanged<T>() -> std.FieldPatch<T> { .Unchanged }
+
+// --- Enum JSON decode helpers ---
+
+/// Sets `is_obj` (`false` for string `"Active"`, `true` for object `{"Pair": ...}`) and returns the variant name.
+pub fn shape.internal.jp_enum_ext_peek(
+    bytes: [u8],
+    mut at: u64,
+    depth: u64,
+    mut is_obj: bool,
+) -> str fails { std.json.Bad } {
+    std.json.check_depth_at(bytes, at, depth)?
+    let start = std.json.skip_ws(bytes, at)
+    let probe = start
+    let tok = std.json.lex(bytes, mut probe)
+    if tok == .Str {
+        is_obj = false
+        return std.Json.from_json_at<str>(bytes, mut at, depth)?
+    }
+    if tok == .Open {
+        at = probe
+        let first = true
+        let .Some(key) = shape.internal.jp_next_key(bytes, mut at, mut first)? else {
+            fail std.json.Bad { at: start, field: .None, expected: "variant name", found: .Close }
+        }
+        is_obj = true
+        return key
+    }
+    fail std.json.Bad { at: start, field: .None, expected: "string or object", found: tok }
+}
+
+pub fn shape.internal.jp_enum_ext_expect_close(bytes: [u8], mut at: u64) fails { std.json.Bad } {
+    let start = std.json.skip_ws(bytes, at)
+    let tok = std.json.lex(bytes, mut at)
+    if tok != .Close {
+        fail std.json.Bad { at: start, field: .None, expected: "}", found: tok }
+    }
+}
+
+pub fn shape.internal.jp_enum_unknown_variant<T>(at: u64, _name: str) -> T fails { std.json.Bad } {
+    fail std.json.Bad {
+        at,
+        field: .None,
+        expected: "known variant",
+        found: .Str,
+    }
+}
+
+/// Scans an already-opened JSON object (starting right after `{`) to locate `tag` and return its string value.
+pub fn shape.internal.jp_enum_scan_tag(bytes: [u8], at_after_open: u64, depth: u64, tag: str) -> str fails { std.json.Bad } {
+    let pos = at_after_open
+    let first = true
+    let found_tag: Option<str> = .None
+    loop {
+        let .Some(key) = shape.internal.jp_next_key(bytes, mut pos, mut first)? else { break }
+        if key == tag {
+            if found_tag.is_some() {
+                fail std.json.Bad { at: pos, field: .Some(tag.clone()), expected: "a unique field", found: .Str }
+            }
+            let val = shape.internal.jp_decode_field_k<str>(bytes, mut pos, depth, "", tag)?
+            found_tag = .Some(val)
+        } else {
+            std.json.skip_value_at(bytes, mut pos, depth + 1)?
+        }
+    }
+    match found_tag {
+        .Some(v) => v,
+        .None => fail std.json.Bad { at: pos, field: .Some(tag.clone()), expected: "a required field", found: .Missing },
+    }
+}

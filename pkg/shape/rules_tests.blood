@@ -246,7 +246,7 @@ test "unique_items_budget_boundaries_and_scaling" {
 
 @derive(shape.Schema)
 priv struct ItemIds {
-    @shape.List(unique_items: true)
+    @shape.list(unique_items: true)
     ids: Vec<u64>
 }
 

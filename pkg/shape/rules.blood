@@ -321,19 +321,19 @@ priv fn each_map_item<T>(items: Map<str, T>, mut ctx: Context, visit: (T, str, m
     ctx.leave_container()
 }
 
-pub fn shape.internal.validate_text_list<M: Str, T: Validate>(model: M, slot: u64, items: Vec<T>, mut ctx: Context) {
+pub fn shape.internal.validate_text_list<M: shape.str, T: Validate>(model: M, slot: u64, items: Vec<T>, mut ctx: Context) {
     each_list_item(items, mut ctx) { item, i, mut c =>
-        if item_is_sound(item, mut c) { Str.validate_item(model, slot, i, "", mut c) }
+        if item_is_sound(item, mut c) { shape.str.validate_item(model, slot, i, "", mut c) }
     }
 }
 
-pub fn shape.internal.validate_text_map<M: Str, T: Validate>(model: M, slot: u64, items: Map<str, T>, mut ctx: Context) {
+pub fn shape.internal.validate_text_map<M: shape.str, T: Validate>(model: M, slot: u64, items: Map<str, T>, mut ctx: Context) {
     each_map_item(items, mut ctx) { item, key, mut c =>
-        if item_is_sound(item, mut c) { Str.validate_item(model, slot, 0, key, mut c) }
+        if item_is_sound(item, mut c) { shape.str.validate_item(model, slot, 0, key, mut c) }
     }
 }
 
-pub fn shape.internal.validate_number_list<M: Number + Decimal, T: Validate>(
+pub fn shape.internal.validate_number_list<M: shape.number + shape.decimal, T: Validate>(
     model: M,
     slot: u64,
     items: Vec<T>,
@@ -341,13 +341,13 @@ pub fn shape.internal.validate_number_list<M: Number + Decimal, T: Validate>(
 ) {
     each_list_item(items, mut ctx) { item, i, mut c =>
         if item_is_sound(item, mut c) {
-            Number.validate_item(model, slot, i, "", mut c)
-            Decimal.validate_item(model, slot, i, "", mut c)
+            shape.number.validate_item(model, slot, i, "", mut c)
+            shape.decimal.validate_item(model, slot, i, "", mut c)
         }
     }
 }
 
-pub fn shape.internal.validate_number_map<M: Number + Decimal, T: Validate>(
+pub fn shape.internal.validate_number_map<M: shape.number + shape.decimal, T: Validate>(
     model: M,
     slot: u64,
     items: Map<str, T>,
@@ -355,8 +355,8 @@ pub fn shape.internal.validate_number_map<M: Number + Decimal, T: Validate>(
 ) {
     each_map_item(items, mut ctx) { item, key, mut c =>
         if item_is_sound(item, mut c) {
-            Number.validate_item(model, slot, 0, key, mut c)
-            Decimal.validate_item(model, slot, 0, key, mut c)
+            shape.number.validate_item(model, slot, 0, key, mut c)
+            shape.decimal.validate_item(model, slot, 0, key, mut c)
         }
     }
 }
@@ -491,7 +491,7 @@ priv fn apply_str_norm(mut s: str, flags: u8) {
     }
 }
 
-/// Internal helper trait for `@shape.Str(trim, to_lower, to_upper, nfc)` across strings,
+/// Internal helper trait for `@shape.str(trim, to_lower, to_upper, nfc)` across strings,
 /// built-in format wrappers, and their carriers/collections.
 pub trait shape.internal.TextMut {
     fn norm_text(mut x: Self, flags: u8)

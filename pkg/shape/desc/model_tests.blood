@@ -2,6 +2,17 @@ namespace shape
 
 // --- Descriptions ---
 
+test "tool arguments with the same contract name must agree on one definition" {
+    let first = Model.record("app.Contact").field(Field.str("name")).build()?
+    let other = Model.record("app.Contact").field(Field.str("email")).build()?
+    let args = ["before", "after"]
+    let same = shape.internal.describe_record("app.Args", args, [first.clone(), first.clone()])?
+    assert same.defs().len() == 2
+    let .Err(err) = try shape.internal.describe_record("app.Args", args, [first, other]) else { assert false; return }
+    assert err.issues[0].code == .UnsupportedProfile
+    assert err.issues[0].message.contains("app.Contact")
+}
+
 priv fn make_email_def() -> TypeSchema {
     TypeSchema {
         id: "shape.Email",
@@ -831,6 +842,29 @@ test "a document is at most six times as long as the budget says" {
         obj_push(mut lists, "", json_list_val(move items, mut lists_budget)?, mut lists_budget)?
         assert std.json.encode(lists.finish()).len() <= lists_budget.used_bytes * 6
     }
+}
+
+test "json_value_encoded_len matches std.json.encode across escapes, UTF-8 and 64-byte SIMD blocks" {
+    // Include all control chars 0x00..=0x1f, quotes, backslashes, ASCII, and multibyte UTF-8 (>64 bytes).
+    let raw = std.bytes.Bytes.new()
+    for b in 0..32 { raw.push_byte(b.to_u8()) }
+    raw.push_str(r#"plain text "quoted" \slash\ café 🚀 "#)
+    raw.push_str("a".repeat(80))
+    let text = raw.to_str()?
+    assert json_str_encoded_len(text) == std.json.encode(text).len()
+
+    let obj = std.json.object()
+    obj.push("k\"\\\u{1}\t\n", std.json.Value.Str { value: text.clone() })
+    obj.push("flag", std.json.Value.Bool { value: false })
+    obj.push("none", std.json.Value.Null)
+    obj.push("num", std.json.Value.Number { value: std.json.Number { text: "-123.45e6" } })
+    let list: Vec<std.json.Value> = [
+        std.json.Value.Bool { value: true },
+        std.json.Value.Str { value: control_text(130) },
+    ]
+    obj.push("items", std.json.Value.List { items: list.items })
+    let val = obj.finish()
+    assert json_value_encoded_len(val, MAX_SCHEMA_BYTES)? == std.json.encode(val).len()
 }
 
 // --- Combining descriptions ---

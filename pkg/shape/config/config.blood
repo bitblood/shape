@@ -3,7 +3,7 @@ namespace shape.config
 /// Derive Blood's config decoder and the lookup for validation error origins.
 /// Use `@config.Config(key: ..., env: ...)` on fields and derive `shape.Schema`
 /// alongside `Model`, or implement `shape.Validate` by hand.
-@deriver(expand_derives: [config.Config, Origins, FieldNames])
+@deriver(expand_derives: [config.Config, Origins, FieldOverrides, FieldNames])
 pub trait Model {}
 
 /// Resolves each validated field to the snapshot entry read by `config.Config`.
@@ -49,9 +49,51 @@ pub fn shape.config.internal.origin(snap: config.Snapshot, key: str, env: str) -
     .Some(source.to_owned())
 }
 
-// Validation paths use Shape's JSON names. Only models with renamed fields need the
+priv fn emit_name_trait(
+    s: std.meta.Schema, mut b: std.meta.Builder, name: str, body: std.meta.Expr,
+) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let value = std.meta.param(mut b, 0)
+    let check = std.meta.fn_call(mut b, std.meta.declared_use(s, "shape.is_valid")?, [std.meta.read_arg(value)])
+    let transform = std.meta.fn_call(mut b, std.meta.declared_use(s, "shape.normalize")?, [std.meta.inout_arg(value)])
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: name.clone(), overflow: .Default, body },
+        std.meta.ImplFn { name: "check", overflow: .Default, body: check },
+        std.meta.ImplFn { name: "transform", overflow: .Default, body: transform },
+    ])
+}
+
+// Reads `@shape.field(name: ...)` overrides without requiring `shape.Describe`.
+@deriver(derive_field_overrides, attr_owner: shape.field, uses: [shape.is_valid, shape.normalize])
+pub trait FieldOverrides {
+    fn field_overrides() -> Vec<(str, str)>
+    // Blood recognizes function annotations by their trait method signatures.
+    fn check(x: Self) -> bool;
+    fn transform(mut x: Self);
+}
+
+priv fn derive_field_overrides(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let pairs: Vec<std.meta.ListItem> = []
+    for field in s.fields() {
+        let custom = std.meta.attr_str(field.attrs, "name", "")?
+        if !custom.is_empty() && custom != field.name {
+            let tup = std.meta.push_expr(mut b, .Tuple {
+                items: [std.meta.str_lit(mut b, custom), std.meta.str_lit(mut b, field.name)],
+            })
+            pairs.push(.Value { expr: tup })
+        }
+    }
+    let body = std.meta.push_expr(mut b, .List { items: pairs, clause: .None })
+    emit_name_trait(s, mut b, "field_overrides", body)?
+}
+
+// Validation paths use Shape's JSON names. Only models with `field_case` need the
 // generated description, and only on failure. Manual validators need no shape.Describe.
-@deriver(derive_names, attr_owner: shape.Schema, uses: [shape.config.internal.renamed_fields, shape.is_valid, shape.normalize])
+@deriver(
+    derive_names,
+    attr_owner: shape.Schema,
+    uses: [shape.config.internal.renamed_fields, shape.config.FieldOverrides, shape.is_valid, shape.normalize],
+)
 pub trait FieldNames {
     fn renamed_fields() -> Vec<(str, str)>
     // Blood recognizes function annotations by their trait method signatures.
@@ -61,25 +103,16 @@ pub trait FieldNames {
 
 priv fn derive_names(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let b = std.meta.builder(s)
-    let renamed = std.meta.has_attr(std.meta.def_attrs(s, s.target), "rename_all")?
-    for field in s.fields() {
-        if std.meta.has_attr(field.attrs, "rename")? { renamed = true }
-    }
-    let body = if renamed {
+    let has_case = std.meta.has_attr(std.meta.def_attrs(s, s.target), "field_case")?
+    let own = std.meta.named_ty(mut b, s.target)
+    let body = if has_case {
         let callee = std.meta.declared_use(s, "shape.config.internal.renamed_fields")?
-        let own = std.meta.named_ty(mut b, s.target)
         std.meta.push_expr(mut b, .Call { callee, type_args: [own], has_member: false, member: "", args: [] })
     } else {
-        std.meta.push_expr(mut b, .List { items: [], clause: .None })
+        let overrides_trait = std.meta.declared_use(s, "shape.config.FieldOverrides")?
+        std.meta.trait_call_typed(mut b, overrides_trait, "field_overrides", [own], [])
     }
-    let value = std.meta.param(mut b, 0)
-    let check = std.meta.fn_call(mut b, std.meta.declared_use(s, "shape.is_valid")?, [std.meta.read_arg(value)])
-    let transform = std.meta.fn_call(mut b, std.meta.declared_use(s, "shape.normalize")?, [std.meta.inout_arg(value)])
-    std.meta.emit(b, [
-        std.meta.ImplFn { name: "renamed_fields", overflow: .Default, body },
-        std.meta.ImplFn { name: "check", overflow: .Default, body: check },
-        std.meta.ImplFn { name: "transform", overflow: .Default, body: transform },
-    ])
+    emit_name_trait(s, mut b, "renamed_fields", body)?
 }
 
 /// Used by generated code to translate Shape wire names back to declared field names.

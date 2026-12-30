@@ -2,13 +2,13 @@ namespace shape.grpc
 
 @derive(Eq, Show, shape.Schema)
 priv struct GreetReq {
-    @shape.Str(trim: true, min_len: 2, max_len: 40)
+    @shape.str(trim, min_len: 2, max_len: 40)
     pub name: str
 }
 
 @derive(Eq, Show, shape.Schema)
 priv struct GreetResp {
-    @shape.Str(not_blank: true)
+    @shape.str(not_blank)
     pub greeting: str
 }
 
@@ -322,4 +322,80 @@ test "UnaryServer end-to-end through grpc.ServerHandler handles valid, invalid, 
     let .Some(st7) = err7 else { assert false; return }
     assert st7.code is .Internal
     assert issues_from_status(st7)[0].path == "/greeting"
+}
+
+priv fn encode_handler_order(o: HandlerProtoOrder) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, o.order_id)
+    w.finish()
+}
+
+priv fn decode_handler_order(data: [u8], opts: proto.Options) -> HandlerProtoOrder fails { proto.Error } {
+    let id: str = ""
+    let r = proto.Reader.new(data, opts)?
+    while r.next(data)? is .Some(f) {
+        if f.number() == 1u32 && f.wire() is .LengthDelimited { id = r.string(data, f)? }
+    }
+    HandlerProtoOrder { order_id: id }
+}
+
+priv fn encode_handler_code(c: i32) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.int32(1, c)
+    w.finish()
+}
+
+test "I4 dispatch_unary_with_checked enforces external input and output rules without sending invalid payload" {
+    // Valid external unary call sends response and finishes Ok.
+    let ok_call = make_test_call(21u32, "/orders.v1.Orders/Check")
+    let ok_wire = encode_handler_order(HandlerProtoOrder { order_id: "ord-42" })
+    dispatch_unary_with_checked(
+        mut ok_call,
+        ok_wire.view_of(),
+        { d, o => try decode_handler_order(d, o) },
+        check_handler_order,
+        check_handler_code,
+        encode_handler_code,
+    ) { move _o => 200i32 }?
+    assert ok_call.is_closed()
+    assert ok_call.take_actions().len() == 2
+
+    // Invalid input -> InvalidArgument with /order_id, handler skipped, no actions queued.
+    let ran: u64 = 0
+    let bad_in_call = make_test_call(23u32, "/orders.v1.Orders/Check")
+    let bad_in_wire = encode_handler_order(HandlerProtoOrder { order_id: "" })
+    let in_err: Option<grpc.Status> = try {
+        dispatch_unary_with_checked(
+            mut bad_in_call,
+            bad_in_wire.view_of(),
+            { d, o => try decode_handler_order(d, o) },
+            check_handler_order,
+            check_handler_code,
+            encode_handler_code,
+        ) { move _o => ran += 1; 200i32 }?
+        .None
+    } catch { st => .Some(st) }
+    assert ran == 0
+    let .Some(st_in) = in_err else { assert false; return }
+    assert st_in.code is .InvalidArgument
+    assert issues_from_status(st_in)[0].path == "/order_id"
+    assert bad_in_call.take_actions().len() == 0
+
+    // Invalid handler output -> Internal with bounded issue, no response message sent.
+    let bad_out_call = make_test_call(25u32, "/orders.v1.Orders/Check")
+    let out_err: Option<grpc.Status> = try {
+        dispatch_unary_with_checked(
+            mut bad_out_call,
+            ok_wire.view_of(),
+            { d, o => try decode_handler_order(d, o) },
+            check_handler_order,
+            check_handler_code,
+            encode_handler_code,
+        ) { move _o => -1i32 }?
+        .None
+    } catch { st => .Some(st) }
+    let .Some(st_out) = out_err else { assert false; return }
+    assert st_out.code is .Internal
+    assert issues_from_status(st_out)[0].code is .Gt
+    assert bad_out_call.take_actions().len() == 0
 }

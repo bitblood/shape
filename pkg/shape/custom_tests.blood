@@ -36,7 +36,7 @@ pub struct Signup {
     @shape_fixture_password.Password(min_len: 16, require_number: true)
     pub password: shape_fixture_password.PasswordStr
 
-    @shape.List(max_items: 5)
+    @shape.list(max_items: 5)
     @shape_fixture_password.Password(min_len: 16)
     pub old_passwords: Vec<shape_fixture_password.PasswordStr>
 }
@@ -65,14 +65,14 @@ test "declared constraints appear on the field and under items" {
 
 @derive(shape.Schema, shape_fixture_password.Password, shape_fixture_geo.Degrees)
 pub struct Place {
-    @shape.Str(min_len: 2)
+    @shape.str(min_len: 2)
     pub name: str
     @shape_fixture_geo.Degrees(axis: .Latitude)
     pub lat: shape_fixture_geo.DegreesF64
     pub plain: bool
     @shape_fixture_geo.Degrees(axis: .Longitude, lowest: -10, whole: true, label: "Longitude")
     pub long: shape_fixture_geo.DegreesF64
-    @shape.Number(min: 1)
+    @shape.number(min: 1)
     pub floor: i8
     @shape_fixture_password.Password(min_len: 3)
     pub door: shape_fixture_password.PasswordStr
@@ -143,7 +143,7 @@ pub struct Carriers {
     pub gaps: Option<Vec<Option<shape_fixture_password.PasswordStr>>>
     @shape_fixture_password.Password(min_len: 7)
     pub by_name: Option<Map<str, shape_fixture_password.PasswordStr>>
-    @shape.List(min_items: 1)
+    @shape.list(min_items: 1)
     @shape_fixture_password.Password(min_len: 8)
     pub sized: std.FieldPatch<Map<str, shape_fixture_password.PasswordStr>>
     @shape_fixture_password.Password(min_len: 9)
@@ -171,14 +171,14 @@ test "third-party rules reach the value inside every carrier" {
 
 @derive(shape.Schema, shape_fixture_password.Password)
 pub struct Listed {
-    @shape.List(min_items: 1, unique_items: true)
+    @shape.list(min_items: 1, unique_items: true)
     @shape_fixture_password.Password(min_len: 2)
     pub list: Vec<shape_fixture_password.PasswordStr>
-    @shape.List(max_items: 1)
+    @shape.list(max_items: 1)
     pub by_name: Map<str, shape_fixture_password.PasswordStr>
 }
 
-test "@shape.List rules and third-party rules both apply" {
+test "@shape.list rules and third-party rules both apply" {
     assert paths<Listed>(r#"{"list":["ab","cd"],"by_name":{"a":"12345678"}}"#) == "ok"
     assert paths<Listed>(r#"{"list":[],"by_name":{}}"#) == "/list"
     assert paths<Listed>(r#"{"list":["ab","ab","c"],"by_name":{"a":"1","b":"12345678"}}"#) ==
@@ -281,7 +281,7 @@ pub struct Bundled {
     pub code: shape_fixture_password.PasswordStr
     @shape_fixture_geo.Degrees(axis: .Latitude)
     pub lat: Option<shape_fixture_geo.DegreesF64>
-    @shape.Str(min_len: 2)
+    @shape.str(min_len: 2)
     pub name: str
 }
 
@@ -295,7 +295,7 @@ test "a bundle can include third-party annotations" {
 @derive(shape.Schema, shape_fixture_password.Password)
 @shape.Schema(check: Renamed.differ, message: "Choose a new password")
 pub struct Renamed {
-    @shape.Schema(rename: "new/password", check: not_common, message: "This password is too common")
+    @shape.field(name: "new/password", check: not_common, message: "This password is too common")
     @shape_fixture_password.Password(min_len: 4)
     pub fresh: shape_fixture_password.PasswordStr
     // The default breaks the rule on purpose.

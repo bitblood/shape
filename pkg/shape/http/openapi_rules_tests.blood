@@ -5,21 +5,21 @@ namespace qa_openapi
 
 @derive(http.ParamValue, shape.Schema)
 @shape.Schema(transparent)
-pub struct Name { @shape.Str(min_len: 2, max_len: 3) pub value: str }
+pub struct Name { @shape.str(min_len: 2, max_len: 3) pub value: str }
 
 @derive(shape.Schema)
 @shape.Schema(deny_unknown_fields)
 pub struct Folder {
     pub name: Name
-    @shape.Number(gt: 0, max: 9) pub size: u8
-    @shape.List(max_items: 1) pub kids: Vec<Folder> = []
+    @shape.number(gt: 0, max: 9) pub size: u8
+    @shape.list(max_items: 1) pub kids: Vec<Folder> = []
     // Names that look like keywords are still names.
-    @shape.Schema(rename: "$$ref") pub link: Option<shape.Email>
-    @shape.Schema(rename: "a/b~") pub odd: Map<str, Name>
+    @shape.field(name: "$$ref") pub link: Option<shape.Email>
+    @shape.field(name: "a/b~") pub odd: Map<str, Name>
 }
 
 @derive(http.Query, shape.Schema)
-pub struct Page { @shape.Number(max: 50) pub limit: u8 = 20, pub name: Option<Name>, pub tag: Vec<Name> }
+pub struct Page { @shape.number(max: 50) pub limit: u8 = 20, pub name: Option<Name>, pub tag: Vec<Name> }
 
 @derive(shape.http.Api)
 pub service Inner {

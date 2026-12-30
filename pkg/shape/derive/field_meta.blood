@@ -1,0 +1,554 @@
+namespace shape
+
+// --- Field & Variant metadata derivers (`@shape.field`, `@shape.variant`) ---
+
+priv const FIELD_FLAG_OMIT_EMPTY: u8 = 1
+priv const FIELD_FLAG_DEFAULT: u8 = 2
+priv const FIELD_FLAG_HAS_CHECK: u8 = 4
+priv const FIELD_FLAG_HAS_TRANSFORM: u8 = 8
+priv const FIELD_FLAG_HISTORICAL_EMPTY: u8 = 16
+priv const MAX_U32_I64: i64 = 4_294_967_295
+
+priv fn parse_examples_text(attrs: Vec<std.meta.AttrArg>, loc: str) -> str fails { std.meta.Refused } {
+    match attr_str(attrs, "examples", loc)? {
+        .Some(text) => match parse_examples(text) {
+            .Some(_) => text,
+            .None => fail std.meta.Refused {
+                field: loc.clone(),
+                reason: "`examples` needs a JSON list with at least one value, such as `[1, 2]`",
+            },
+        },
+        .None => "",
+    }
+}
+
+/// Internal constructor called by generated `shape.field.field_meta`.
+pub fn shape.internal.field_meta_from_raw(
+    name: str,
+    alias: str,
+    id: i64,
+    since: i64,
+    version: i64,
+    flags: u8,
+    title: str,
+    description: str,
+    meta_flags: u8,
+    examples: str,
+) -> FieldMeta {
+    let base = shape.internal.variant_meta_from_raw(name, title, description, meta_flags, examples)
+    FieldMeta {
+        name: base.name,
+        alias: when_written(alias),
+        id: if id >= 0 { .Some(id.to_u32()) } else { .None },
+        since: if since > 0 { .Some(since.to_u32()) } else { .None },
+        version: if version > 0 { .Some(version.to_u32()) } else { .None },
+        omit_empty: (flags & FIELD_FLAG_OMIT_EMPTY) != 0,
+        has_default: (flags & FIELD_FLAG_DEFAULT) != 0,
+        historical_empty: (flags & FIELD_FLAG_HISTORICAL_EMPTY) != 0,
+        title: base.title,
+        description: base.description,
+        deprecated: base.deprecated,
+        read_only: base.read_only,
+        write_only: base.write_only,
+        examples: base.examples,
+        has_check: (flags & FIELD_FLAG_HAS_CHECK) != 0,
+        has_transform: (flags & FIELD_FLAG_HAS_TRANSFORM) != 0,
+    }
+}
+
+/// Internal constructor called by generated `shape.variant.variant_meta`.
+pub fn shape.internal.variant_meta_from_raw(
+    name: str,
+    title: str,
+    description: str,
+    meta_flags: u8,
+    examples: str,
+) -> VariantMeta {
+    VariantMeta {
+        name: when_written(name),
+        title: when_written(title),
+        description: when_written(description),
+        deprecated: (meta_flags & 1) != 0,
+        read_only: (meta_flags & 2) != 0,
+        write_only: (meta_flags & 4) != 0,
+        examples: examples.clone(),
+    }
+}
+
+priv struct ParsedFieldAttr {
+    slot: u64
+    field_name: str
+    ty: std.meta.Ty
+    needs_named_default: bool
+    name: str = ""
+    alias: str = ""
+    id: i64 = -1
+    since: i64 = 0
+    version: i64 = 0
+    flags: u8 = 0
+    title: str = ""
+    description: str = ""
+    meta_flags: u8 = 0
+    examples: str = ""
+    check_fn: Option<std.meta.Def> = .None
+    check_message: Option<str> = .None
+    transform_fn: Option<std.meta.Def> = .None
+}
+
+priv fn parse_opt_u32_range(
+    attrs: Vec<std.meta.AttrArg>,
+    key: str,
+    min_val: i64,
+    loc: str,
+) -> Option<i64> fails { std.meta.Refused } {
+    let .Some(v) = attr_int(attrs, key, loc)? else { return .None }
+    if v < min_val || v > MAX_U32_I64 {
+        let msg = if min_val == 0 {
+            "`$key` must be between 0 and $MAX_U32_I64"
+        } else {
+            "`$key` must be between $min_val and $MAX_U32_I64"
+        }
+        fail std.meta.Refused { field: loc.clone(), reason: msg }
+    }
+    .Some(v)
+}
+
+priv fn parse_nonempty_opt_str(attrs: Vec<std.meta.AttrArg>, key: str, loc: str) -> Option<str> fails { std.meta.Refused } {
+    let .Some(v) = attr_str(attrs, key, loc)? else { return .None }
+    if v.len() == 0 {
+        fail std.meta.Refused { field: loc.clone(), reason: "`$key` must be nonempty" }
+    }
+    .Some(v)
+}
+
+priv fn parse_one_field_attr(
+    s: std.meta.Schema,
+    f: std.meta.Field,
+    slot: u64,
+    allow_patch: bool,
+    mut seen_ids: Vec<i64>,
+) -> Option<ParsedFieldAttr> fails { std.meta.Refused } {
+    if f.attrs.len() == 0 { return .None }
+    let loc = f.name
+    refuse_borrowed_field(s, f)?
+
+    let (carrier, unwrapped_ty) = unwrap_field_carrier(s, f.ty, allow_patch, loc)?
+    let is_fixed_array = s.types[unwrapped_ty.id] is .Array { .. }
+    let target_kind: TargetKind = if is_fixed_array {
+        .Bool
+    } else {
+        let (tk, _ord) = classify_unwrapped_ty(s, unwrapped_ty, loc)?
+        tk
+    }
+
+    let name_opt = parse_nonempty_opt_str(f.attrs, "name", loc)?
+    let alias_opt = parse_nonempty_opt_str(f.attrs, "alias", loc)?
+    if name_opt is .Some(n) {
+        if alias_opt is .Some(a) && a == n {
+            fail std.meta.Refused { field: loc.clone(), reason: "`alias` cannot equal `name`" }
+        }
+    }
+
+    let id_opt = parse_opt_u32_range(f.attrs, "id", 0, loc)?
+    if id_opt is .Some(raw_id) {
+        for prev in seen_ids {
+            if prev == raw_id {
+                fail std.meta.Refused { field: loc.clone(), reason: "duplicate field id `$raw_id`" }
+            }
+        }
+        seen_ids.push(raw_id)
+    }
+    let since_opt = parse_opt_u32_range(f.attrs, "since", 1, loc)?
+    let version_opt = parse_opt_u32_range(f.attrs, "version", 1, loc)?
+
+    let omit_empty = attr_bool(f.attrs, "omit_empty", loc)? ?? false
+    let has_default = attr_bool(f.attrs, "default", loc)? ?? false
+    let historical_empty = attr_bool(f.attrs, "historical_empty", loc)? ?? false
+    if historical_empty {
+        let empty_ok = carrier == .Plain && (target_kind == .Str || target_kind == .Vec || target_kind == .Map)
+        if !empty_ok {
+            fail std.meta.Refused {
+                field: loc.clone(),
+                reason: "`historical_empty` is only supported on plain `str`, `Vec`, or `Map` fields",
+            }
+        }
+    }
+    let has_init = !(f.default is .Required)
+    if is_fixed_array && has_default {
+        fail std.meta.Refused {
+            field: loc.clone(),
+            reason: "`default` is not supported on fixed array fields",
+        }
+    }
+    refuse_default_conflicts(loc, carrier, target_kind, has_default, has_init, omit_empty)?
+
+    let title = attr_str(f.attrs, "title", loc)? ?? ""
+    let description = parse_nonempty_opt_str(f.attrs, "description", loc)? ?? ""
+    let deprecated = attr_bool(f.attrs, "deprecated", loc)? ?? false
+    let read_only = attr_bool(f.attrs, "read_only", loc)? ?? false
+    let write_only = attr_bool(f.attrs, "write_only", loc)? ?? false
+    if read_only && write_only {
+        fail std.meta.Refused { field: loc.clone(), reason: "cannot combine `read_only` and `write_only`" }
+    }
+    let examples = parse_examples_text(f.attrs, loc)?
+
+    let (check_fn, check_message) = parse_check_and_msg(f.attrs, loc)?
+    let transform_fn = attr_fn(f.attrs, "transform", loc)?
+    if !allow_patch && transform_fn.is_some() {
+        fail std.meta.Refused {
+            field: loc.clone(),
+            reason: "`transform` is not supported on enum variant fields; wrap the payload in a struct or put `transform` on the enum",
+        }
+    }
+
+    let flags: u8 = (if omit_empty { FIELD_FLAG_OMIT_EMPTY } else { 0 })
+        | (if has_default { FIELD_FLAG_DEFAULT } else { 0 })
+        | (if check_fn.is_some() { FIELD_FLAG_HAS_CHECK } else { 0 })
+        | (if transform_fn.is_some() { FIELD_FLAG_HAS_TRANSFORM } else { 0 })
+        | (if historical_empty { FIELD_FLAG_HISTORICAL_EMPTY } else { 0 })
+    let meta_flags: u8 = (if deprecated { 1 } else { 0 })
+        | (if read_only { 2 } else { 0 })
+        | (if write_only { 4 } else { 0 })
+    let needs_named_default = has_default && carrier == .Plain && match target_kind {
+        .Named | .BuiltinFormat { .. } | .Custom => true,
+        _ => false,
+    }
+
+    .Some(ParsedFieldAttr {
+        slot,
+        field_name: f.name.clone(),
+        ty: f.ty,
+        needs_named_default,
+        name: name_opt ?? "",
+        alias: alias_opt ?? "",
+        id: id_opt ?? -1,
+        since: since_opt ?? 0,
+        version: version_opt ?? 0,
+        flags,
+        title,
+        description,
+        meta_flags,
+        examples,
+        check_fn,
+        check_message,
+        transform_fn,
+    })
+}
+
+priv fn parse_field_attr_groups(s: std.meta.Schema) -> Vec<Vec<Option<ParsedFieldAttr>>> fails { std.meta.Refused } {
+    if std.meta.def_attrs(s, s.target).len() > 0 {
+        fail std.meta.Refused { field: "", reason: "@shape.field goes on fields, not on the type header" }
+    }
+    match s.defs[s.target.id].shape {
+        .Struct { fields, .. } => {
+            let group: Vec<Option<ParsedFieldAttr>> = []
+            let seen_ids: Vec<i64> = []
+            for i in 0..fields.len() {
+                group.push(parse_one_field_attr(s, fields[i], i, true, mut seen_ids)?)
+            }
+            [group]
+        }
+        .Enum { variants, .. } => {
+            let groups: Vec<Vec<Option<ParsedFieldAttr>>> = []
+            let next_slot: u64 = 0
+            for v in variants {
+                if v.attrs.len() > 0 {
+                    fail std.meta.Refused {
+                        field: v.name.clone(),
+                        reason: "@shape.field goes on fields, not on enum variants; use @shape.variant instead",
+                    }
+                }
+                let group: Vec<Option<ParsedFieldAttr>> = []
+                let seen_ids: Vec<i64> = []
+                for i in 0..v.fields.len() {
+                    group.push(parse_one_field_attr(s, v.fields[i], next_slot + i, false, mut seen_ids)?)
+                }
+                next_slot += v.fields.len()
+                groups.push(group)
+            }
+            groups
+        }
+        _ => fail std.meta.Refused { field: "", reason: "derive target must be a concrete struct or enum" },
+    }
+}
+
+priv fn mk_field_meta_call(mut b: std.meta.Builder, make_fn: std.meta.Def, a: ParsedFieldAttr) -> std.meta.Expr {
+    std.meta.fn_call(mut b, make_fn, [
+        std.meta.read_arg(std.meta.str_lit(mut b, a.name)),
+        std.meta.read_arg(std.meta.str_lit(mut b, a.alias)),
+        std.meta.read_arg(mk_i64_lit(mut b, a.id)),
+        std.meta.read_arg(mk_i64_lit(mut b, a.since)),
+        std.meta.read_arg(mk_i64_lit(mut b, a.version)),
+        std.meta.read_arg(std.meta.push_expr(mut b, .Uint { value: a.flags.to_u64() })),
+        std.meta.read_arg(std.meta.str_lit(mut b, a.title)),
+        std.meta.read_arg(std.meta.str_lit(mut b, a.description)),
+        std.meta.read_arg(std.meta.push_expr(mut b, .Uint { value: a.meta_flags.to_u64() })),
+        std.meta.read_arg(std.meta.str_lit(mut b, a.examples)),
+    ])
+}
+
+priv fn mk_empty_field_meta_call(mut b: std.meta.Builder, make_fn: std.meta.Def) -> std.meta.Expr {
+    let empty_s = std.meta.str_lit(mut b, "")
+    let zero_u = std.meta.push_expr(mut b, .Uint { value: 0 })
+    std.meta.fn_call(mut b, make_fn, [
+        std.meta.read_arg(empty_s),
+        std.meta.read_arg(empty_s),
+        std.meta.read_arg(mk_i64_lit(mut b, -1)),
+        std.meta.read_arg(mk_i64_lit(mut b, 0)),
+        std.meta.read_arg(mk_i64_lit(mut b, 0)),
+        std.meta.read_arg(zero_u),
+        std.meta.read_arg(empty_s),
+        std.meta.read_arg(empty_s),
+        std.meta.read_arg(zero_u),
+        std.meta.read_arg(empty_s),
+    ])
+}
+
+priv fn mk_field_check_expr(
+    mut b: std.meta.Builder,
+    record_fn: std.meta.Def,
+    issue_code_enum: std.meta.Def,
+    check_fn: std.meta.Def,
+    arg_expr: std.meta.Expr,
+    ctx_expr: std.meta.Expr,
+    custom_msg: Option<str>,
+) -> std.meta.Expr {
+    let call_ok = std.meta.fn_call(mut b, check_fn, [std.meta.read_arg(arg_expr)])
+    let not_ok = std.meta.push_expr(mut b, .Unary { op: .Not, operand: call_ok })
+    let code_e = std.meta.enum_unit(mut b, issue_code_enum, "Custom")
+    let msg_e = std.meta.str_lit(mut b, custom_msg ?? "This value failed a custom check")
+    let rec = std.meta.fn_call(mut b, record_fn, [
+        std.meta.inout_arg(ctx_expr),
+        std.meta.read_arg(code_e),
+        std.meta.read_arg(msg_e),
+    ])
+    std.meta.if_expr(mut b, not_ok, rec, std.meta.unit(mut b))
+}
+
+priv fn mk_field_check_slot_body(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    groups: Vec<Vec<Option<ParsedFieldAttr>>>,
+    record_fn: std.meta.Def,
+    issue_code_enum: std.meta.Def,
+) -> std.meta.Expr {
+    let model = std.meta.param(mut b, 0)
+    let slot = std.meta.param(mut b, 1)
+    let ctx = std.meta.param(mut b, 2)
+    let nothing = std.meta.unit(mut b)
+    let .Enum { variants, .. } = s.defs[s.target.id].shape else {
+        let cases: Vec<(u64, std.meta.Expr)> = []
+        for item in groups[0] {
+            let .Some(a) = item else { continue }
+            let .Some(cf) = a.check_fn else { continue }
+            let fexpr = std.meta.field_expr(mut b, model, a.field_name)
+            cases.push((a.slot, mk_field_check_expr(mut b, record_fn, issue_code_enum, cf, fexpr, ctx, a.check_message)))
+        }
+        return mk_slot_match(mut b, slot, cases, nothing)
+    }
+    let arms: Vec<std.meta.MatchArm> = []
+    for vi in 0..variants.len() {
+        let cases: Vec<(u64, std.meta.Expr)> = []
+        let pats: Vec<std.meta.PatField> = []
+        for i in 0..groups[vi].len() {
+            let pat = std.meta.wild_pat(mut b)
+            if groups[vi][i] is .Some(a) {
+                if a.check_fn is .Some(cf) {
+                    let bind = std.meta.numbered("_fchk_", a.slot)
+                    pat = std.meta.bind_pat(mut b, bind)
+                    let fexpr = std.meta.local(mut b, bind)
+                    cases.push((a.slot, mk_field_check_expr(mut b, record_fn, issue_code_enum, cf, fexpr, ctx, a.check_message)))
+                }
+            }
+            pats.push(std.meta.PatField { name: variants[vi].fields[i].name.clone(), pat })
+        }
+        if cases.len() > 0 {
+            let pat = std.meta.push_pat(mut b, .Variant { ty: s.target, variant: variants[vi].name.clone(), fields: pats })
+            arms.push(std.meta.arm(mut b, pat, mk_slot_match(mut b, slot, cases, nothing)))
+        }
+    }
+    if arms.len() == 0 { return nothing }
+    if arms.len() < variants.len() {
+        arms.push(std.meta.arm(mut b, std.meta.wild_pat(mut b), nothing))
+    }
+    std.meta.match_expr(mut b, model, arms)
+}
+
+priv fn build_field_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let groups = parse_field_attr_groups(s)?
+    let b = std.meta.builder(s)
+    let make_meta = s.uses[0]
+    let record_fn = s.uses[1]
+    let issue_code_enum = s.uses[2]
+    let default_trait = s.uses[3]
+    let json_encode_fn = s.uses[4]
+
+    let meta_cases: Vec<(u64, std.meta.Expr)> = []
+    let name_cases: Vec<(u64, std.meta.Expr)> = []
+    let alias_cases: Vec<(u64, std.meta.Expr)> = []
+    let flag_cases: Vec<(u64, std.meta.Expr)> = []
+    let def_json_cases: Vec<(u64, std.meta.Expr)> = []
+    let transform_cases: Vec<(u64, std.meta.Expr)> = []
+    let transform_stmts: Vec<std.meta.Expr> = []
+
+    let t_model = std.meta.param(mut b, 0)
+    let t_slot = std.meta.param(mut b, 1)
+    let has_json_overrides = false
+    let has_field_checks = false
+
+    for group in groups {
+        for item in group {
+            let .Some(a) = item else { continue }
+            meta_cases.push((a.slot, mk_field_meta_call(mut b, make_meta, a)))
+            if a.name.len() > 0 {
+                name_cases.push((a.slot, std.meta.str_lit(mut b, a.name)))
+                has_json_overrides = true
+            }
+            if a.alias.len() > 0 {
+                alias_cases.push((a.slot, std.meta.str_lit(mut b, a.alias)))
+                has_json_overrides = true
+            }
+            if a.flags != 0 {
+                flag_cases.push((a.slot, std.meta.push_expr(mut b, .Uint { value: a.flags.to_u64() })))
+                if (a.flags & (FIELD_FLAG_OMIT_EMPTY | FIELD_FLAG_DEFAULT)) != 0 {
+                    has_json_overrides = true
+                }
+            }
+            if a.check_fn.is_some() { has_field_checks = true }
+            if a.needs_named_default {
+                let def_val = std.meta.trait_call_typed(mut b, default_trait, "default", [a.ty], [])
+                let enc = std.meta.push_expr(mut b, .Call {
+                    callee: json_encode_fn,
+                    type_args: [a.ty],
+                    has_member: false,
+                    member: "",
+                    args: [std.meta.read_arg(def_val)],
+                })
+                def_json_cases.push((a.slot, enc))
+            }
+            if a.transform_fn is .Some(tf) {
+                let fexpr = std.meta.field_expr(mut b, t_model, a.field_name)
+                let call = std.meta.fn_call(mut b, tf, [std.meta.inout_arg(fexpr)])
+                transform_cases.push((a.slot, call))
+                transform_stmts.push(call)
+            }
+        }
+    }
+
+    let p0 = std.meta.param(mut b, 0)
+    let empty_str = std.meta.str_lit(mut b, "")
+    let zero_u8 = std.meta.push_expr(mut b, .Uint { value: 0 })
+    let fns: Vec<std.meta.ImplFn> = [
+        std.meta.ImplFn { name: "field_meta", overflow: .Default, body: mk_slot_match(mut b, p0, meta_cases, mk_empty_field_meta_call(mut b, make_meta)) },
+        std.meta.ImplFn { name: "name_override", overflow: .Default, body: mk_slot_match(mut b, p0, name_cases, empty_str) },
+        std.meta.ImplFn { name: "alias_name", overflow: .Default, body: mk_slot_match(mut b, p0, alias_cases, empty_str) },
+        std.meta.ImplFn { name: "field_flags", overflow: .Default, body: mk_slot_match(mut b, p0, flag_cases, zero_u8) },
+        std.meta.ImplFn { name: "default_json", overflow: .Default, body: mk_slot_match(mut b, p0, def_json_cases, empty_str) },
+        std.meta.ImplFn { name: "has_json_overrides", overflow: .Default, body: std.meta.bool_lit(mut b, has_json_overrides) },
+        std.meta.ImplFn { name: "has_field_checks", overflow: .Default, body: std.meta.bool_lit(mut b, has_field_checks) },
+        std.meta.ImplFn { name: "check_slot", overflow: .Default, body: mk_field_check_slot_body(s, mut b, groups, record_fn, issue_code_enum) },
+        std.meta.ImplFn { name: "transform_slot", overflow: .Default, body: mk_slot_match(mut b, t_slot, transform_cases, std.meta.unit(mut b)) },
+        std.meta.ImplFn { name: "check", overflow: .Default, body: std.meta.bool_lit(mut b, true) },
+        std.meta.ImplFn {
+            name: "transform",
+            overflow: .Default,
+            body: if transform_stmts.len() == 0 { std.meta.unit(mut b) } else { std.meta.block_stmts(mut b, transform_stmts) },
+        },
+    ]
+    std.meta.emit(b, fns)
+}
+
+/// Generator behind `@shape.field(...)`.
+@budget(max_steps: 2_000_000)
+priv fn derive_field(s: std.meta.Schema) -> std.meta.DerivePlan {
+    build_field_plan(s) catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}
+
+// --- Deriver for @shape.variant ---
+
+priv fn build_variant_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    if std.meta.def_attrs(s, s.target).len() > 0 {
+        fail std.meta.Refused { field: "", reason: "@shape.variant goes on enum variants, not on the type header" }
+    }
+    let b = std.meta.builder(s)
+    let make_meta = s.uses[0]
+    let p0 = std.meta.param(mut b, 0)
+    let empty_s = std.meta.str_lit(mut b, "")
+    let zero_u = std.meta.push_expr(mut b, .Uint { value: 0 })
+    let empty_meta = std.meta.fn_call(mut b, make_meta, [
+        std.meta.read_arg(empty_s),
+        std.meta.read_arg(empty_s),
+        std.meta.read_arg(empty_s),
+        std.meta.read_arg(zero_u),
+        std.meta.read_arg(empty_s),
+    ])
+
+    let meta_cases: Vec<(u64, std.meta.Expr)> = []
+    let name_cases: Vec<(u64, std.meta.Expr)> = []
+
+    match s.defs[s.target.id].shape {
+        .Struct { fields, .. } => {
+            for f in fields {
+                if f.attrs.len() > 0 {
+                    fail std.meta.Refused {
+                        field: f.name.clone(),
+                        reason: "@shape.variant goes on enum variants, not on struct fields; use @shape.field instead",
+                    }
+                }
+            }
+        }
+        .Enum { variants, .. } => {
+            for vi in 0..variants.len() {
+                let v = variants[vi]
+                for f in v.fields {
+                    if f.attrs.len() > 0 {
+                        fail std.meta.Refused {
+                            field: f.name.clone(),
+                            reason: "@shape.variant goes on enum variants, not on fields; use @shape.field instead",
+                        }
+                    }
+                }
+                if v.attrs.len() == 0 { continue }
+                let loc = v.name
+                let name = parse_nonempty_opt_str(v.attrs, "name", loc)? ?? ""
+                let title = attr_str(v.attrs, "title", loc)? ?? ""
+                let description = parse_nonempty_opt_str(v.attrs, "description", loc)? ?? ""
+                let deprecated = attr_bool(v.attrs, "deprecated", loc)? ?? false
+                let read_only = attr_bool(v.attrs, "read_only", loc)? ?? false
+                let write_only = attr_bool(v.attrs, "write_only", loc)? ?? false
+                if read_only && write_only {
+                    fail std.meta.Refused { field: loc.clone(), reason: "cannot combine `read_only` and `write_only`" }
+                }
+                let examples = parse_examples_text(v.attrs, loc)?
+                let mflags: u8 = (if deprecated { 1 } else { 0 })
+                    | (if read_only { 2 } else { 0 })
+                    | (if write_only { 4 } else { 0 })
+                let call = std.meta.fn_call(mut b, make_meta, [
+                    std.meta.read_arg(std.meta.str_lit(mut b, name)),
+                    std.meta.read_arg(std.meta.str_lit(mut b, title)),
+                    std.meta.read_arg(std.meta.str_lit(mut b, description)),
+                    std.meta.read_arg(std.meta.push_expr(mut b, .Uint { value: mflags.to_u64() })),
+                    std.meta.read_arg(std.meta.str_lit(mut b, examples)),
+                ])
+                meta_cases.push((vi, call))
+                if name.len() > 0 { name_cases.push((vi, std.meta.str_lit(mut b, name))) }
+            }
+        }
+        _ => fail std.meta.Refused { field: "", reason: "derive target must be a concrete struct or enum" },
+    }
+
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "variant_meta", overflow: .Default, body: mk_slot_match(mut b, p0, meta_cases, empty_meta) },
+        std.meta.ImplFn { name: "name_override", overflow: .Default, body: mk_slot_match(mut b, p0, name_cases, empty_s) },
+    ])
+}
+
+/// Generator behind `@shape.variant(...)`.
+@budget(max_steps: 2_000_000)
+priv fn derive_variant(s: std.meta.Schema) -> std.meta.DerivePlan {
+    build_variant_plan(s) catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}

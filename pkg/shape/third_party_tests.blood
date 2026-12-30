@@ -29,7 +29,7 @@ pub struct Order {
     pub free: qa_stock.QuantityI64
     @qa_stock.Quantity(pack: .Dozen, at_most: 48, floor: -24)
     pub crates: qa_stock.QuantityI64
-    @shape.Str(min_len: 2)
+    @shape.str(min_len: 2)
     pub name: str
     @shape_fixture_password.Password(min_len: 3)
     pub code: shape_fixture_password.PasswordStr
@@ -68,11 +68,11 @@ pub struct Carriers {
     @qa_stock.Quantity(at_most: 1) pub maybe: Option<qa_stock.QuantityI64>
     @qa_stock.Quantity(at_most: 2) pub patch: std.FieldPatch<qa_stock.QuantityI64>
     @qa_stock.Quantity(at_most: 3) pub list: Vec<qa_stock.QuantityI64>
-    @shape.List(min_items: 1, max_items: 2, unique_items: true)
+    @shape.list(min_items: 1, max_items: 2, unique_items: true)
     @qa_stock.Quantity(at_most: 4)
     pub ruled: Vec<qa_stock.QuantityI64>
     @qa_stock.Quantity(at_most: 5) pub map: Map<str, qa_stock.QuantityI64>
-    @shape.List(max_items: 1)
+    @shape.list(max_items: 1)
     @qa_stock.Quantity(at_most: 6)
     pub ruled_map: std.FieldPatch<Map<str, Option<qa_stock.QuantityI64>>>
 }

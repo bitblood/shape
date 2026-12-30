@@ -1,0 +1,262 @@
+namespace shape
+
+// --- Typed historical missing-value defaults (no JSON dependency required) ---
+
+/// Typed representation of what an absent field meant in historical records.
+/// Kept separate from `DefaultValue` (the default for newly constructed objects)
+/// so a later initializer change never silently reinterprets older records.
+@derive(Eq, Show)
+pub enum HistoricalDefault {
+    /// Missing field means absent / `None`.
+    Absent,
+    /// Fixed boolean value.
+    Bool { value: bool },
+    /// Fixed signed 64-bit integer value.
+    Int { value: i64 },
+    /// Fixed unsigned 64-bit integer value.
+    Uint { value: u64 },
+    /// Fixed floating-point value.
+    Float { value: f64 },
+    /// Fixed string value.
+    Str { value: str },
+    /// Fixed empty list (`[]`).
+    EmptyList,
+    /// Fixed empty map (`{}`).
+    EmptyMap,
+    /// Computed or environment-dependent initializer; cannot be auto-converted safely.
+    Unknown,
+}
+
+/// Out-of-band historical default entry stored on `Description` so `FieldSchema`
+/// and `TypeSchema` incur zero extra memory overhead when unused.
+@derive(Eq, Show)
+pub struct HistoricalDefaultEntry {
+    pub type_id: str
+    pub variant_name: Option<str> = .None
+    pub field_name: str
+    pub value: HistoricalDefault
+}
+
+pub fn HistoricalDefault.absent() -> HistoricalDefault { .Absent }
+pub fn HistoricalDefault.bool(value: bool) -> HistoricalDefault { .Bool { value } }
+pub fn HistoricalDefault.int(value: i64) -> HistoricalDefault { .Int { value } }
+pub fn HistoricalDefault.uint(value: u64) -> HistoricalDefault { .Uint { value } }
+pub fn HistoricalDefault.float(value: f64) -> HistoricalDefault { .Float { value } }
+pub fn HistoricalDefault.str(value: str) -> HistoricalDefault { .Str { value: value.clone() } }
+pub fn HistoricalDefault.empty_list() -> HistoricalDefault { .EmptyList }
+pub fn HistoricalDefault.empty_map() -> HistoricalDefault { .EmptyMap }
+pub fn HistoricalDefault.unknown() -> HistoricalDefault { .Unknown }
+
+/// Returns `true` iff this historical missing-value rule is statically known
+/// and safe for automatic historical conversion.
+pub fn HistoricalDefault.is_known(h: HistoricalDefault) -> bool {
+    !(h is .Unknown)
+}
+
+/// Convert a known `HistoricalDefault` into a JSON value for dynamic validation.
+/// Returns `.None` for `.Absent` and `.Unknown`.
+pub fn HistoricalDefault.to_json_value(h: HistoricalDefault) -> Option<std.json.Value> {
+    match h {
+        .Absent | .Unknown => .None,
+        .Bool { value } => .Some(.Bool { value }),
+        .Int { value } => .Some(.Number { value: std.json.Number { text: std.json.encode(value) } }),
+        .Uint { value } => .Some(.Number { value: std.json.Number { text: std.json.encode(value) } }),
+        .Float { value } => {
+            if std.f64.is_finite(value) {
+                .Some(.Number { value: std.json.Number { text: std.json.encode(value) } })
+            } else {
+                .None
+            }
+        }
+        .Str { value } => .Some(.Str { value: value.clone() }),
+        .EmptyList => {
+            let empty: Vec<std.json.Value> = []
+            .Some(.List { items: empty.items })
+        }
+        .EmptyMap => .Some(std.json.object().finish()),
+    }
+}
+
+/// Derive a `HistoricalDefault` from a literal JSON default value.
+pub fn HistoricalDefault.from_json_value(val: std.json.Value) -> HistoricalDefault {
+    match val {
+        .Null => .Absent,
+        .Bool { value } => .Bool { value },
+        .Str { value } => .Str { value: value.clone() },
+        .Number { value } => {
+            let as_i64: Option<i64> = try std.num.parse_i64(value.text)
+            if as_i64 is .Some(v) {
+                return .Int { value: v }
+            }
+            let as_u64: Option<u64> = try std.num.parse_u64(value.text)
+            if as_u64 is .Some(v) {
+                return .Uint { value: v }
+            }
+            let as_f64: Option<f64> = try std.num.parse_f64(value.text)
+            if as_f64 is .Some(v) && std.f64.is_finite(v) {
+                .Float { value: v }
+            } else {
+                .Unknown
+            }
+        }
+        .List { items } => if items.len() == 0 { .EmptyList } else { .Unknown },
+        .Object { keys, .. } => if keys.len() == 0 { .EmptyMap } else { .Unknown },
+    }
+}
+
+/// Derive a `HistoricalDefault` from a field's presence, type, and literal default.
+pub fn HistoricalDefault.from_field(f: FieldSchema) -> HistoricalDefault {
+    match f.presence {
+        .Optional | .Patch => .Absent,
+        .OmitEmpty => match f.ty {
+            .Nullable { .. } => .Absent,
+            .Str => .Str { value: "" },
+            .Vec { .. } => .EmptyList,
+            .Map { .. } => .EmptyMap,
+            _ => .Unknown,
+        },
+        .Defaulted => match f.default_value {
+            .Literal { value } => HistoricalDefault.from_json_value(value),
+            .Computed | .None => .Unknown,
+        },
+        .Required => .Unknown,
+    }
+}
+
+/// Record a typed historical missing-value rule on `g` for a record or enum variant field.
+pub fn GraphBuilder.set_historical_default(
+    mut g: GraphBuilder,
+    type_id: str,
+    variant_name: Option<str>,
+    field_name: str,
+    move value: HistoricalDefault,
+) {
+    for entry in mut g.historical_defaults {
+        if entry.type_id == type_id && entry.variant_name == variant_name && entry.field_name == field_name {
+            entry.value = move value
+            return
+        }
+    }
+    g.historical_defaults.push(HistoricalDefaultEntry {
+        type_id: type_id.clone(),
+        variant_name: variant_name.clone(),
+        field_name: field_name.clone(),
+        value,
+    })
+}
+
+/// Internal helper called by derived `Describe` impls when `@shape.field(historical_empty)` is set.
+/// `kind_tag`: `1` = `str`, `2` = `Vec`, `3` = `Map`.
+pub fn shape.internal.desc_record_historical_empty(
+    mut g: GraphBuilder,
+    type_id: str,
+    variant_name: str,
+    field_name: str,
+    meta: FieldMeta,
+    kind_tag: u8,
+) {
+    if !meta.historical_empty { return }
+    let value: HistoricalDefault = match kind_tag {
+        1 => .Str { value: "" },
+        2 => .EmptyList,
+        3 => .EmptyMap,
+        _ => return,
+    }
+    let vname: Option<str> = if variant_name.len() > 0 { .Some(variant_name.clone()) } else { .None }
+    g.set_historical_default(type_id, vname, field_name, move value)
+}
+
+/// Return all explicitly recorded historical default entries on `d`.
+pub fn Description.historical_defaults(d: Description) -> [HistoricalDefaultEntry] {
+    d.historical_defaults
+}
+
+// Two independently built descriptions can have equal TypeSchemas but
+// disagree on what an absent value meant. Neither order may silently win.
+priv fn merge_historical_default(mut g: GraphBuilder, move next: HistoricalDefaultEntry) fails { Error } {
+    for entry in g.historical_defaults {
+        if entry.type_id == next.type_id && entry.variant_name == next.variant_name && entry.field_name == next.field_name {
+            if entry.value != next.value {
+                fail unsound("Conflicting historical defaults for `${next.type_id}.${next.field_name}`")
+            }
+            return
+        }
+    }
+    g.historical_defaults.push(move next)
+}
+
+/// Look up an explicitly declared historical default for a record field.
+pub fn Description.historical_default(d: Description, type_id: str, field_name: str) -> Option<HistoricalDefault> {
+    d.variant_historical_default(type_id, .None, field_name)
+}
+
+/// Look up an explicitly declared historical default for a record or enum variant field.
+pub fn Description.variant_historical_default(
+    d: Description,
+    type_id: str,
+    variant_name: Option<str>,
+    field_name: str,
+) -> Option<HistoricalDefault> {
+    for entry in d.historical_defaults {
+        if entry.type_id == type_id && entry.variant_name == variant_name && entry.field_name == field_name {
+            return .Some(entry.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_field_schema(d: Description, type_id: str, variant_name: Option<str>, field_name: str) -> Option<FieldSchema> {
+    let .Some(ts) = d.find_def(type_id) else { return .None }
+    match ts.kind {
+        .Record { fields, .. } => {
+            if variant_name.is_some() { return .None }
+            for f in fields {
+                if f.name == field_name { return .Some(f.clone()) }
+            }
+            .None
+        }
+        .Enum { variants, .. } => {
+            let .Some(vname) = variant_name else { return .None }
+            for v in variants {
+                if v.name == vname || v.wire_name == vname {
+                    for f in v.fields {
+                        if f.name == field_name { return .Some(f.clone()) }
+                    }
+                }
+            }
+            .None
+        }
+        .Value { .. } => .None,
+    }
+}
+
+/// Resolve the effective historical missing-value rule for a record field.
+/// Explicit `historical_default` entries take precedence over the field's new-object default.
+pub fn Description.effective_historical_default(d: Description, type_id: str, field_name: str) -> HistoricalDefault {
+    if d.historical_default(type_id, field_name) is .Some(explicit) {
+        return explicit
+    }
+    match find_field_schema(d, type_id, .None, field_name) {
+        .Some(f) => HistoricalDefault.from_field(f),
+        .None => .Unknown,
+    }
+}
+
+/// Resolve the effective historical missing-value rule for a record field, failing if it is
+/// `.Unknown` (e.g. a computed initializer without a pinned historical value) so automatic
+/// historical conversion is safely rejected.
+pub fn Description.require_historical_default(
+    d: Description,
+    type_id: str,
+    field_name: str,
+) -> HistoricalDefault fails { Error } {
+    let resolved = d.effective_historical_default(type_id, field_name)
+    if !resolved.is_known() {
+        fail Error.single(
+            "/$field_name",
+            .UnsupportedProfile,
+            "Field `$field_name` of `$type_id` has an unknown historical default; declare an explicit historical default or migration before converting older records",
+        )
+    }
+    resolved
+}
