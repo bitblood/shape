@@ -1,0 +1,367 @@
+namespace shape_compat_diff_tests
+
+// =========================================================================
+// E2 & E6: Compatibility diff & policy engine tests
+// =========================================================================
+
+priv fn has_code(findings: [shape.compat.Finding], code: shape.compat.FindingCode) -> bool {
+    for f in findings {
+        if f.code == code { return true }
+    }
+    false
+}
+
+priv fn has_code_at(findings: [shape.compat.Finding], code: shape.compat.FindingCode, path: str) -> bool {
+    for f in findings {
+        if f.code == code && f.path == path { return true }
+    }
+    false
+}
+
+test "E2: doc edit and deprecated flag keep wire_fingerprint unchanged and pass all policies" {
+    let v1 = shape.Model.record("accounts.user")
+        .version(1)
+        .description("User v1")
+        .field(shape.Field.str("name").id(1).min_len(2).description("Name v1"))
+        .build()?
+    let v1_doc = shape.Model.record("accounts.user")
+        .version(1)
+        .description("User v1 updated docs")
+        .field(shape.Field.str("name").id(1).min_len(2).description("Name v1 revised"))
+        .build()?
+    let v1_dep = shape.Model.record("accounts.user")
+        .version(1)
+        .description("User v1")
+        .field(shape.Field.str("name").id(1).min_len(2).description("Name v1").deprecated())
+        .build()?
+
+    let rep_doc = shape.compat.check_with(v1, v1_doc, .Strict, .None)
+    assert rep_doc.source_fingerprint == rep_doc.target_fingerprint
+    assert rep_doc.passed
+    assert rep_doc.backward
+    assert rep_doc.forward
+    assert rep_doc.rewrite_safe
+    assert has_code(rep_doc.findings.view_of(), .DocChanged)
+    assert !has_code(rep_doc.findings.view_of(), .DeprecatedChanged)
+
+    let rep_dep = shape.compat.check_with(v1, v1_dep, .Full, .None)
+    assert rep_dep.source_fingerprint == rep_dep.target_fingerprint
+    assert rep_dep.passed
+    assert rep_dep.backward
+    assert rep_dep.forward
+    assert rep_dep.rewrite_safe
+    assert has_code_at(rep_dep.findings.view_of(), .DeprecatedChanged, "/name")
+}
+
+test "E2: adding trim before min_len reports NormalizationChanged even when constraints match" {
+    let base_desc = shape.Model.record("accounts.user")
+        .version(1)
+        .field(shape.Field.str("name").id(1).min_len(2))
+        .build()?
+    let base = shape.compat.Snapshot.from_description(base_desc)
+    let cand = shape.compat.Snapshot.from_description(base_desc)
+        .with_field_normalizations("name", [.Trim])
+
+    let rep = shape.compat.check_snapshots(base, cand, .Backward, .None)
+    assert !rep.passed
+    assert !rep.backward
+    assert !rep.forward
+    assert has_code_at(rep.findings.view_of(), .NormalizationChanged, "/name")
+}
+
+test "E2: tightening min 18 -> 21 reports RuleTightened and fails Backward" {
+    let v1 = shape.Model.record("accounts.user")
+        .version(1)
+        .field(shape.Field.str("name").min_len(2))
+        .field(shape.Field.u8("age").min(18))
+        .build()?
+    let v2 = shape.Model.record("accounts.user")
+        .version(2)
+        .field(shape.Field.str("name").min_len(2))
+        .field(shape.Field.u8("age").min(21))
+        .build()?
+
+    let rep_bwd = shape.compat.check_with(v1, v2, .Backward, .None)
+    assert !rep_bwd.passed
+    assert !rep_bwd.backward
+    assert rep_bwd.forward
+    assert has_code_at(rep_bwd.findings.view_of(), .RuleTightened, "/age")
+
+    // Relaxing 21 -> 18 is Backward-compatible, Forward-incompatible.
+    let rep_relax = shape.compat.check_with(v2, v1, .Backward, .None)
+    assert rep_relax.passed
+    assert rep_relax.backward
+    assert !rep_relax.forward
+    assert has_code_at(rep_relax.findings.view_of(), .RuleRelaxed, "/age")
+}
+
+test "E2: adding roles with default_empty vs without default and rewrite safety" {
+    let v1 = shape.Model.record("accounts.user")
+        .version(1)
+        .field(shape.Field.str("name").min_len(2))
+        .build()?
+    let v2_with_default = shape.Model.record("accounts.user")
+        .version(2)
+        .field(shape.Field.str("name").min_len(2))
+        .field(shape.Field.list("roles", .Str).default_empty())
+        .build()?
+    let v2_no_default = shape.Model.record("accounts.user")
+        .version(2)
+        .field(shape.Field.str("name").min_len(2))
+        .field(shape.Field.list("roles", .Str))
+        .build()?
+
+    let rep_ok = shape.compat.check_with(v1, v2_with_default, .Backward, .None)
+    assert rep_ok.passed
+    assert rep_ok.backward
+    // Reading does NOT grant rewrite permission: old writer would drop `roles`.
+    assert !rep_ok.rewrite_safe
+    assert has_code_at(rep_ok.findings.view_of(), .FieldAdded, "/roles")
+    assert has_code_at(rep_ok.findings.view_of(), .RewriteWouldLoseData, "/roles")
+
+    let rep_rw = shape.compat.check_with(v1, v2_with_default, .RewriteSafe, .None)
+    assert !rep_rw.passed
+
+    let rep_bad = shape.compat.check_with(v1, v2_no_default, .Backward, .None)
+    assert !rep_bad.passed
+    assert !rep_bad.backward
+    assert has_code_at(rep_bad.findings.view_of(), .FieldAddedWithoutDefault, "/roles")
+}
+
+test "E2: V3 reusing a retired ID is caught by Transitive policy; missing history returns Unknown and fails" {
+    let v1 = shape.Model.record("accounts.user")
+        .version(1)
+        .field(shape.Field.str("name").id(1))
+        .field(shape.Field.str("legacy").id(5).optional())
+        .build()?
+    let v2 = shape.Model.record("accounts.user")
+        .version(2)
+        .field(shape.Field.str("name").id(1))
+        .build()?
+    let v3 = shape.Model.record("accounts.user")
+        .version(3)
+        .field(shape.Field.str("name").id(1))
+        .field(shape.Field.str("reused").id(5).default_str(""))
+        .build()?
+
+    // Adjacent V2 -> V3 alone cannot see that ID 5 belonged to `legacy` in V1.
+    let adj = shape.compat.check_with(v2, v3, .Backward, .None)
+    assert adj.passed
+
+    // Transitive without history -> MissingHistory (Unknown) -> cannot pass!
+    let no_hist = shape.compat.check_with(v2, v3, .Transitive, .None)
+    assert !no_hist.passed
+    assert !no_hist.backward
+    assert has_code(no_hist.findings.view_of(), .MissingHistory)
+
+    // Transitive WITH history catches RetiredIdReused!
+    let hist = shape.compat.History.new()
+    hist.register_description(v1)?
+    hist.register_description(v2)?
+    let trans = shape.compat.check_with(v2, v3, .Transitive, .Some(hist))
+    assert !trans.passed
+    assert !trans.backward
+    assert has_code_at(trans.findings.view_of(), .RetiredIdReused, "/reused")
+}
+
+test "E2: custom transform, order-sensitive layout, default change, and packing change" {
+    let base_desc = shape.Model.record("billing.entry")
+        .version(1)
+        .field(shape.Field.str("code").id(1).default_str("A"))
+        .field(shape.Field.u32("amount").id(2))
+        .build()?
+    let base = shape.compat.Snapshot.from_description(base_desc)
+
+    // Opaque custom transform -> UnknownTransform (Unknown status -> cannot pass!)
+    let with_xf = shape.compat.Snapshot.from_description(base_desc)
+        .with_field_custom_transform("code", 1)
+    let rep_xf = shape.compat.check_snapshots(base, with_xf, .Backward, .None)
+    assert !rep_xf.passed
+    assert !rep_xf.backward
+    assert has_code_at(rep_xf.findings.view_of(), .UnknownTransform, "/code")
+
+    // Default value changed -> DefaultChanged
+    let changed_def = shape.Model.record("billing.entry")
+        .version(2)
+        .field(shape.Field.str("code").id(1).default_str("B"))
+        .field(shape.Field.u32("amount").id(2))
+        .build()?
+    let rep_def = shape.compat.check_with(base_desc, changed_def, .Backward, .None)
+    assert !rep_def.passed
+    assert has_code_at(rep_def.findings.view_of(), .DefaultChanged, "/code")
+
+    // Order-sensitive layout with reordered fields -> OrderChanged
+    let reordered_desc = shape.Model.record("billing.entry")
+        .version(2)
+        .field(shape.Field.u32("amount").id(2))
+        .field(shape.Field.str("code").id(1).default_str("A"))
+        .build()?
+    let base_pos = shape.compat.Snapshot.from_description(base_desc)
+        .with_codec("binary", "positional")
+        .with_order_sensitive(true)
+    let cand_pos = shape.compat.Snapshot.from_description(reordered_desc)
+        .with_codec("binary", "positional")
+        .with_order_sensitive(true)
+    let rep_ord = shape.compat.check_snapshots(base_pos, cand_pos, .Backward, .None)
+    assert !rep_ord.passed
+    assert has_code(rep_ord.findings.view_of(), .OrderChanged)
+
+    // Packing change -> Conditional UnsupportedFeature -> Forward fails, Backward passes
+    let base_pack = shape.compat.Snapshot.from_description(base_desc).with_packing("plain")
+    let cand_pack = shape.compat.Snapshot.from_description(base_desc).with_packing("delta_v2")
+    let rep_pack = shape.compat.check_snapshots(base_pack, cand_pack, .Forward, .None)
+    assert !rep_pack.passed
+    assert !rep_pack.forward
+    assert has_code(rep_pack.findings.view_of(), .UnsupportedFeature)
+}
+
+// =========================================================================
+// E6: Two email schemas (struct + runtime models)
+// =========================================================================
+
+@derive(shape.Schema, Eq)
+@shape.Schema(name: "directory.user", version: 1)
+pub struct DirUserV1 {
+    @shape.field(id: 2)
+    pub email: shape.Email
+}
+
+@derive(shape.Schema, Eq)
+@shape.Schema(name: "directory.user", version: 2)
+pub struct DirUserV2 {
+    @shape.field(id: 2, name: "primaryEmail", alias: "email")
+    pub primary_email: shape.Email
+}
+
+test "E6: directory.user V1 (email id:2) vs V2 (primaryEmail alias:email id:2) as structs and runtime models" {
+    // 1. Struct-level compat check: backward JSON read passes via alias, forward fails (emits primaryEmail).
+    let rep_struct = shape.compat.check<DirUserV1, DirUserV2>()?
+    assert rep_struct.backward
+    assert !rep_struct.forward
+    assert has_code_at(rep_struct.findings.view_of(), .KeyRenamed, "/primaryEmail")
+
+    // 2. Runtime models produce identical diff & report.
+    let m1 = shape.Model.record("directory.user")
+        .version(1)
+        .field(shape.Field.email("email").id(2))
+        .build()?
+    let m2 = shape.Model.record("directory.user")
+        .version(2)
+        .field(shape.Field.email("primary_email").id(2).name("primaryEmail").alias("email"))
+        .build()?
+    let rep_model = shape.compat.check_with(m1, m2, .Backward, .None)
+    assert rep_model.backward
+    assert !rep_model.forward
+    assert rep_model.findings == rep_struct.findings
+
+    // 3. JSON runtime behavior: V2 accepts both `email` and `primaryEmail`, rejects both together, emits `primaryEmail`.
+    let from_old = shape.parse<DirUserV2>(r#"{"email":"ada@example.com"}"#)?
+    let from_new = shape.parse<DirUserV2>(r#"{"primaryEmail":"ada@example.com"}"#)?
+    assert from_old == from_new
+    assert std.json.encode(from_old) == r#"{"primaryEmail":"ada@example.com"}"#
+
+    let dup_both = try shape.parse<DirUserV2>(r#"{"email":"a@b.com","primaryEmail":"a@b.com"}"#)
+    assert dup_both.is_err()
+
+    // V1 reader requires `email`, so V2 output fails V1 JSON parse.
+    let v1_from_v2 = try shape.parse<DirUserV1>(std.json.encode(from_old))
+    assert v1_from_v2.is_err()
+
+    // 4. Conflicting definitions claiming the same model and version -> ConflictingDefinition!
+    let conflict_v1 = shape.Model.record("directory.user")
+        .version(1)
+        .field(shape.Field.str("email").id(2))
+        .build()?
+    let rep_conflict = shape.compat.check_with(m1, conflict_v1, .Backward, .None)
+    assert !rep_conflict.passed
+    assert has_code(rep_conflict.findings.view_of(), .ConflictingDefinition)
+    assert has_code_at(rep_conflict.findings.view_of(), .TypeChanged, "/email")
+}
+
+@derive(shape.Schema)
+@shape.Schema(name: "directory.address", version: 1)
+priv struct AddressV1 {
+    @shape.str(min_len: 1)
+    city: str
+}
+
+@derive(shape.Schema)
+@shape.Schema(name: "directory.address", version: 2)
+priv struct AddressV2 {
+    @shape.str(min_len: 2)
+    city: str
+}
+
+@derive(shape.Schema)
+@shape.Schema(name: "directory.entry", version: 1)
+priv struct EntryV1 {
+    address: AddressV1
+}
+
+@derive(shape.Schema)
+@shape.Schema(name: "directory.entry", version: 2)
+priv struct EntryV2 {
+    address: AddressV2
+}
+
+test "compatibility checks nested records with stable type names" {
+    let raw = r#"{"address":{"city":"X"}}"#
+    assert (try shape.parse<EntryV1>(raw)).is_ok()
+    assert (try shape.parse<EntryV2>(raw)).is_err()
+    let report = shape.compat.check<EntryV1, EntryV2>()?
+    assert !report.backward && report.forward
+    assert has_code_at(report.findings, .RuleTightened, "/address/city")
+}
+
+@derive(shape.Schema)
+@shape.Schema(name: "directory.event", version: 1)
+priv enum EventV1 {
+    Joined {
+        @shape.str(min_len: 1)
+        pub name: str
+    },
+}
+
+@derive(shape.Schema)
+@shape.Schema(name: "directory.event", version: 2)
+priv enum EventV2 {
+    Joined {
+        @shape.str(min_len: 2)
+        pub name: str
+    },
+    Left,
+}
+
+test "compatibility checks enum additions, removals and changed payloads by direction" {
+    let raw = r#"{"Joined":{"name":"A"}}"#
+    assert (try shape.parse<EventV1>(raw)).is_ok()
+    assert (try shape.parse<EventV2>(raw)).is_err()
+    assert (try shape.parse<EventV1>(r#""Left""#)).is_err()
+    assert (try shape.parse<EventV2>(r#""Left""#)).is_ok()
+    let report = shape.compat.check<EventV1, EventV2>()?
+    assert !report.backward && !report.forward
+    assert has_code_at(report.findings, .RuleTightened, "/Joined/name")
+    assert has_code_at(report.findings, .FieldAdded, "/Left")
+    let reverse = shape.compat.check<EventV2, EventV1>()?
+    assert has_code_at(reverse.findings, .FieldRemoved, "/Left")
+    for f in reverse.findings {
+        if f.code == .FieldRemoved { assert f.direction == .Backward }
+    }
+}
+
+test "Report.blocking_findings filters findings by the evaluated policy" {
+    let report_back = shape.compat.check<EventV1, EventV2>()?
+    let back_blockers = report_back.blocking_findings()
+    assert back_blockers.len() == 1
+    assert back_blockers[0].code == .RuleTightened && back_blockers[0].path == "/Joined/name"
+
+    let bd = shape.describe<EventV1>()?
+    let cd = shape.describe<EventV2>()?
+    let report_fwd = shape.compat.check_with(bd, cd, .Forward, .None)
+    let fwd_blockers = report_fwd.blocking_findings()
+    assert fwd_blockers.len() == 1
+    assert fwd_blockers[0].code == .FieldAdded && fwd_blockers[0].path == "/Left"
+
+    let report_full = shape.compat.check_with(bd, cd, .Full, .None)
+    assert report_full.blocking_findings().len() == 2
+}

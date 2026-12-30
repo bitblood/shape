@@ -1,0 +1,591 @@
+namespace shape.compat
+
+// --- Field, constraint, and type diff rules for the compatibility engine (E2, E6) ---
+
+@derive(Copy)
+priv struct DiffVersions {
+    pub src: u32
+    pub dst: u32
+}
+
+priv fn mk_finding(
+    code: FindingCode,
+    operation: Operation,
+    direction: Direction,
+    ver: DiffVersions,
+    path: str,
+    field_id: Option<u32>,
+    status: FindingStatus,
+    message: str,
+) -> Finding {
+    Finding {
+        code,
+        operation,
+        direction,
+        source_version: ver.src,
+        target_version: ver.dst,
+        path: path.clone(),
+        field_id,
+        status,
+        message: message.clone(),
+    }
+}
+
+priv fn diff_metadata(
+    base: shape.Metadata,
+    cand: shape.Metadata,
+    ver: DiffVersions,
+    path: str,
+    field_id: Option<u32>,
+    mut out: Vec<Finding>,
+) {
+    let doc_diff = base.title != cand.title
+        || base.description != cand.description
+        || base.examples != cand.examples
+    if doc_diff {
+        out.push(mk_finding(
+            .DocChanged,
+            .Describe,
+            .None,
+            ver,
+            path,
+            field_id,
+            .Pass,
+            "documentation metadata changed; wire contract unchanged",
+        ))
+    }
+    if base.deprecated != cand.deprecated {
+        out.push(mk_finding(
+            .DeprecatedChanged,
+            .Describe,
+            .None,
+            ver,
+            path,
+            field_id,
+            .Pass,
+            if cand.deprecated { "marked deprecated" } else { "deprecation flag cleared" },
+        ))
+    }
+}
+
+priv fn cmp_decimal_opt(a: Option<str>, b: Option<str>) -> Option<Ordering> {
+    let .Some(sa) = a else { return .None }
+    let .Some(sb) = b else { return .None }
+    let da = shape.internal.parse_exact_decimal(sa) catch { shape.internal.NumError { .. } => return .None }
+    let db = shape.internal.parse_exact_decimal(sb) catch { shape.internal.NumError { .. } => return .None }
+    .Some(shape.internal.decimal_cmp(da, db))
+}
+
+priv fn emit_rule_change(
+    tightened: bool,
+    ver: DiffVersions,
+    path: str,
+    field_id: Option<u32>,
+    msg: str,
+    mut out: Vec<Finding>,
+) {
+    if tightened {
+        out.push(mk_finding(.RuleTightened, .Validate, .Backward, ver, path, field_id, .Fail, msg))
+    } else {
+        out.push(mk_finding(.RuleRelaxed, .Validate, .Forward, ver, path, field_id, .Fail, msg))
+    }
+}
+
+priv fn diff_lower_bound(
+    base: Option<str>,
+    cand: Option<str>,
+    label: str,
+    ver: DiffVersions,
+    path: str,
+    field_id: Option<u32>,
+    mut out: Vec<Finding>,
+) {
+    if base == cand { return }
+    match (base, cand) {
+        (.None, .Some(c)) => emit_rule_change(true, ver, path, field_id, "$label bound added ($c)", mut out),
+        (.Some(b), .None) => emit_rule_change(false, ver, path, field_id, "$label bound removed (was $b)", mut out),
+        (.Some(b), .Some(c)) => match cmp_decimal_opt(.Some(b.clone()), .Some(c.clone())) {
+            .Some(.Less) => emit_rule_change(true, ver, path, field_id, "$label tightened from $b to $c", mut out),
+            .Some(.Greater) => emit_rule_change(false, ver, path, field_id, "$label relaxed from $b to $c", mut out),
+            _ => {}
+        },
+        (.None, .None) => {}
+    }
+}
+
+priv fn diff_upper_bound(
+    base: Option<str>,
+    cand: Option<str>,
+    label: str,
+    ver: DiffVersions,
+    path: str,
+    field_id: Option<u32>,
+    mut out: Vec<Finding>,
+) {
+    if base == cand { return }
+    match (base, cand) {
+        (.None, .Some(c)) => emit_rule_change(true, ver, path, field_id, "$label bound added ($c)", mut out),
+        (.Some(b), .None) => emit_rule_change(false, ver, path, field_id, "$label bound removed (was $b)", mut out),
+        (.Some(b), .Some(c)) => match cmp_decimal_opt(.Some(b.clone()), .Some(c.clone())) {
+            .Some(.Greater) => emit_rule_change(true, ver, path, field_id, "$label tightened from $b to $c", mut out),
+            .Some(.Less) => emit_rule_change(false, ver, path, field_id, "$label relaxed from $b to $c", mut out),
+            _ => {}
+        },
+        (.None, .None) => {}
+    }
+}
+
+priv fn diff_u64_bound(
+    base: Option<u64>,
+    cand: Option<u64>,
+    is_lower: bool,
+    label: str,
+    ver: DiffVersions,
+    path: str,
+    field_id: Option<u32>,
+    mut out: Vec<Finding>,
+) {
+    if base == cand { return }
+    match (base, cand) {
+        (.None, .Some(c)) => emit_rule_change(true, ver, path, field_id, "$label added ($c)", mut out),
+        (.Some(b), .None) => emit_rule_change(false, ver, path, field_id, "$label removed (was $b)", mut out),
+        (.Some(b), .Some(c)) => {
+            let tighter = if is_lower { c > b } else { c < b }
+            let verb = if tighter { "tightened" } else { "relaxed" }
+            emit_rule_change(tighter, ver, path, field_id, "$label $verb from $b to $c", mut out)
+        }
+        (.None, .None) => {}
+    }
+}
+
+priv fn diff_bool_rule(
+    base: bool,
+    cand: bool,
+    label: str,
+    ver: DiffVersions,
+    path: str,
+    field_id: Option<u32>,
+    mut out: Vec<Finding>,
+) {
+    if base == cand { return }
+    if cand {
+        emit_rule_change(true, ver, path, field_id, "constraint `$label` added", mut out)
+    } else {
+        emit_rule_change(false, ver, path, field_id, "constraint `$label` removed", mut out)
+    }
+}
+
+priv fn diff_str_rule(
+    base: Option<str>,
+    cand: Option<str>,
+    label: str,
+    ver: DiffVersions,
+    path: str,
+    field_id: Option<u32>,
+    mut out: Vec<Finding>,
+) {
+    if base == cand { return }
+    match (base, cand) {
+        (.None, .Some(_)) => emit_rule_change(true, ver, path, field_id, "constraint `$label` added", mut out),
+        (.Some(_), .None) => emit_rule_change(false, ver, path, field_id, "constraint `$label` removed", mut out),
+        (.Some(_), .Some(_)) => {
+            emit_rule_change(true, ver, path, field_id, "constraint `$label` changed", mut out)
+            emit_rule_change(false, ver, path, field_id, "constraint `$label` changed (forward)", mut out)
+        }
+        (.None, .None) => {}
+    }
+}
+
+priv fn diff_constraints(
+    base: shape.Constraints,
+    cand: shape.Constraints,
+    ver: DiffVersions,
+    path: str,
+    field_id: Option<u32>,
+    mut out: Vec<Finding>,
+) {
+    diff_lower_bound(base.min, cand.min, "min", ver, path, field_id, mut out)
+    diff_lower_bound(base.gt, cand.gt, "gt", ver, path, field_id, mut out)
+    diff_upper_bound(base.max, cand.max, "max", ver, path, field_id, mut out)
+    diff_upper_bound(base.lt, cand.lt, "lt", ver, path, field_id, mut out)
+    diff_str_rule(base.multiple_of, cand.multiple_of, "multiple_of", ver, path, field_id, mut out)
+    diff_u64_bound(base.min_len, cand.min_len, true, "min_len", ver, path, field_id, mut out)
+    diff_u64_bound(base.max_len, cand.max_len, false, "max_len", ver, path, field_id, mut out)
+    diff_str_rule(base.starts_with, cand.starts_with, "starts_with", ver, path, field_id, mut out)
+    diff_str_rule(base.ends_with, cand.ends_with, "ends_with", ver, path, field_id, mut out)
+    diff_str_rule(base.contains, cand.contains, "contains", ver, path, field_id, mut out)
+    diff_bool_rule(base.not_blank, cand.not_blank, "not_blank", ver, path, field_id, mut out)
+    diff_bool_rule(base.ascii, cand.ascii, "ascii", ver, path, field_id, mut out)
+    diff_bool_rule(base.alphanumeric, cand.alphanumeric, "alphanumeric", ver, path, field_id, mut out)
+    diff_bool_rule(base.lowercase, cand.lowercase, "lowercase", ver, path, field_id, mut out)
+    diff_bool_rule(base.uppercase, cand.uppercase, "uppercase", ver, path, field_id, mut out)
+    diff_bool_rule(base.unique_items, cand.unique_items, "unique_items", ver, path, field_id, mut out)
+    diff_u64_bound(base.min_items, cand.min_items, true, "min_items", ver, path, field_id, mut out)
+    diff_u64_bound(base.max_items, cand.max_items, false, "max_items", ver, path, field_id, mut out)
+    match (base.items, cand.items) {
+        (.Some(bi), .Some(ci)) => diff_constraints(bi.view(), ci.view(), ver, "$path/*", field_id, mut out),
+        (.None, .Some(ci)) => diff_constraints(shape.Constraints {}, ci.view(), ver, "$path/*", field_id, mut out),
+        (.Some(bi), .None) => diff_constraints(bi.view(), shape.Constraints {}, ver, "$path/*", field_id, mut out),
+        (.None, .None) => {}
+    }
+}
+
+priv fn is_optional_presence(p: shape.Presence) -> bool {
+    p == .Optional || p == .Patch || p == .Defaulted || p == .OmitEmpty
+}
+
+priv fn compat_diff_matched_field(
+    base: FieldSnapshot,
+    cand: FieldSnapshot,
+    ver: DiffVersions,
+    mut out: Vec<Finding>,
+) {
+    let path = "/${cand.wire_name}"
+    let fid = cand.id
+    diff_metadata(base.metadata, cand.metadata, ver, path, fid, mut out)
+
+    if base.id != cand.id {
+        out.push(mk_finding(
+            .TagChanged,
+            .Read,
+            .Both,
+            ver,
+            path,
+            fid,
+            .Fail,
+            "field numeric tag changed",
+        ))
+    }
+
+    if base.wire_name != cand.wire_name {
+        let backward_ok = cand.alias == .Some(base.wire_name.clone())
+        if backward_ok {
+            out.push(mk_finding(
+                .KeyRenamed,
+                .Read,
+                .Backward,
+                ver,
+                path,
+                fid,
+                .Pass,
+                "wire key renamed from `${base.wire_name}` to `${cand.wire_name}` with input alias preserving backward JSON read",
+            ))
+        } else {
+            out.push(mk_finding(
+                .KeyRenamed,
+                .Read,
+                .Backward,
+                ver,
+                path,
+                fid,
+                .Fail,
+                "wire key renamed from `${base.wire_name}` to `${cand.wire_name}` without input alias",
+            ))
+        }
+        out.push(mk_finding(
+            .KeyRenamed,
+            .Write,
+            .Forward,
+            ver,
+            path,
+            fid,
+            .Fail,
+            "candidate emits `${cand.wire_name}` instead of `${base.wire_name}`; baseline JSON readers may reject or miss it",
+        ))
+    }
+
+    if base.ty != cand.ty {
+        out.push(mk_finding(
+            .TypeChanged,
+            .Read,
+            .Both,
+            ver,
+            path,
+            fid,
+            .Fail,
+            "field type changed",
+        ))
+    }
+
+    if base.presence != cand.presence {
+        if !is_optional_presence(base.presence) && is_optional_presence(cand.presence) {
+            emit_rule_change(false, ver, path, fid, "field relaxed from required to optional/defaulted", mut out)
+        } else if is_optional_presence(base.presence) && !is_optional_presence(cand.presence) {
+            emit_rule_change(true, ver, path, fid, "field tightened from optional/defaulted to required", mut out)
+        } else {
+            out.push(mk_finding(
+                .DefaultChanged,
+                .Read,
+                .Both,
+                ver,
+                path,
+                fid,
+                .Fail,
+                "field presence semantics changed",
+            ))
+        }
+    }
+
+    if base.default_value != cand.default_value || base.historical_default != cand.historical_default {
+        out.push(mk_finding(
+            .DefaultChanged,
+            .Read,
+            .Both,
+            ver,
+            path,
+            fid,
+            .Fail,
+            "field default or historical default changed; old records may be reinterpreted",
+        ))
+    }
+
+    if base.normalizations != cand.normalizations {
+        out.push(mk_finding(
+            .NormalizationChanged,
+            .Validate,
+            .Both,
+            ver,
+            path,
+            fid,
+            .Fail,
+            "field normalization pipeline changed; previously accepted inputs may fail or change value",
+        ))
+    }
+
+    if base.validation_order != cand.validation_order {
+        out.push(mk_finding(
+            .OrderChanged,
+            .Validate,
+            .Both,
+            ver,
+            path,
+            fid,
+            .Fail,
+            "field validation rule order changed",
+        ))
+    }
+
+    diff_constraints(base.constraints, cand.constraints, ver, path, fid, mut out)
+
+    if base.has_custom_transform || cand.has_custom_transform {
+        if base.has_custom_transform != cand.has_custom_transform
+            || base.custom_transform_revision != cand.custom_transform_revision
+        {
+            out.push(mk_finding(
+                .UnknownTransform,
+                .Validate,
+                .Both,
+                ver,
+                path,
+                fid,
+                .Unknown,
+                "opaque custom field transform changed or present without host equivalence evidence",
+            ))
+        }
+    }
+
+    if base.has_custom_check || cand.has_custom_check {
+        if base.has_custom_check != cand.has_custom_check
+            || base.custom_check_revision != cand.custom_check_revision
+        {
+            out.push(mk_finding(
+                .UnknownTransform,
+                .Validate,
+                .Both,
+                ver,
+                path,
+                fid,
+                .Unknown,
+                "opaque custom field validator changed or present without host equivalence evidence",
+            ))
+        }
+    }
+}
+
+priv fn find_matching_base_index(
+    base_fields: [FieldSnapshot],
+    used: [bool],
+    cand: FieldSnapshot,
+) -> Option<u64> {
+    if cand.id is .Some(cid) {
+        for i in 0..base_fields.len() {
+            if !used[i] && base_fields[i].id == .Some(cid) {
+                return .Some(i)
+            }
+        }
+    }
+    for i in 0..base_fields.len() {
+        if !used[i] && base_fields[i].wire_name == cand.wire_name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn compat_slice_contains_u32(xs: [u32], target: u32) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+priv fn diff_added_field(
+    cand: FieldSnapshot,
+    base_deny_unknown: bool,
+    base_reserved_ids: [u32],
+    ver: DiffVersions,
+    mut out: Vec<Finding>,
+) {
+    let path = "/${cand.wire_name}"
+    if cand.id is .Some(cid) {
+        if compat_slice_contains_u32(base_reserved_ids, cid) {
+            out.push(mk_finding(
+                .RetiredIdReused,
+                .Read,
+                .Both,
+                ver,
+                path,
+                .Some(cid),
+                .Fail,
+                "field reuses reserved numeric tag `$cid`",
+            ))
+        }
+    }
+    let has_safe_missing = is_optional_presence(cand.presence) && cand.historical_default.is_known()
+    if has_safe_missing {
+        out.push(mk_finding(
+            .FieldAdded,
+            .Read,
+            .Backward,
+            ver,
+            path,
+            cand.id,
+            .Pass,
+            "field added with known historical missing value",
+        ))
+    } else {
+        out.push(mk_finding(
+            .FieldAddedWithoutDefault,
+            .Read,
+            .Backward,
+            ver,
+            path,
+            cand.id,
+            .Fail,
+            "field added without a known default or historical missing value",
+        ))
+    }
+    if base_deny_unknown {
+        out.push(mk_finding(
+            .FieldAdded,
+            .Read,
+            .Forward,
+            ver,
+            path,
+            cand.id,
+            .Fail,
+            "baseline denies unknown fields and will reject added field `${cand.wire_name}`",
+        ))
+    }
+    out.push(mk_finding(
+        .RewriteWouldLoseData,
+        .Rewrite,
+        .Forward,
+        ver,
+        path,
+        cand.id,
+        .Fail,
+        "older writer rewriting a candidate record would drop added field `${cand.wire_name}`",
+    ))
+}
+
+priv fn diff_removed_field(
+    base: FieldSnapshot,
+    ver: DiffVersions,
+    mut out: Vec<Finding>,
+) {
+    let path = "/${base.wire_name}"
+    let fwd_status: FindingStatus = if is_optional_presence(base.presence) { .Pass } else { .Fail }
+    out.push(mk_finding(
+        .FieldRemoved,
+        .Read,
+        .Forward,
+        ver,
+        path,
+        base.id,
+        fwd_status,
+        if fwd_status == .Fail {
+            "required field `${base.wire_name}` removed; baseline readers will reject candidate records"
+        } else {
+            "optional field `${base.wire_name}` removed"
+        },
+    ))
+    out.push(mk_finding(
+        .RewriteWouldLoseData,
+        .Rewrite,
+        .Backward,
+        ver,
+        path,
+        base.id,
+        .Fail,
+        "candidate writer rewriting a baseline record would drop removed field `${base.wire_name}`",
+    ))
+}
+
+priv fn diff_record_fields(
+    base_fields: [FieldSnapshot],
+    cand_fields: [FieldSnapshot],
+    base_deny_unknown: bool,
+    cand_deny_unknown: bool,
+    base_reserved_ids: [u32],
+    order_sensitive: bool,
+    ver: DiffVersions,
+    mut out: Vec<Finding>,
+) {
+    let used: Vec<bool> = Vec.filled(base_fields.len(), false)
+    let matched_base_order: Vec<u64> = []
+    for cf in cand_fields {
+        match find_matching_base_index(base_fields, used.view_of(), cf) {
+            .Some(bi) => {
+                used[bi] = true
+                matched_base_order.push(bi)
+                compat_diff_matched_field(base_fields[bi], cf, ver, mut out)
+            }
+            .None => diff_added_field(cf, base_deny_unknown, base_reserved_ids, ver, mut out),
+        }
+    }
+    for i in 0..base_fields.len() {
+        if !used[i] {
+            diff_removed_field(base_fields[i], ver, mut out)
+            if cand_deny_unknown {
+                out.push(mk_finding(
+                    .FieldRemoved,
+                    .Read,
+                    .Backward,
+                    ver,
+                    "/${base_fields[i].wire_name}",
+                    base_fields[i].id,
+                    .Fail,
+                    "candidate denies unknown fields and will reject baseline records containing `${base_fields[i].wire_name}`",
+                ))
+            }
+        }
+    }
+    if order_sensitive && matched_base_order.len() > 1 {
+        for i in 1..matched_base_order.len() {
+            if matched_base_order[i] < matched_base_order[i - 1] {
+                out.push(mk_finding(
+                    .OrderChanged,
+                    .Read,
+                    .Both,
+                    ver,
+                    "",
+                    .None,
+                    .Fail,
+                    "field declaration order changed for an order-sensitive layout",
+                ))
+                break
+            }
+        }
+    }
+}

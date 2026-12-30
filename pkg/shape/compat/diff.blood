@@ -1,0 +1,585 @@
+namespace shape.compat
+
+// --- Compatibility diff & policy engine (E2, E6) ---
+
+/// Policy selecting which compatibility guarantees must be proven.
+@derive(Copy, Eq, Show)
+pub enum Policy {
+    Backward,
+    Forward,
+    Full,
+    Transitive,
+    Strict,
+    RewriteSafe,
+    ReadOnly,
+    Write,
+}
+
+/// Operation affected by a compatibility finding.
+@derive(Copy, Eq, Show)
+pub enum Operation {
+    Read,
+    Write,
+    Validate,
+    Rewrite,
+    Describe,
+}
+
+/// Reader/writer direction affected by a finding.
+@derive(Copy, Eq, Show)
+pub enum Direction {
+    Backward,
+    Forward,
+    Both,
+    None,
+}
+
+/// Outcome of an individual compatibility check.
+/// Only `Pass` satisfies a policy gate; `Fail`, `Conditional`, and `Unknown` block automatic pass.
+@derive(Copy, Eq, Show)
+pub enum FindingStatus {
+    Pass,
+    Fail,
+    Conditional,
+    Unknown,
+}
+
+/// Stable machine-readable finding codes for compatibility and migration reports.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FindingCode {
+    DocChanged,
+    DeprecatedChanged,
+    KeyRenamed,
+    TagChanged,
+    RetiredIdReused,
+    RuleTightened,
+    RuleRelaxed,
+    NormalizationChanged,
+    DefaultChanged,
+    FieldAdded,
+    FieldAddedWithoutDefault,
+    FieldRemoved,
+    TypeChanged,
+    OrderChanged,
+    UnknownTransform,
+    RewriteWouldLoseData,
+    UnsupportedFeature,
+    MissingHistory,
+    ConflictingDefinition,
+}
+
+/// One structured compatibility finding. Never includes raw user payloads.
+@derive(Eq, Show)
+pub struct Finding {
+    pub code: FindingCode
+    pub operation: Operation
+    pub direction: Direction
+    pub source_version: u32
+    pub target_version: u32
+    pub path: str
+    pub field_id: Option<u32> = .None
+    pub status: FindingStatus
+    pub message: str
+}
+
+/// Aggregate compatibility evaluation report.
+/// Every boolean verdict is `true` ONLY when all applicable checks are proven (`Pass`).
+@derive(Eq, Show)
+pub struct Report {
+    pub policy: Policy
+    pub source_version: u32
+    pub target_version: u32
+    pub source_fingerprint: str
+    pub target_fingerprint: str
+    pub passed: bool
+    pub backward: bool
+    pub forward: bool
+    pub rewrite_safe: bool
+    pub read_only: bool
+    pub write_safe: bool
+    pub findings: Vec<Finding>
+}
+
+// --- Snapshot-level diff ---
+
+priv fn diff_codec_and_features(
+    base: Snapshot,
+    cand: Snapshot,
+    ver: DiffVersions,
+    mut out: Vec<Finding>,
+) {
+    for feat in cand.required_features {
+        if !is_supported_snapshot_feature(feat) {
+            out.push(mk_finding(
+                .UnsupportedFeature,
+                .Read,
+                .Both,
+                ver,
+                "/required_features",
+                .None,
+                .Fail,
+                "candidate requires unsupported feature `$feat`",
+            ))
+        } else if !base.required_features.contains(feat) {
+            out.push(mk_finding(
+                .UnsupportedFeature,
+                .Read,
+                .Forward,
+                ver,
+                "/required_features",
+                .None,
+                .Fail,
+                "candidate requires feature `$feat` not supported by baseline",
+            ))
+        }
+    }
+    if base.codec.codec != cand.codec.codec || base.codec.layout != cand.codec.layout {
+        out.push(mk_finding(
+            .OrderChanged,
+            .Read,
+            .Both,
+            ver,
+            "/codec",
+            .None,
+            .Fail,
+            "codec or physical layout changed",
+        ))
+    }
+    if base.codec.endian != cand.codec.endian || base.codec.checksum_scope != cand.codec.checksum_scope {
+        out.push(mk_finding(
+            .OrderChanged,
+            .Read,
+            .Both,
+            ver,
+            "/codec",
+            .None,
+            .Fail,
+            "endianness or checksum scope changed",
+        ))
+    }
+    if base.codec.packing != cand.codec.packing {
+        out.push(mk_finding(
+            .UnsupportedFeature,
+            .Write,
+            .Forward,
+            ver,
+            "/codec/packing",
+            .None,
+            .Conditional,
+            "packing method changed; baseline readers may not understand newly emitted bytes",
+        ))
+    }
+}
+
+priv fn diff_type_snapshots(
+    base: TypeSnapshot,
+    cand: TypeSnapshot,
+    order_sensitive: bool,
+    ver: DiffVersions,
+    mut out: Vec<Finding>,
+) {
+    diff_metadata(base.metadata, cand.metadata, ver, "", .None, mut out)
+
+    if base.has_model_transform || cand.has_model_transform {
+        if base.has_model_transform != cand.has_model_transform
+            || base.model_transform_revision != cand.model_transform_revision
+        {
+            out.push(mk_finding(
+                .UnknownTransform,
+                .Validate,
+                .Both,
+                ver,
+                "",
+                .None,
+                .Unknown,
+                "opaque model-level transform changed or present without host equivalence evidence",
+            ))
+        }
+    }
+
+    if base.has_model_check || cand.has_model_check {
+        if base.has_model_check != cand.has_model_check
+            || base.model_check_revision != cand.model_check_revision
+        {
+            out.push(mk_finding(
+                .UnknownTransform,
+                .Validate,
+                .Both,
+                ver,
+                "",
+                .None,
+                .Unknown,
+                "opaque model-level validator changed or present without host equivalence evidence",
+            ))
+        }
+    }
+
+    match (base.kind, cand.kind) {
+        (.Record { fields: bf, deny_unknown_fields: bd }, .Record { fields: cf, deny_unknown_fields: cd }) => {
+            diff_record_fields(bf, cf, bd, cd, base.reserved_ids, order_sensitive, ver, mut out)
+        }
+        (.Value { inner: bi, format: bfmt, constraints: bc }, .Value { inner: ci, format: cfmt, constraints: cc }) => {
+            if bi != ci || bfmt != cfmt {
+                out.push(mk_finding(.TypeChanged, .Read, .Both, ver, "", .None, .Fail, "value type or format changed"))
+            }
+            diff_constraints(bc, cc, ver, "", .None, mut out)
+        }
+        (
+            .Enum { variants: bv, tag: bt, deny_unknown_fields: bd },
+            .Enum { variants: cv, tag: ct, deny_unknown_fields: cd },
+        ) => {
+            if bt != ct {
+                out.push(mk_finding(.TagChanged, .Read, .Both, ver, "", .None, .Fail, "enum tag key changed"))
+            }
+            diff_variants(bv, cv, bd, cd, order_sensitive, ver, mut out)
+        }
+        _ => out.push(mk_finding(.TypeChanged, .Read, .Both, ver, "", .None, .Fail, "root type kind changed")),
+    }
+}
+
+priv fn diff_variants(
+    base: [VariantSnapshot],
+    cand: [VariantSnapshot],
+    base_deny: bool,
+    cand_deny: bool,
+    order_sensitive: bool,
+    ver: DiffVersions,
+    mut out: Vec<Finding>,
+) {
+    for old in base {
+        let path = "/${old.wire_name}"
+        let found = false
+        for new in cand {
+            if new.wire_name != old.wire_name { continue }
+            found = true
+            diff_metadata(old.metadata, new.metadata, ver, path, new.id, mut out)
+            if old.id != new.id {
+                out.push(mk_finding(.TagChanged, .Read, .Both, ver, path, new.id, .Fail, "enum variant tag changed"))
+            }
+            if old.fields.is_empty() != new.fields.is_empty() {
+                out.push(mk_finding(.TypeChanged, .Read, .Both, ver, path, new.id, .Fail, "enum payload shape changed"))
+            }
+            let start = out.len()
+            diff_record_fields(old.fields, new.fields, base_deny, cand_deny, [], order_sensitive, ver, mut out)
+            for i in start..out.len() {
+                out[i].path = "$path${out[i].path}"
+            }
+            break
+        }
+        if !found {
+            out.push(mk_finding(.FieldRemoved, .Read, .Backward, ver, path, old.id, .Fail, "enum variant removed"))
+        }
+    }
+    for new in cand {
+        let found = for old in base { if old.wire_name == new.wire_name { break true } } else { false }
+        if !found {
+            let path = "/${new.wire_name}"
+            out.push(mk_finding(.FieldAdded, .Read, .Forward, ver, path, new.id, .Fail, "enum variant added"))
+        }
+    }
+}
+
+// Keep the first path to each definition. Repeated and recursive references
+// share one compatibility check, with no recursion through the definition graph.
+priv struct PendingTypes {
+    pub ids: Vec<str> = []
+    pub paths: Map<str, str> = Map.new()
+}
+
+priv fn PendingTypes.enqueue(mut pending: PendingTypes, ty: shape.TypeRef, path: str) {
+    match ty {
+        .Named { id } => {
+            if !pending.paths.contains(id) {
+                pending.ids.push(id.clone())
+                pending.paths.insert(id.clone(), path.clone())
+            }
+        }
+        .Vec { item } => pending.enqueue(item.view(), "$path/*"),
+        .Map { value } => pending.enqueue(value.view(), "$path/*"),
+        .Nullable { inner } => pending.enqueue(inner.view(), path),
+        _ => {}
+    }
+}
+
+priv fn PendingTypes.enqueue_children(mut pending: PendingTypes, kind: TypeKindSnapshot, path: str) {
+    match kind {
+        .Record { fields, .. } => {
+            for field in fields {
+                pending.enqueue(field.ty, "$path/${field.wire_name}")
+            }
+        }
+        .Enum { variants, .. } => {
+            for variant in variants {
+                for field in variant.fields {
+                    pending.enqueue(field.ty, "$path/${variant.wire_name}/${field.wire_name}")
+                }
+            }
+        }
+        .Value { inner, .. } => pending.enqueue(inner, path),
+    }
+}
+
+priv fn verify_snapshot_definitions(root: shape.TypeRef, defs: [TypeSnapshot]) fails { shape.Error } {
+    // A reference without a unique definition cannot prove compatibility.
+    let declared: Set<str> = Set.new()
+    let refs = PendingTypes {}
+    refs.enqueue(root, "")
+    for def in defs {
+        if !declared.insert(def.id.clone()) {
+            fail shape.Error.single("/defs", .UnsupportedProfile, "duplicate snapshot type definition `${def.id}`")
+        }
+        refs.enqueue_children(def.kind, "")
+    }
+    for id in refs.ids {
+        if !declared.contains(id) {
+            fail shape.Error.single("/defs", .Missing, "unresolved snapshot type reference `$id`")
+        }
+    }
+}
+
+/// Compare two `Snapshot`s and return every structured finding.
+pub fn diff_snapshots(base: Snapshot, cand: Snapshot) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let ver = DiffVersions { src: base.model_version, dst: cand.model_version }
+    diff_codec_and_features(base, cand, ver, mut out)
+    if base.root != cand.root {
+        out.push(mk_finding(.TypeChanged, .Read, .Both, ver, "", .None, .Fail, "root type changed"))
+    }
+    let pending = PendingTypes {}
+    pending.enqueue(cand.root, "")
+    let i: u64 = 0
+    while i < pending.ids.len() {
+        let id = pending.ids[i].clone()
+        i += 1
+        let path = pending.paths.lookup(id) ?? ""
+        let .Some(cd) = cand.find_def(id) else { continue }
+        let .Some(bd) = base.find_def(id) else { continue }
+        let start = out.len()
+        diff_type_snapshots(bd, cd, base.codec.order_sensitive || cand.codec.order_sensitive, ver, mut out)
+        if !path.is_empty() {
+            for j in start..out.len() {
+                out[j].path = "$path${out[j].path}"
+            }
+        }
+        pending.enqueue_children(cd.kind, path)
+    }
+    out
+}
+
+// --- Verdict evaluation & policy checking ---
+
+priv fn blocks_backward(f: Finding) -> bool {
+    if f.status == .Pass { return false }
+    if f.operation == .Rewrite { return false }
+    f.direction == .Backward || f.direction == .Both
+}
+
+priv fn blocks_forward(f: Finding) -> bool {
+    if f.status == .Pass { return false }
+    if f.operation == .Rewrite { return false }
+    f.direction == .Forward || f.direction == .Both
+}
+
+priv fn blocks_rewrite(f: Finding) -> bool {
+    if f.status == .Pass { return false }
+    f.operation == .Rewrite || f.code == .RewriteWouldLoseData || blocks_backward(f) || blocks_forward(f)
+}
+
+priv fn blocks_read_only(f: Finding) -> bool {
+    if f.status == .Pass { return false }
+    if f.operation == .Write || f.operation == .Rewrite { return false }
+    f.direction == .Backward || f.direction == .Both
+}
+
+priv fn blocks_write(f: Finding) -> bool {
+    if f.status == .Pass { return false }
+    if f.operation == .Rewrite { return false }
+    f.operation == .Write || blocks_forward(f) || blocks_backward(f)
+}
+
+priv fn check_transitive_history(
+    base: Snapshot,
+    cand: Snapshot,
+    history: Option<History>,
+    mut findings: Vec<Finding>,
+) {
+    let ver = DiffVersions { src: base.model_version, dst: cand.model_version }
+    let .Some(hist) = history else {
+        findings.push(mk_finding(
+            .MissingHistory,
+            .Read,
+            .Both,
+            ver,
+            "",
+            .None,
+            .Unknown,
+            "transitive policy requires format history, but none was supplied",
+        ))
+        return
+    }
+    let prior = hist.versions(cand.model_name)
+    if prior.len() == 0 {
+        findings.push(mk_finding(
+            .MissingHistory,
+            .Read,
+            .Both,
+            ver,
+            "",
+            .None,
+            .Unknown,
+            "no historical versions found in history for `${cand.model_name}`",
+        ))
+        return
+    }
+    // Check retired ID reuse across all prior versions.
+    let retired = hist.retired_ids(cand.model_name, cand.model_version)
+    if cand.find_def(cand.model_name) is .Some(cdef) {
+        if cdef.kind is .Record { fields, .. } {
+            for f in fields {
+                let .Some(fid) = f.id else { continue }
+                for r in retired {
+                    if r.id == fid {
+                        findings.push(mk_finding(
+                            .RetiredIdReused,
+                            .Read,
+                            .Both,
+                            DiffVersions { src: r.retired_by_version, dst: cand.model_version },
+                            "/${f.wire_name}",
+                            .Some(fid),
+                            .Fail,
+                            "field `${f.wire_name}` reuses numeric tag `$fid` retired by version ${r.retired_by_version}",
+                        ))
+                    }
+                }
+            }
+        }
+    }
+    // Also diff every historical version < cand.model_version (excluding base, already diffed).
+    for prev in prior {
+        if prev.model_version >= cand.model_version { continue }
+        if prev.model_version == base.model_version { continue }
+        for f in diff_snapshots(prev, cand) {
+            findings.push(f.clone())
+        }
+    }
+}
+
+/// Evaluate compatibility between `base` and `cand` snapshots under `policy` and optional `history`.
+pub fn check_snapshots(
+    base: Snapshot,
+    cand: Snapshot,
+    policy: Policy,
+    history: Option<History>,
+) -> Report {
+    let base_fp = wire_fingerprint(base)
+    let cand_fp = wire_fingerprint(cand)
+    let findings = diff_snapshots(base, cand)
+
+    if base.model_name == cand.model_name && base.model_version == cand.model_version && base_fp != cand_fp {
+        findings.push(mk_finding(
+            .ConflictingDefinition,
+            .Read,
+            .Both,
+            DiffVersions { src: base.model_version, dst: cand.model_version },
+            "",
+            .None,
+            .Fail,
+            "two different decoding contracts claim `${cand.model_name}` version ${cand.model_version}",
+        ))
+    }
+
+    if policy == .Transitive {
+        check_transitive_history(base, cand, history, mut findings)
+    }
+
+    let backward = !findings.view_of().any { f => blocks_backward(f) }
+    let forward = !findings.view_of().any { f => blocks_forward(f) }
+    let rewrite_safe = !findings.view_of().any { f => blocks_rewrite(f) }
+    let read_only = !findings.view_of().any { f => blocks_read_only(f) }
+    let write_safe = !findings.view_of().any { f => blocks_write(f) }
+    let strict_ok = base_fp == cand_fp && backward && forward && !findings.view_of().any { f => f.status != .Pass }
+
+    let passed = match policy {
+        .Backward => backward,
+        .Forward => forward,
+        .Full => backward && forward,
+        .Transitive => backward,
+        .Strict => strict_ok,
+        .RewriteSafe => rewrite_safe,
+        .ReadOnly => read_only,
+        .Write => write_safe,
+    }
+
+    Report {
+        policy,
+        source_version: base.model_version,
+        target_version: cand.model_version,
+        source_fingerprint: base_fp,
+        target_fingerprint: cand_fp,
+        passed,
+        backward,
+        forward,
+        rewrite_safe,
+        read_only,
+        write_safe,
+        findings,
+    }
+}
+
+priv fn blocks_policy(policy: Policy, f: Finding) -> bool {
+    match policy {
+        .Backward | .Transitive => blocks_backward(f),
+        .Forward => blocks_forward(f),
+        .Full => blocks_backward(f) || blocks_forward(f),
+        .Strict => f.status != .Pass,
+        .RewriteSafe => blocks_rewrite(f),
+        .ReadOnly => blocks_read_only(f),
+        .Write => blocks_write(f),
+    }
+}
+
+/// Return only the findings in `r` that block `r.policy`.
+pub fn Report.blocking_findings(r: Report) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    for f in r.findings {
+        if blocks_policy(r.policy, f) {
+            out.push(f.clone())
+        }
+    }
+    out
+}
+
+/// Evaluate compatibility between two `Description`s under an explicit `policy` and optional `history`.
+pub fn check_with(
+    base: shape.Description,
+    cand: shape.Description,
+    policy: Policy,
+    history: Option<History>,
+) -> Report {
+    let bs = Snapshot.from_description(base)
+    let cs = Snapshot.from_description(cand)
+    check_snapshots(bs, cs, policy, history)
+}
+
+/// Evaluate compatibility between two `Describe` types under the default `Backward` policy.
+pub fn check<Base: shape.Describe, Cand: shape.Describe>() -> Report fails { shape.Error } {
+    let bd = shape.describe<Base>()?
+    let cd = shape.describe<Cand>()?
+    check_with(bd, cd, .Backward, .None)
+}
+
+namespace shape
+
+/// Compare two `Description`s and return every structured finding.
+pub fn diff_descriptions(base: Description, cand: Description) -> Vec<shape.compat.Finding> {
+    let bs = shape.compat.Snapshot.from_description(base)
+    let cs = shape.compat.Snapshot.from_description(cand)
+    shape.compat.diff_snapshots(bs, cs)
+}
+
+/// Compare two `Describe` types and return every structured finding.
+pub fn diff<Base: Describe, Cand: Describe>() -> Vec<shape.compat.Finding> fails { Error } {
+    let bd = describe<Base>()?
+    let cd = describe<Cand>()?
+    diff_descriptions(bd, cd)
+}

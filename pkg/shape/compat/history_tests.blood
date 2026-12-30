@@ -1,0 +1,26 @@
+namespace shape_compat_history_tests
+
+test "register_json rejects invalid and conflicting history without replacing the saved contract" {
+    let history = shape.compat.History.new()
+    let desc = shape.Model.record("accounts.user").version(1)
+        .field(shape.Field.str("name").id(1))
+        .build()?
+    let published = shape.compat.Snapshot.from_description(desc).with_reserved_ids([7])
+    assert !history.has_model("accounts.user")
+    history.register_json(published.to_json())?
+    assert history.has_model("accounts.user") && !history.has_model("another.user")
+    assert (try history.register_json("{")).is_err()
+    let conflicting = shape.compat.Snapshot.from_description(desc)
+    assert (try history.register_json(conflicting.to_json())).is_err()
+    assert history.versions("accounts.user").len() == 1
+    assert history.get("accounts.user", 1) == .Some(published.clone())
+
+    let next = shape.Model.record("accounts.user").version(2)
+        .field(shape.Field.str("name").id(1))
+        .field(shape.Field.str("alias").id(7).optional())
+        .build()?
+    let candidate = shape.compat.Snapshot.from_description(next)
+    let report = shape.compat.check_snapshots(published, candidate, .Transitive, .Some(history))
+    assert !report.passed
+    assert report.findings.view_of().any { f => f.code == .RetiredIdReused && f.field_id == .Some(7) }
+}

@@ -1,0 +1,362 @@
+namespace shape_compat_versioned_tests
+
+// =========================================================================
+// E7: Single-struct versioned rules (`User.V1`, `User.V2`, `User.V3`)
+// =========================================================================
+
+// Form 1: Single versioned struct with `@derive(shape.Versioned)`
+// Generates `VersionedUser.V1`, `VersionedUser.V2`, `VersionedUser.V3`.
+// Note: `age_new` inherits `id: 3` from `age` and NEVER appears in JSON, schema, or error paths.
+@derive(shape.Versioned)
+@shape.Versioned(name: "accounts.user", version: 3)
+pub struct VersionedUser {
+    @shape.Versioned(id: 1, min_len: 2)
+    pub name: str
+
+    @shape.Versioned(id: 3, min: 18)
+    pub age: u8
+
+    @shape.Versioned(name: "age", version: 2, min: 21)
+    pub age_new: u8
+
+    @shape.Versioned(id: 4, since: 2)
+    pub roles: Vec<str> = []
+}
+
+// Form 2: Separate `@derive(shape.Schema)` structs for V1 and V2
+@derive(shape.Schema, Eq)
+@shape.Schema(name: "accounts.user", version: 1)
+pub struct SeparateUserV1 {
+    @shape.field(id: 1)
+    @shape.str(min_len: 2)
+    pub name: str
+
+    @shape.field(id: 3)
+    @shape.number(min: 18)
+    pub age: u8
+}
+
+@derive(shape.Schema, Eq)
+@shape.Schema(name: "accounts.user", version: 2)
+pub struct SeparateUserV2 {
+    @shape.field(id: 1)
+    @shape.str(min_len: 2)
+    pub name: str
+
+    @shape.field(id: 3)
+    @shape.number(min: 21)
+    pub age: u8
+
+    @shape.field(id: 4, historical_empty: true)
+    pub roles: Vec<str> = []
+}
+
+priv fn make_runtime_user_v1() -> shape.Description fails { shape.Error } {
+    shape.Model.record("accounts.user")
+        .version(1)
+        .field(shape.Field.str("name").id(1).min_len(2))
+        .field(shape.Field.u8("age").id(3).min(18))
+        .build()?
+}
+
+priv fn make_runtime_user_v2() -> shape.Description fails { shape.Error } {
+    shape.Model.record("accounts.user")
+        .version(2)
+        .field(shape.Field.str("name").id(1).min_len(2))
+        .field(shape.Field.u8("age").id(3).min(21))
+        .field(shape.Field.list("roles", .Str).id(4).default_empty())
+        .build()?
+}
+
+priv fn make_versioned_model() -> shape.compat.VersionedModel {
+    shape.compat.VersionedModel.new("accounts.user", 3)
+        .field(shape.compat.VersionedField.str("name").id(1).min_len(2))
+        .field(shape.compat.VersionedField.u8("age").id(3).min(18))
+        .field(shape.compat.VersionedField.u8("age_new").name("age").version(2).min(21))
+        .field(shape.compat.VersionedField.list("roles", .Str).id(4).since(2).default_empty())
+}
+
+// Form 1b: Single versioned struct with `version: 2`, `///` doc comments, and explicit description override.
+/// Account profile with V1 and V2 contracts.
+@derive(shape.Versioned)
+@shape.Versioned(name: "accounts.member", version: 2)
+pub struct VersionedMember {
+    /// Display name from doc comment.
+    @shape.Versioned(id: 1, min_len: 2)
+    pub name: str
+
+    /// Ignored because explicit description overrides.
+    @shape.Versioned(id: 2, min: 18, description: "Minimum legal age.")
+    pub age: u8
+
+    @shape.Versioned(name: "age", version: 2, min: 21, description: "V2 adult age.")
+    pub age_v2: u8
+
+    /// Assigned workspace roles.
+    @shape.Versioned(id: 3, since: 2)
+    pub roles: Vec<str> = []
+}
+
+test "E7: @derive(shape.Versioned) generates User.V1, User.V2, User.V3 with ages 17..21, inherited tag, and no age_new" {
+    let ages: [u8; 5] = [17, 18, 19, 20, 21]
+    for age in ages {
+        let raw = r#"{"name":"Ada","age":"#
+        raw.push(std.json.encode(age.to_u64()))
+        raw.push("}")
+
+        let r1 = try shape.parse<VersionedUser.V1>(raw)
+        let r2 = try shape.parse<VersionedUser.V2>(raw)
+        let r3 = try shape.parse<VersionedUser.V3>(raw)
+
+        // V1 accepts 18..21; V2 and V3 (inheriting V2) accept only 21.
+        assert r1.is_ok() == (age >= 18)
+        assert r2.is_ok() == (age >= 21)
+        assert r3.is_ok() == (age >= 21)
+
+        if r2 is .Err(err) {
+            assert err.issues.len() == 1
+            assert err.issues[0].path == "/age"
+            assert err.issues[0].code == .Min
+        }
+        if r3 is .Err(err) {
+            assert err.issues.len() == 1
+            assert err.issues[0].path == "/age"
+            assert err.issues[0].code == .Min
+        }
+    }
+
+    // V1 parses age 19, exposes one `.age` property, emits no `age_new` or `roles`.
+    let u1 = shape.parse<VersionedUser.V1>(r#"{"name":"Ada","age":19}"#)?
+    assert u1.name == "Ada"
+    assert u1.age == 19
+    let j1 = std.json.encode(u1)
+    assert j1 == r#"{"name":"Ada","age":19}"#
+    assert !j1.contains("age_new")
+    assert !j1.contains("roles")
+
+    // V2 fills missing `roles` with `[]`, rejects explicit `null`, and preserves explicit roles.
+    let u2_def = shape.parse<VersionedUser.V2>(r#"{"name":"Ada","age":25}"#)?
+    assert u2_def.age == 25
+    assert u2_def.roles.len() == 0
+    assert std.json.encode(u2_def) == r#"{"name":"Ada","age":25,"roles":[]}"#
+
+    let u2_roles = shape.parse<VersionedUser.V2>(r#"{"name":"Ada","age":25,"roles":["editor"]}"#)?
+    assert u2_roles.roles.len() == 1
+    assert u2_roles.roles[0] == "editor"
+    assert std.json.encode(u2_roles) == r#"{"name":"Ada","age":25,"roles":["editor"]}"#
+
+    let u2_null = try shape.parse<VersionedUser.V2>(r#"{"name":"Ada","age":25,"roles":null}"#)
+    assert u2_null.is_err()
+
+    // Check inherited numeric tag `id: 3` on V1, V2, V3 descriptions and NO `age_new` in schema!
+    let d1 = shape.describe<VersionedUser.V1>()?
+    let d2 = shape.describe<VersionedUser.V2>()?
+    let d3 = shape.describe<VersionedUser.V3>()?
+    assert !std.json.encode(d2.render(.Draft2020_12)?).contains("age_new")
+    assert !std.json.encode(d3.render(.Draft2020_12)?).contains("age_new")
+
+    if d2.find_def("accounts.user") is .Some(ts2) {
+        if ts2.kind is .Record { fields, .. } {
+            assert fields.len() == 3
+            assert fields[1].name == "age"
+            assert fields[1].id() == .Some(3)
+            assert fields[1].constraints.min == .Some("21")
+        } else { assert false }
+    } else { assert false }
+
+    if d3.find_def("accounts.user") is .Some(ts3) {
+        if ts3.kind is .Record { fields, .. } {
+            assert fields[1].id() == .Some(3)
+            assert fields[1].constraints.min == .Some("21")
+        } else { assert false }
+    } else { assert false }
+
+    // Compat diff directly on generated `VersionedUser.V1` -> `VersionedUser.V2` catches min 18 -> 21!
+    let changes = shape.diff<VersionedUser.V1, VersionedUser.V2>()?
+    assert changes.len() > 0
+    let rep = shape.compat.check<VersionedUser.V1, VersionedUser.V2>()?
+    assert !rep.backward
+    assert d1.effective_historical_default("accounts.user", "age") == .Unknown
+    assert d2.effective_historical_default("accounts.user", "roles") == .EmptyList
+}
+
+test "E7: @derive(shape.Versioned) with version: 2 compiles cleanly and preserves /// docs and description overrides" {
+    let m1 = shape.parse<VersionedMember.V1>(r#"{"name":"Ada","age":19}"#)?
+    assert m1.name == "Ada" && m1.age == 19
+    assert (try shape.parse<VersionedMember.V2>(r#"{"name":"Ada","age":19}"#)).is_err()
+
+    let m2 = shape.parse<VersionedMember.V2>(r#"{"name":"Ada","age":21}"#)?
+    assert m2.age == 21 && m2.roles.len() == 0
+
+    // Version 2's V3 slot aliases V2 cleanly without breaking compile-time outputs.
+    let m3 = shape.parse<VersionedMember.V3>(r#"{"name":"Ada","age":21}"#)?
+    assert m3.age == 21 && m3.roles.len() == 0
+    assert (try shape.parse<VersionedMember.V3>(r#"{"name":"Ada","age":19}"#)).is_err()
+
+    let d1 = shape.describe<VersionedMember.V1>()?
+    let d2 = shape.describe<VersionedMember.V2>()?
+    if d1.find_def("accounts.member") is .Some(ts1) {
+        assert ts1.version_number == 1
+        assert ts1.metadata.description == .Some("Account profile with V1 and V2 contracts.")
+        if ts1.kind is .Record { fields, .. } {
+            assert fields.len() == 2
+            assert fields[0].metadata.description == .Some("Display name from doc comment.")
+            assert fields[1].metadata.description == .Some("Minimum legal age.")
+        } else { assert false }
+    } else { assert false }
+
+    if d2.find_def("accounts.member") is .Some(ts2) {
+        assert ts2.version_number == 2
+        if ts2.kind is .Record { fields, .. } {
+            assert fields.len() == 3
+            assert fields[1].metadata.description == .Some("V2 adult age.")
+            assert fields[2].metadata.description == .Some("Assigned workspace roles.")
+        } else { assert false }
+    } else { assert false }
+}
+
+test "E7: all three model forms agree on identical inputs, missing/null roles, constraints, and historical defaults" {
+    let vm = make_versioned_model()
+    let rt_v1 = make_runtime_user_v1()?
+    let rt_v2 = make_runtime_user_v2()?
+
+    let sep_v1_desc = shape.describe<SeparateUserV1>()?
+    let sep_v2_desc = shape.describe<SeparateUserV2>()?
+    let gen_v1_desc = shape.describe<VersionedUser.V1>()?
+    let gen_v2_desc = shape.describe<VersionedUser.V2>()?
+    let vm_v1_desc = vm.describe_version(1)?
+    let vm_v2_desc = vm.describe_version(2)?
+
+    // Generated descriptions match runtime models across all 3 forms.
+    assert gen_v1_desc == rt_v1
+    assert gen_v1_desc == vm_v1_desc
+    assert gen_v1_desc == sep_v1_desc
+
+    assert gen_v2_desc == rt_v2
+    assert gen_v2_desc == vm_v2_desc
+    assert gen_v2_desc.effective_historical_default("accounts.user", "roles") == .EmptyList
+    assert sep_v2_desc.effective_historical_default("accounts.user", "roles") == .EmptyList
+    assert rt_v2.effective_historical_default("accounts.user", "roles") == .EmptyList
+
+    // Identical accept/reject verdicts for ages 17..21 and missing/null roles across all 3 forms.
+    let cases: [str; 7] = [
+        r#"{"name":"Ada","age":17}"#,
+        r#"{"name":"Ada","age":18}"#,
+        r#"{"name":"Ada","age":19}"#,
+        r#"{"name":"Ada","age":20}"#,
+        r#"{"name":"Ada","age":21}"#,
+        r#"{"name":"Ada","age":25,"roles":["editor"]}"#,
+        r#"{"name":"Ada","age":25,"roles":null}"#,
+    ]
+    for raw in cases {
+        let v1_gen = (try shape.parse<VersionedUser.V1>(raw)).is_ok()
+        let v1_sep = (try shape.parse<SeparateUserV1>(raw)).is_ok()
+        let v1_rt = rt_v1.is_valid_json(raw)
+        let v1_vm = vm.is_valid_json(1, raw)
+        assert v1_gen == v1_sep
+        assert v1_gen == v1_rt
+        assert v1_gen == v1_vm
+
+        let v2_gen = (try shape.parse<VersionedUser.V2>(raw)).is_ok()
+        let v2_sep = (try shape.parse<SeparateUserV2>(raw)).is_ok()
+        let v2_rt = rt_v2.is_valid_json(raw)
+        let v2_vm = vm.is_valid_json(2, raw)
+        assert v2_gen == v2_sep
+        assert v2_gen == v2_rt
+        assert v2_gen == v2_vm
+    }
+}
+
+priv fn check_v2_has_name_ada(v: std.json.Value) -> bool {
+    match v.get_view("name") {
+        .Some(n) => n.as_str() == .Some("Ada"),
+        .None => false,
+    }
+}
+
+test "E7: VersionedModel rejects conflicting tags, duplicate revisions, unsupported versions, and runs per-version callbacks" {
+    // 1. Conflicting tag on same canonical key (`id: 3` vs `id: 4` on `age`) -> rejected!
+    let conflict_tag = shape.compat.VersionedModel.new("accounts.user", 2)
+        .field(shape.compat.VersionedField.u8("age").id(3).min(18))
+        .field(shape.compat.VersionedField.u8("age_new").name("age").id(4).version(2).min(21))
+    assert (try conflict_tag.validate_declarations()).is_err()
+
+    // 2. Omitting `version: 2` on second declaration of `age` -> duplicate active field rejected!
+    let dup_active = shape.compat.VersionedModel.new("accounts.user", 2)
+        .field(shape.compat.VersionedField.u8("age").min(18))
+        .field(shape.compat.VersionedField.u8("age_new").name("age").min(21))
+    assert (try dup_active.validate_declarations()).is_err()
+
+    // 3. Supplying same revision twice -> rejected!
+    let dup_rev = shape.compat.VersionedModel.new("accounts.user", 2)
+        .field(shape.compat.VersionedField.u8("age").min(18))
+        .field(shape.compat.VersionedField.u8("age_a").name("age").version(2).min(20))
+        .field(shape.compat.VersionedField.u8("age_b").name("age").version(2).min(21))
+    assert (try dup_rev.validate_declarations()).is_err()
+
+    // 4. Unsupported versions (0 and > max_version) -> rejected!
+    let vm = make_versioned_model()
+        .version_check(2, check_v2_has_name_ada, "V2 requires name Ada")
+    assert (try vm.describe_version(0)).is_err()
+    assert (try vm.describe_version(4)).is_err()
+
+    // 5. Per-version callback runs ONLY on V2 (not V1 or V3).
+    let grace_25 = r#"{"name":"Grace","age":25}"#
+    assert vm.is_valid_json(1, grace_25)
+    assert !vm.is_valid_json(2, grace_25)
+    assert vm.is_valid_json(3, grace_25)
+
+    // 6. Output JSON never contains `age_new` and materializes V2 default `roles: []`.
+    let parsed_v2 = vm.parse_json_value(2, r#"{"name":"Ada","age":25}"#)?
+    let out_str = std.json.encode(parsed_v2)
+    assert !out_str.contains("age_new")
+    assert out_str.contains("roles")
+}
+
+@derive(shape.Descriptor)
+priv struct UserChange {
+    before: VersionedUser.V1
+    after: VersionedUser.V2
+}
+
+test "one description refuses two generated versions with the same contract name" {
+    let .Err(err) = try shape.describe<UserChange>() else { assert false; return }
+    assert err.issues[0].code == .UnsupportedProfile
+    assert err.issues[0].message.contains("accounts.user")
+}
+
+test "VersionedModel enforces aliases, scalar bounds and optional fields under deny_unknown" {
+    let model = shape.compat.VersionedModel.new("ledger.entry", 2)
+        .deny_unknown()
+        .field(shape.compat.VersionedField.u32("count").id(1).max(10))
+        .field(shape.compat.VersionedField.i64("delta").id(2).min(-5))
+        .field(shape.compat.VersionedField.str("label").id(3).alias("name").max_len(3).description("Short label"))
+        .field(shape.compat.VersionedField.bool("flag").id(4).since(2).optional())
+    let original = r#"{"count":10,"delta":-5,"name":"Ada"}"#
+    let newer = r#"{"count":10,"delta":-5,"label":"Ada","flag":false}"#
+    let parsed = model.parse_json_value(2, original)?
+    assert std.json.encode(parsed) == r#"{"count":10,"delta":-5,"label":"Ada"}"#
+    assert model.is_valid_json(1, original) && !model.is_valid_json(1, newer)
+    assert model.is_valid_json(2, newer)
+    assert model.is_valid_json(2, newer.replace("false", "null"))
+    for invalid in [
+        newer.replace("10", "11"),
+        newer.replace("-5", "-6"),
+        newer.replace("Ada", "Adam"),
+        newer.replace("false", "1"),
+        newer.replace("flag", "unknown"),
+        newer.replace(r#""flag":false"#, r#""name":"Ada""#),
+    ] {
+        assert !model.is_valid_json(2, invalid)
+    }
+
+    let before = model.snapshot_version(1)?
+    let after = model.snapshot_version(2)?
+    let .Some(def) = after.find_def("ledger.entry") else { assert false; return }
+    let .Record { fields, deny_unknown_fields } = def.kind else { assert false; return }
+    assert deny_unknown_fields && fields.len() == 4
+    assert fields[2].metadata.description == .Some("Short label")
+    assert fields[3].historical_default == .Absent
+    let report = shape.compat.check_snapshots(before, after, .Full, .None)
+    assert report.backward && !report.forward && !report.passed
+}

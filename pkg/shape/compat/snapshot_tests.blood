@@ -1,0 +1,266 @@
+namespace shape_compat_snapshot_tests
+
+// =========================================================================
+// E1, E4, E5: Durable versioned Snapshot, wire_fingerprint, History
+// =========================================================================
+
+@derive(shape.Schema, Eq)
+@shape.Schema(name: "accounts.profile", version: 1, description: "Initial profile docs.")
+pub struct ProfileDocV1 {
+    @shape.field(id: 1, description: "Display name.")
+    @shape.str(min_len: 2)
+    pub name: str
+
+    @shape.field(id: 2, description: "Legacy nickname.")
+    pub nick: Option<str>
+}
+
+@derive(shape.Schema, Eq)
+@shape.Schema(name: "accounts.profile", version: 1, description: "Updated documentation only.")
+pub struct ProfileDocV1Edited {
+    @shape.field(id: 1, title: "Full Name", description: "Revised prose.")
+    @shape.str(min_len: 2)
+    pub name: str
+
+    @shape.field(id: 2, description: "Now deprecated.", deprecated: true)
+    pub nick: Option<str>
+}
+
+test "E1/E4: Snapshot JSON round-trip is deterministic and wire_fingerprint ignores docs and deprecated" {
+    let s1 = shape.compat.Snapshot.from_type<ProfileDocV1>()?
+    let s2 = shape.compat.Snapshot.from_type<ProfileDocV1Edited>()?
+
+    // Documentation & deprecated edits MUST leave wire_fingerprint unchanged.
+    assert shape.compat.wire_fingerprint(s1) == shape.compat.wire_fingerprint(s2)
+
+    // Snapshot JSON round-trip preserves exact struct equality and wire_fingerprint.
+    let raw1 = s1.to_json()
+    let raw1_again = s1.to_json()
+    assert raw1 == raw1_again
+
+    let decoded = shape.compat.Snapshot.from_json(raw1)?
+    assert decoded == s1
+    assert shape.compat.wire_fingerprint(decoded) == shape.compat.wire_fingerprint(s1)
+    assert decoded.snapshot_format_version == shape.compat.SNAPSHOT_FORMAT_VERSION
+    assert decoded.model_name == "accounts.profile"
+    assert decoded.model_version == 1
+}
+
+test "E1: wire_fingerprint changes on normalization, validation order, and constraint edits" {
+    let base_desc = shape.Model.record("accounts.user")
+        .version(1)
+        .field(shape.Field.str("name").id(1).min_len(2))
+        .build()?
+    let s_base = shape.compat.Snapshot.from_description(base_desc)
+    let s_trim = shape.compat.Snapshot.from_description(base_desc)
+        .with_field_normalizations("name", [.Trim])
+    let s_trim_lower = shape.compat.Snapshot.from_description(base_desc)
+        .with_field_normalizations("name", [.Trim, .ToLower])
+    let s_lower_trim = shape.compat.Snapshot.from_description(base_desc)
+        .with_field_normalizations("name", [.ToLower, .Trim])
+    let s_vord_a = shape.compat.Snapshot.from_description(base_desc)
+        .with_field_validation_order("name", ["min_len", "ascii"])
+    let s_vord_b = shape.compat.Snapshot.from_description(base_desc)
+        .with_field_validation_order("name", ["ascii", "min_len"])
+
+    assert shape.compat.wire_fingerprint(s_base) != shape.compat.wire_fingerprint(s_trim)
+    assert shape.compat.wire_fingerprint(s_trim) != shape.compat.wire_fingerprint(s_trim_lower)
+    assert shape.compat.wire_fingerprint(s_trim_lower) != shape.compat.wire_fingerprint(s_lower_trim)
+    assert shape.compat.wire_fingerprint(s_vord_a) != shape.compat.wire_fingerprint(s_vord_b)
+
+    // Round-trip preserves ordered normalizations and validation_order.
+    let rt = shape.compat.Snapshot.from_json(s_trim_lower.to_json())?
+    assert rt == s_trim_lower
+    assert shape.compat.wire_fingerprint(rt) == shape.compat.wire_fingerprint(s_trim_lower)
+}
+
+test "E5: clean consumer reads older snapshot JSON, ignores unknown optional fields, and refuses unsupported required features" {
+    let old_json = """
+        {
+            "snapshot_format_version": 1,
+            "model_name": "legacy.order",
+            "model_version": 1,
+            "future_optional_hint": "safe-to-ignore",
+            "root": {"kind": "named", "id": "legacy.order"},
+            "codec": {"codec": "json", "layout": "named", "order_sensitive": false, "extra_codec_hint": 42},
+            "defs": [
+                {
+                    "id": "legacy.order",
+                    "name": "order",
+                    "version": 1,
+                    "kind": "record",
+                    "deny_unknown_fields": false,
+                    "fields": [
+                        {
+                            "name": "total",
+                            "wire_name": "total",
+                            "id": 1,
+                            "ty": {"kind": "int", "signed": false, "bits": 64},
+                            "presence": "required",
+                            "default_value": {"kind": "none"},
+                            "historical_default": {"kind": "unknown"},
+                            "constraints": {"min": "0"},
+                            "metadata": {"description": "Order total in cents."},
+                            "future_field_annotation": true
+                        }
+                    ],
+                    "metadata": {}
+                }
+            ],
+            "required_features": ["snapshot_v1", "named_fields"]
+        }
+    """
+    let loaded = shape.compat.Snapshot.from_json(old_json)?
+    assert loaded.model_name == "legacy.order"
+    assert loaded.model_version == 1
+    assert loaded.defs.len() == 1
+
+    // Unsupported required feature MUST be refused with a typed Error.
+    let bad_feature = """
+        {
+            "snapshot_format_version": 1,
+            "model_name": "legacy.order",
+            "model_version": 2,
+            "root": {"kind": "named", "id": "legacy.order"},
+            "defs": [],
+            "required_features": ["quantum_compression_v9"]
+        }
+    """
+    let err_feat = try shape.compat.Snapshot.from_json(bad_feature)
+    assert err_feat.is_err()
+    if err_feat is .Err(e) {
+        assert e.issues.len() == 1
+        assert e.issues[0].code == .UnsupportedProfile
+        assert e.issues[0].path == "/required_features"
+    }
+
+    // Unsupported snapshot_format_version MUST be refused with a typed Error.
+    let bad_ver = """
+        {
+            "snapshot_format_version": 99,
+            "model_name": "legacy.order",
+            "model_version": 1,
+            "root": {"kind": "named", "id": "legacy.order"},
+            "defs": [],
+            "required_features": []
+        }
+    """
+    let err_ver = try shape.compat.Snapshot.from_json(bad_ver)
+    assert err_ver.is_err()
+    if err_ver is .Err(e) {
+        assert e.issues[0].code == .UnsupportedProfile
+        assert e.issues[0].path == "/snapshot_format_version"
+    }
+}
+
+test "E4/E5: History resolves versions and refuses conflicting definitions at the same (model_name, version)" {
+    let hist = shape.compat.History.new()
+    let v1 = shape.compat.Snapshot.from_type<ProfileDocV1>()?
+    let v1_doc_edit = shape.compat.Snapshot.from_type<ProfileDocV1Edited>()?
+
+    hist.register(v1.clone())?
+    // Doc-only update at the same version has identical wire_fingerprint -> allowed.
+    hist.register(v1_doc_edit.clone())?
+    assert hist.get("accounts.profile", 1).is_some()
+
+    // Conflicting decoding contract claiming the same (model_name, version) -> refused!
+    let conflicting = shape.Model.record("accounts.profile")
+        .version(1)
+        .field(shape.Field.str("name").id(1).min_len(5))
+        .build()?
+    let res = try hist.register_description(conflicting)
+    assert res.is_err()
+}
+
+test "snapshot refuses invalid numeric widths before narrowing" {
+    let source = r#"{"snapshot_format_version":1,"model_name":"counter","root":{"kind":"int","bits":64}}"#
+    assert (try shape.compat.Snapshot.from_json(source)).is_ok()
+    for bits in ["256", "-1", "3", "null"] {
+        let raw = source.replace("64", bits)
+        let .Err(err) = try shape.compat.Snapshot.from_json(raw) else { assert false; return }
+        assert err.issues[0].path == "/root/bits"
+    }
+}
+
+test "snapshot refuses malformed required feature declarations" {
+    let source = r#"{"snapshot_format_version":1,"model_name":"counter","root":{"kind":"int"},"required_features":[]}"#
+    for features in [r#""future""#, "[42]", r#"["snapshot_v1",true]"#] {
+        let raw = source.replace("[]", features)
+        let .Err(err) = try shape.compat.Snapshot.from_json(raw) else { assert false; return }
+        assert err.issues[0].path == "/required_features"
+    }
+}
+
+test "snapshot refuses unresolved or duplicate type definitions" {
+    let source = r#"{"snapshot_format_version":1,"model_name":"event","root":{"kind":"named","id":"event"},"defs":[]}"#
+    let def = r#"{"kind":"record","id":"event"}"#
+    assert (try shape.compat.Snapshot.from_json(source.replace("[]", "[$def]"))).is_ok()
+    let duplicate = source.replace("[]", "[$def,$def]")
+    let nested = source.replace("[]", r#"[{"kind":"record","id":"event","fields":[{"name":"data","ty":{"kind":"named","id":"other"}}]}]"#)
+    for raw in [source, duplicate, nested] {
+        let .Err(err) = try shape.compat.Snapshot.from_json(raw) else { assert false; return }
+        assert err.issues[0].path == "/defs"
+    }
+}
+
+priv fn add_prefix(mut code: str) {
+    code = "ID-$code"
+}
+
+priv fn valid_code(code: str) -> bool {
+    code.starts_with("ID-")
+}
+
+@derive(shape.Schema)
+@shape.Schema(name: "directory.entry", version: 3)
+priv struct Entry {
+    label: str
+    @shape.field(id: 7, name: "publicCode", since: 2, version: 3, check: valid_code, transform: add_prefix)
+    code: str
+}
+
+test "from_schema preserves the right field slot, hook flags and revision metadata" {
+    let entry = shape.parse<Entry>(r#"{"label":"Ada","publicCode":"7"}"#)?
+    assert entry.code == "ID-7"
+    let snap = shape.compat.Snapshot.from_schema<Entry>()?
+    let .Some(def) = snap.find_def("directory.entry") else { assert false; return }
+    let .Record { fields, .. } = def.kind else { assert false; return }
+    assert fields[0].since.is_none()
+    assert !fields[0].has_custom_transform && !fields[0].has_custom_check
+    assert fields[1].wire_name == "publicCode" && fields[1].id == .Some(7)
+    assert fields[1].since == .Some(2) && fields[1].field_version == .Some(3)
+    assert fields[1].has_custom_transform && fields[1].has_custom_check
+    assert fields[1].custom_transform_revision == 1 && fields[1].custom_check_revision == 1
+    assert shape.compat.Snapshot.from_json(snap.to_json())? == snap
+}
+
+test "snapshot round trip preserves supplemental facts and compares required contracts" {
+    let source = shape.compat.Snapshot.from_type<ProfileDocV1>()?
+    let annotated = source.clone()
+        .with_optional_feature("editor_hints")
+        .with_optional_feature("editor_hints")
+        .with_reference_bytes([0, 15, 255])
+        .with_field_since("nick", 1)
+    assert annotated.optional_features == ["editor_hints"]
+    assert annotated.reference_bytes_hex == .Some("000fff")
+    assert shape.compat.wire_fingerprint(source) == shape.compat.wire_fingerprint(annotated)
+
+    let enriched = annotated
+        .with_checksum_scope("stored_bytes")
+        .with_model_transform(2)
+        .with_model_check(3)
+        .with_field_custom_check("nick", 4)
+        .with_reserved_ids([7, 7, 8])
+    let restored = shape.compat.Snapshot.from_json(enriched.to_json())?
+    assert restored == enriched
+    let .Some(def) = restored.find_def("accounts.profile") else { assert false; return }
+    assert def.reserved_ids == [7, 8]
+    assert def.model_transform_revision == 2 && def.model_check_revision == 3
+    let .Record { fields, .. } = def.kind else { assert false; return }
+    assert fields[1].since == .Some(1) && fields[1].custom_check_revision == 4
+
+    let report = shape.compat.check_snapshots(source, restored, .Full, .None)
+    assert !report.passed && report.source_fingerprint != report.target_fingerprint
+    assert report.findings.view_of().any { f => f.code == .OrderChanged && f.path == "/codec" }
+    assert report.findings.view_of().any { f => f.code == .UnknownTransform && f.path == "/nick" }
+}

@@ -1,0 +1,161 @@
+namespace shape.compat
+
+// --- In-memory format history & registry resolver (E4, E5, E6) ---
+
+/// Record of a numeric field tag that was retired or reserved in an earlier version.
+@derive(Eq, Show)
+pub struct RetiredId {
+    pub id: u32
+    pub retired_by_version: u32
+    pub original_field: str
+}
+
+priv struct HistoryEntry {
+    pub snapshot: Snapshot
+    pub fingerprint: str
+}
+
+/// Pure in-memory format history keyed by `(model_name, model_version)`.
+/// No networking or filesystem I/O; suitable for `caps: []` libraries and tests.
+pub struct History {
+    priv entries: Vec<HistoryEntry> = []
+}
+
+pub fn History.new() -> History {
+    History {}
+}
+
+/// Register a `Snapshot` in `h`.
+/// Refuses conflicting definitions claiming the same `(model_name, model_version)`
+/// with a different `wire_fingerprint`.
+pub fn History.register(mut h: History, move snap: Snapshot) fails { shape.Error } {
+    let fp = wire_fingerprint(snap)
+    for entry in mut h.entries {
+        if entry.snapshot.model_name == snap.model_name && entry.snapshot.model_version == snap.model_version {
+            if entry.fingerprint != fp {
+                fail shape.Error.single(
+                    "/${snap.model_name}",
+                    .UnsupportedProfile,
+                    "conflicting definitions for `${snap.model_name}` version ${snap.model_version}: wire fingerprints differ",
+                )
+            }
+            // Identical decoding contract (e.g. doc-only update): keep updated snapshot.
+            entry.snapshot = move snap
+            return
+        }
+    }
+    h.entries.push(HistoryEntry { snapshot: move snap, fingerprint: fp })
+}
+
+/// Build a `Snapshot` from `d` and register it in `h`.
+pub fn History.register_description(mut h: History, d: shape.Description) fails { shape.Error } {
+    let snap = Snapshot.from_description(d)
+    h.register(move snap)?
+}
+
+/// Decode a `Snapshot` from JSON and register it in `h`.
+pub fn History.register_json(mut h: History, raw: str) fails { shape.Error } {
+    let snap = Snapshot.from_json(raw)?
+    h.register(move snap)?
+}
+
+/// Look up a registered snapshot by `(model_name, version)`.
+pub fn History.get(h: History, model_name: str, version: u32) -> Option<Snapshot> {
+    for entry in h.entries {
+        if entry.snapshot.model_name == model_name && entry.snapshot.model_version == version {
+            return .Some(entry.snapshot.clone())
+        }
+    }
+    .None
+}
+
+/// Return all registered snapshots for `model_name`, sorted ascending by `model_version`.
+pub fn History.versions(h: History, model_name: str) -> Vec<Snapshot> {
+    let out: Vec<Snapshot> = []
+    for entry in h.entries {
+        if entry.snapshot.model_name == model_name {
+            out.push(entry.snapshot.clone())
+        }
+    }
+    out.sort_by { a, b =>
+        if a.model_version < b.model_version {
+            .Less
+        } else if a.model_version > b.model_version {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    out
+}
+
+/// Return `true` if `h` contains any snapshot for `model_name`.
+pub fn History.has_model(h: History, model_name: str) -> bool {
+    for entry in h.entries {
+        if entry.snapshot.model_name == model_name { return true }
+    }
+    false
+}
+
+priv fn root_record_fields(s: Snapshot) -> Vec<FieldSnapshot> {
+    let .Some(def) = s.find_def(s.model_name) else { return [] }
+    match def.kind {
+        .Record { fields, .. } => fields,
+        _ => [],
+    }
+}
+
+priv fn root_reserved_ids(s: Snapshot) -> Vec<u32> {
+    let .Some(def) = s.find_def(s.model_name) else { return [] }
+    def.reserved_ids
+}
+
+priv fn snapshot_has_field_id(s: Snapshot, id: u32) -> bool {
+    for f in root_record_fields(s) {
+        if f.id == .Some(id) { return true }
+    }
+    false
+}
+
+priv fn push_retired_unique(mut out: Vec<RetiredId>, item: RetiredId) {
+    for prev in out {
+        if prev.id == item.id { return }
+    }
+    out.push(item.clone())
+}
+
+/// Collect all field IDs that were reserved or retired before `candidate_version`.
+/// An ID is retired if it appeared in some version `v1 < candidate_version` and was
+/// absent in a later version `v2` (`v1 < v2 < candidate_version`), or if it was
+/// explicitly listed in `reserved_ids` of any version `<= candidate_version`.
+pub fn History.retired_ids(h: History, model_name: str, candidate_version: u32) -> Vec<RetiredId> {
+    let vers = h.versions(model_name)
+    let out: Vec<RetiredId> = []
+    for i in 0..vers.len() {
+        let v = vers[i]
+        if v.model_version > candidate_version { continue }
+        for rid in root_reserved_ids(v) {
+            push_retired_unique(mut out, RetiredId {
+                id: rid,
+                retired_by_version: v.model_version,
+                original_field: "(reserved)",
+            })
+        }
+        if v.model_version >= candidate_version { continue }
+        for f in root_record_fields(v) {
+            let .Some(fid) = f.id else { continue }
+            for j in (i + 1)..vers.len() {
+                if vers[j].model_version >= candidate_version { break }
+                if !snapshot_has_field_id(vers[j], fid) {
+                    push_retired_unique(mut out, RetiredId {
+                        id: fid,
+                        retired_by_version: vers[j].model_version,
+                        original_field: f.wire_name.clone(),
+                    })
+                    break
+                }
+            }
+        }
+    }
+    out
+}

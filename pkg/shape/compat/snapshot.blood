@@ -1,0 +1,646 @@
+namespace shape.compat
+
+// --- Durable versioned schema snapshots & wire_fingerprint (E1, E4, E5) ---
+
+/// Current durable snapshot container format version.
+/// Versioned independently of any application model, physical container, or Shape release.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 1
+
+/// Ordered pre-validation normalization step recorded in a durable snapshot.
+@derive(Eq, Show)
+pub enum NormStep {
+    Trim,
+    ToLower,
+    ToUpper,
+    Nfc,
+    Custom { name: str, revision: u32 },
+}
+
+/// Codec and physical/logical layout metadata carried by a snapshot.
+@derive(Eq, Show)
+pub struct CodecMeta {
+    pub codec: str = "json"
+    pub layout: str = "named"
+    pub order_sensitive: bool = false
+    pub endian: Option<str> = .None
+    pub packing: Option<str> = .None
+    pub checksum_scope: Option<str> = .None
+}
+
+/// Durable snapshot of one field in a record or enum variant.
+@derive(Eq)
+pub struct FieldSnapshot {
+    pub name: str
+    pub wire_name: str
+    pub alias: Option<str> = .None
+    pub id: Option<u32> = .None
+    pub since: Option<u32> = .None
+    pub field_version: Option<u32> = .None
+    pub ty: shape.TypeRef
+    pub presence: shape.Presence
+    pub omit_empty: bool = false
+    pub default_value: shape.DefaultValue = .None
+    pub historical_default: shape.HistoricalDefault = .Unknown
+    pub constraints: shape.Constraints = shape.Constraints {}
+    pub normalizations: Vec<NormStep> = []
+    pub validation_order: Vec<str> = []
+    pub has_custom_check: bool = false
+    pub custom_check_revision: u32 = 0
+    pub has_custom_transform: bool = false
+    pub custom_transform_revision: u32 = 0
+    pub metadata: shape.Metadata = shape.Metadata {}
+}
+
+/// Durable snapshot of one enum variant.
+@derive(Eq)
+pub struct VariantSnapshot {
+    pub name: str
+    pub wire_name: str
+    pub id: Option<u32> = .None
+    pub fields: Vec<FieldSnapshot> = []
+    pub metadata: shape.Metadata = shape.Metadata {}
+}
+
+/// Durable snapshot of a type definition's shape.
+@derive(Eq)
+pub enum TypeKindSnapshot {
+    Record { fields: Vec<FieldSnapshot>, deny_unknown_fields: bool },
+    Enum { variants: Vec<VariantSnapshot>, tag: Option<str>, deny_unknown_fields: bool },
+    Value { inner: shape.TypeRef, format: Option<str>, constraints: shape.Constraints },
+}
+
+/// Durable snapshot of one named type definition in a model graph.
+@derive(Eq)
+pub struct TypeSnapshot {
+    pub id: str
+    pub name: str
+    pub version: u32 = 0
+    pub kind: TypeKindSnapshot
+    pub metadata: shape.Metadata = shape.Metadata {}
+    pub has_model_check: bool = false
+    pub model_check_revision: u32 = 0
+    pub has_model_transform: bool = false
+    pub model_transform_revision: u32 = 0
+    pub reserved_ids: Vec<u32> = []
+    pub reserved_names: Vec<str> = []
+}
+
+/// Durable, versioned format history snapshot for a Shape model.
+@derive(Eq)
+pub struct Snapshot {
+    pub snapshot_format_version: u32 = SNAPSHOT_FORMAT_VERSION
+    pub model_name: str
+    pub model_version: u32 = 1
+    pub root: shape.TypeRef
+    pub codec: CodecMeta = CodecMeta {}
+    pub defs: Vec<TypeSnapshot> = []
+    pub required_features: Vec<str> = []
+    pub optional_features: Vec<str> = []
+    pub reference_bytes_hex: Option<str> = .None
+}
+
+// --- Building snapshots from Descriptions and typed models ---
+
+priv fn field_snapshot_from(
+    d: shape.Description,
+    type_id: str,
+    variant_name: Option<str>,
+    f: shape.FieldSchema,
+) -> FieldSnapshot {
+    let hist = match d.variant_historical_default(type_id, variant_name, f.name) {
+        .Some(explicit) => explicit,
+        .None => match f.missing_value {
+            .Some(mv) => if f.presence == .Defaulted && !(f.default_value is .Literal { .. }) {
+                shape.HistoricalDefault.from_json_value(mv)
+            } else {
+                shape.HistoricalDefault.from_field(f)
+            },
+            .None => shape.HistoricalDefault.from_field(f),
+        },
+    }
+    FieldSnapshot {
+        name: f.name.clone(),
+        wire_name: f.wire_name.clone(),
+        alias: f.alias.clone(),
+        id: f.id(),
+        ty: f.ty.clone(),
+        presence: f.presence,
+        omit_empty: f.omit_empty,
+        default_value: f.default_value.clone(),
+        historical_default: hist,
+        constraints: f.constraints.clone(),
+        has_custom_check: f.has_field_check,
+        custom_check_revision: if f.has_field_check { 1 } else { 0 },
+        metadata: f.metadata.clone(),
+    }
+}
+
+priv fn type_snapshot_from(d: shape.Description, ts: shape.TypeSchema) -> TypeSnapshot {
+    let kind: TypeKindSnapshot = match ts.kind {
+        .Record { fields, deny_unknown_fields } => {
+            let out: Vec<FieldSnapshot> = []
+            for f in fields {
+                out.push(field_snapshot_from(d, ts.id, .None, f))
+            }
+            .Record { fields: out, deny_unknown_fields }
+        }
+        .Enum { variants, tag, deny_unknown_fields } => {
+            let out: Vec<VariantSnapshot> = []
+            for v in variants {
+                let vf: Vec<FieldSnapshot> = []
+                for f in v.fields {
+                    vf.push(field_snapshot_from(d, ts.id, .Some(v.name.clone()), f))
+                }
+                out.push(VariantSnapshot {
+                    name: v.name.clone(),
+                    wire_name: v.wire_name.clone(),
+                    fields: vf,
+                    metadata: v.metadata.clone(),
+                })
+            }
+            .Enum { variants: out, tag: tag.clone(), deny_unknown_fields }
+        }
+        .Value { inner, format, constraints } => .Value {
+            inner: inner.clone(),
+            format: format.clone(),
+            constraints: constraints.clone(),
+        },
+    }
+    TypeSnapshot {
+        id: ts.id.clone(),
+        name: ts.name.clone(),
+        version: ts.version_number,
+        kind,
+        metadata: ts.metadata.clone(),
+        has_model_check: ts.has_model_check,
+        model_check_revision: if ts.has_model_check { 1 } else { 0 },
+    }
+}
+
+/// Build a deterministic `Snapshot` from a `Description`.
+pub fn Snapshot.from_description(d: shape.Description) -> Snapshot {
+    let root = d.root().to_owned()
+    let model_name = match root {
+        .Named { id } => id.clone(),
+        _ => "anonymous",
+    }
+    let model_version: u32 = match d.find_def(model_name) {
+        .Some(ts) => if ts.version_number > 0 { ts.version_number } else { 1 },
+        .None => 1,
+    }
+    let defs: Vec<TypeSnapshot> = []
+    for ts in d.defs() {
+        defs.push(type_snapshot_from(d, ts))
+    }
+    Snapshot {
+        snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+        model_name,
+        model_version,
+        root,
+        defs,
+    }
+}
+
+/// Build a deterministic `Snapshot` for any `Describe` type.
+pub fn Snapshot.from_type<T: shape.Describe>() -> Snapshot fails { shape.Error } {
+    let d = shape.describe<T>()?
+    Snapshot.from_description(d)
+}
+
+/// Build a deterministic `Snapshot` for a derived `Schema` type, enriching root record
+/// fields with `@shape.field` metadata (`since`, `version`, `has_transform`, `has_check`).
+pub fn Snapshot.from_schema<T: shape.Describe + shape.field>() -> Snapshot fails { shape.Error } {
+    let snap = Snapshot.from_type<T>()?
+    for def in mut snap.defs {
+        if def.id != snap.model_name { continue }
+        if def.kind is .Record { fields, deny_unknown_fields } {
+            let enriched = fields.clone()
+            for i in 0..enriched.len() {
+                let meta = shape.field.field_meta<T>(i)
+                enriched[i].since = meta.since
+                enriched[i].field_version = meta.version
+                if meta.has_check {
+                    enriched[i].has_custom_check = true
+                    if enriched[i].custom_check_revision == 0 {
+                        enriched[i].custom_check_revision = 1
+                    }
+                }
+                if meta.has_transform {
+                    enriched[i].has_custom_transform = true
+                    if enriched[i].custom_transform_revision == 0 {
+                        enriched[i].custom_transform_revision = 1
+                    }
+                }
+            }
+            def.kind = .Record { fields: enriched, deny_unknown_fields }
+        }
+    }
+    snap
+}
+
+/// Find a type definition inside `s` by ID.
+pub fn Snapshot.find_def(s: Snapshot, id: str) -> Option<TypeSnapshot> {
+    for d in s.defs {
+        if d.id == id { return .Some(d.clone()) }
+    }
+    .None
+}
+
+// --- Fluent snapshot enrichment helpers ---
+
+pub fn Snapshot.with_codec(move s: Snapshot, codec: str, layout: str) -> Snapshot {
+    s.codec.codec = codec.clone()
+    s.codec.layout = layout.clone()
+    s
+}
+
+pub fn Snapshot.with_order_sensitive(move s: Snapshot, order_sensitive: bool) -> Snapshot {
+    s.codec.order_sensitive = order_sensitive
+    s
+}
+
+pub fn Snapshot.with_packing(move s: Snapshot, packing: str) -> Snapshot {
+    s.codec.packing = .Some(packing.clone())
+    s
+}
+
+pub fn Snapshot.with_endian(move s: Snapshot, endian: str) -> Snapshot {
+    s.codec.endian = .Some(endian.clone())
+    s
+}
+
+pub fn Snapshot.with_checksum_scope(move s: Snapshot, scope: str) -> Snapshot {
+    s.codec.checksum_scope = .Some(scope.clone())
+    s
+}
+
+pub fn Snapshot.with_required_feature(move s: Snapshot, feature: str) -> Snapshot {
+    if !s.required_features.contains(feature) {
+        s.required_features.push(feature.clone())
+    }
+    s
+}
+
+pub fn Snapshot.with_optional_feature(move s: Snapshot, feature: str) -> Snapshot {
+    if !s.optional_features.contains(feature) {
+        s.optional_features.push(feature.clone())
+    }
+    s
+}
+
+pub fn Snapshot.with_reference_bytes(move s: Snapshot, bytes: [u8]) -> Snapshot {
+    s.reference_bytes_hex = .Some(std.enc.hex_str(bytes))
+    s
+}
+
+pub fn Snapshot.with_reserved_ids(move s: Snapshot, ids: [u32]) -> Snapshot {
+    for def in mut s.defs {
+        if def.id == s.model_name {
+            for id in ids {
+                if !def.reserved_ids.contains(id) {
+                    def.reserved_ids.push(id)
+                }
+            }
+        }
+    }
+    s
+}
+
+pub fn Snapshot.with_model_transform(move s: Snapshot, revision: u32) -> Snapshot {
+    for def in mut s.defs {
+        if def.id == s.model_name {
+            def.has_model_transform = true
+            def.model_transform_revision = revision
+        }
+    }
+    s
+}
+
+pub fn Snapshot.with_model_check(move s: Snapshot, revision: u32) -> Snapshot {
+    for def in mut s.defs {
+        if def.id == s.model_name {
+            def.has_model_check = true
+            def.model_check_revision = revision
+        }
+    }
+    s
+}
+
+priv fn mutate_root_field(
+    mut s: Snapshot,
+    field_key: str,
+    f: (mut FieldSnapshot) -> (),
+) {
+    for def in mut s.defs {
+        if def.id != s.model_name { continue }
+        if def.kind is .Record { fields, deny_unknown_fields } {
+            let copy = fields.clone()
+            for item in mut copy {
+                if item.wire_name == field_key || item.name == field_key {
+                    f(mut item)
+                }
+            }
+            def.kind = .Record { fields: copy, deny_unknown_fields }
+        }
+    }
+}
+
+pub fn Snapshot.with_field_normalizations(
+    move s: Snapshot,
+    field_key: str,
+    steps: [NormStep],
+) -> Snapshot {
+    mutate_root_field(mut s, field_key) { mut fld =>
+        fld.normalizations = steps.to_vec()
+    }
+    s
+}
+
+pub fn Snapshot.with_field_validation_order(
+    move s: Snapshot,
+    field_key: str,
+    order: [str],
+) -> Snapshot {
+    mutate_root_field(mut s, field_key) { mut fld =>
+        fld.validation_order = order.to_vec()
+    }
+    s
+}
+
+pub fn Snapshot.with_field_since(move s: Snapshot, field_key: str, since: u32) -> Snapshot {
+    mutate_root_field(mut s, field_key) { mut fld =>
+        fld.since = .Some(since)
+    }
+    s
+}
+
+pub fn Snapshot.with_field_custom_transform(
+    move s: Snapshot,
+    field_key: str,
+    revision: u32,
+) -> Snapshot {
+    mutate_root_field(mut s, field_key) { mut fld =>
+        fld.has_custom_transform = true
+        fld.custom_transform_revision = revision
+    }
+    s
+}
+
+pub fn Snapshot.with_field_custom_check(
+    move s: Snapshot,
+    field_key: str,
+    revision: u32,
+) -> Snapshot {
+    mutate_root_field(mut s, field_key) { mut fld =>
+        fld.has_custom_check = true
+        fld.custom_check_revision = revision
+    }
+    s
+}
+
+// --- Deterministic wire_fingerprint over ONLY decoding-relevant facts ---
+
+priv fn fp_tag(mut h: std.hash.Blake3, tag: str) {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(tag.len())
+    b.push_str(tag)
+    h.update(b.view_of())
+}
+
+priv fn fp_u32(mut h: std.hash.Blake3, v: u32) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(v)
+    h.update(b.view_of())
+}
+
+priv fn fp_u64(mut h: std.hash.Blake3, v: u64) {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(v)
+    h.update(b.view_of())
+}
+
+priv fn fp_bool(mut h: std.hash.Blake3, v: bool) {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(if v { 1 } else { 0 })
+    h.update(b.view_of())
+}
+
+priv fn fp_opt_str(mut h: std.hash.Blake3, v: Option<str>) {
+    match v {
+        .Some(s) => { fp_bool(mut h, true); fp_tag(mut h, s) }
+        .None => fp_bool(mut h, false),
+    }
+}
+
+priv fn fp_opt_u32(mut h: std.hash.Blake3, v: Option<u32>) {
+    match v {
+        .Some(n) => { fp_bool(mut h, true); fp_u32(mut h, n) }
+        .None => fp_bool(mut h, false),
+    }
+}
+
+priv fn fp_opt_u64(mut h: std.hash.Blake3, v: Option<u64>) {
+    match v {
+        .Some(n) => { fp_bool(mut h, true); fp_u64(mut h, n) }
+        .None => fp_bool(mut h, false),
+    }
+}
+
+priv fn fp_type_ref(mut h: std.hash.Blake3, ty: shape.TypeRef) {
+    match ty {
+        .Bool => fp_tag(mut h, "bool"),
+        .Str => fp_tag(mut h, "str"),
+        .Int { signed, bits } => {
+            fp_tag(mut h, if signed { "i" } else { "u" })
+            fp_u32(mut h, bits.to_u32())
+        }
+        .Float { bits } => {
+            fp_tag(mut h, "f")
+            fp_u32(mut h, bits.to_u32())
+        }
+        .Vec { item } => {
+            fp_tag(mut h, "vec")
+            fp_type_ref(mut h, item.view())
+        }
+        .Map { value } => {
+            fp_tag(mut h, "map")
+            fp_type_ref(mut h, value.view())
+        }
+        .Nullable { inner } => {
+            fp_tag(mut h, "nullable")
+            fp_type_ref(mut h, inner.view())
+        }
+        .Named { id } => {
+            fp_tag(mut h, "named")
+            fp_tag(mut h, id)
+        }
+    }
+}
+
+priv fn fp_presence(mut h: std.hash.Blake3, p: shape.Presence) {
+    let code: u32 = match p {
+        .Required => 1,
+        .Optional => 2,
+        .Patch => 3,
+        .Defaulted => 4,
+        .OmitEmpty => 5,
+    }
+    fp_u32(mut h, code)
+}
+
+priv fn fp_default(mut h: std.hash.Blake3, d: shape.DefaultValue) {
+    match d {
+        .None => fp_u32(mut h, 0),
+        .Literal { value } => {
+            fp_u32(mut h, 1)
+            fp_tag(mut h, std.json.encode(value))
+        }
+        .Computed => fp_u32(mut h, 2),
+    }
+}
+
+priv fn fp_historical(mut h: std.hash.Blake3, hd: shape.HistoricalDefault) {
+    match hd {
+        .Absent => fp_u32(mut h, 0),
+        .Bool { value } => { fp_u32(mut h, 1); fp_bool(mut h, value) }
+        .Int { value } => { fp_u32(mut h, 2); fp_tag(mut h, std.json.encode(value)) }
+        .Uint { value } => { fp_u32(mut h, 3); fp_u64(mut h, value) }
+        .Float { value } => { fp_u32(mut h, 4); fp_tag(mut h, std.json.encode(value)) }
+        .Str { value } => { fp_u32(mut h, 5); fp_tag(mut h, value) }
+        .EmptyList => fp_u32(mut h, 6),
+        .EmptyMap => fp_u32(mut h, 7),
+        .Unknown => fp_u32(mut h, 8),
+    }
+}
+
+priv fn fp_constraints(mut h: std.hash.Blake3, c: shape.Constraints) {
+    fp_opt_str(mut h, c.min)
+    fp_opt_str(mut h, c.gt)
+    fp_opt_str(mut h, c.max)
+    fp_opt_str(mut h, c.lt)
+    fp_opt_str(mut h, c.multiple_of)
+    fp_opt_u64(mut h, c.min_len)
+    fp_opt_u64(mut h, c.max_len)
+    fp_opt_str(mut h, c.starts_with)
+    fp_opt_str(mut h, c.ends_with)
+    fp_opt_str(mut h, c.contains)
+    fp_bool(mut h, c.not_blank)
+    fp_bool(mut h, c.ascii)
+    fp_bool(mut h, c.alphanumeric)
+    fp_bool(mut h, c.lowercase)
+    fp_bool(mut h, c.uppercase)
+    fp_bool(mut h, c.unique_items)
+    fp_opt_u64(mut h, c.min_items)
+    fp_opt_u64(mut h, c.max_items)
+    match c.items {
+        .Some(inner) => { fp_bool(mut h, true); fp_constraints(mut h, inner.view()) }
+        .None => fp_bool(mut h, false),
+    }
+}
+
+priv fn fp_norm_step(mut h: std.hash.Blake3, step: NormStep) {
+    match step {
+        .Trim => fp_tag(mut h, "trim"),
+        .ToLower => fp_tag(mut h, "to_lower"),
+        .ToUpper => fp_tag(mut h, "to_upper"),
+        .Nfc => fp_tag(mut h, "nfc"),
+        .Custom { name, revision } => {
+            fp_tag(mut h, "custom")
+            fp_tag(mut h, name)
+            fp_u32(mut h, revision)
+        }
+    }
+}
+
+priv fn fp_field(mut h: std.hash.Blake3, f: FieldSnapshot) {
+    // Deliberately excludes `f.metadata` (title, description, deprecated, examples, read/write_only)
+    // and source identifier `f.name` so doc edits and source-only renames do not alter wire_fingerprint.
+    fp_tag(mut h, "field")
+    fp_tag(mut h, f.wire_name)
+    fp_opt_str(mut h, f.alias)
+    fp_opt_u32(mut h, f.id)
+    fp_type_ref(mut h, f.ty)
+    fp_presence(mut h, f.presence)
+    fp_bool(mut h, f.omit_empty)
+    fp_default(mut h, f.default_value)
+    fp_historical(mut h, f.historical_default)
+    fp_constraints(mut h, f.constraints)
+    fp_u64(mut h, f.normalizations.len())
+    for step in f.normalizations {
+        fp_norm_step(mut h, step)
+    }
+    fp_u64(mut h, f.validation_order.len())
+    for vstep in f.validation_order {
+        fp_tag(mut h, vstep)
+    }
+    fp_bool(mut h, f.has_custom_check)
+    fp_u32(mut h, f.custom_check_revision)
+    fp_bool(mut h, f.has_custom_transform)
+    fp_u32(mut h, f.custom_transform_revision)
+}
+
+priv fn fp_type(mut h: std.hash.Blake3, ts: TypeSnapshot) {
+    // Excludes `ts.metadata` (title, description, deprecated, examples).
+    fp_tag(mut h, "type")
+    fp_tag(mut h, ts.id)
+    match ts.kind {
+        .Record { fields, deny_unknown_fields } => {
+            fp_tag(mut h, "record")
+            fp_bool(mut h, deny_unknown_fields)
+            fp_u64(mut h, fields.len())
+            for f in fields { fp_field(mut h, f) }
+        }
+        .Enum { variants, tag, deny_unknown_fields } => {
+            fp_tag(mut h, "enum")
+            fp_opt_str(mut h, tag)
+            fp_bool(mut h, deny_unknown_fields)
+            fp_u64(mut h, variants.len())
+            for v in variants {
+                fp_tag(mut h, v.wire_name)
+                fp_opt_u32(mut h, v.id)
+                fp_u64(mut h, v.fields.len())
+                for f in v.fields { fp_field(mut h, f) }
+            }
+        }
+        .Value { inner, format, constraints } => {
+            fp_tag(mut h, "value")
+            fp_type_ref(mut h, inner)
+            fp_opt_str(mut h, format)
+            fp_constraints(mut h, constraints)
+        }
+    }
+    fp_bool(mut h, ts.has_model_check)
+    fp_u32(mut h, ts.model_check_revision)
+    fp_bool(mut h, ts.has_model_transform)
+    fp_u32(mut h, ts.model_transform_revision)
+    let rids = ts.reserved_ids.clone()
+    rids.sort()
+    fp_u64(mut h, rids.len())
+    for rid in rids { fp_u32(mut h, rid) }
+}
+
+/// Compute a deterministic fingerprint over ONLY decoding-relevant facts of `s`.
+/// Documentation (`///`, `description`, `title`, `examples`) and `deprecated` edits
+/// leave `wire_fingerprint` unchanged.
+pub fn wire_fingerprint(s: Snapshot) -> str {
+    let h = std.hash.Blake3.new()
+    fp_tag(mut h, "shape.wire_fingerprint.v1")
+    fp_tag(mut h, s.model_name)
+    fp_type_ref(mut h, s.root)
+    fp_tag(mut h, s.codec.codec)
+    fp_tag(mut h, s.codec.layout)
+    fp_bool(mut h, s.codec.order_sensitive)
+    fp_opt_str(mut h, s.codec.endian)
+    fp_opt_str(mut h, s.codec.packing)
+    fp_opt_str(mut h, s.codec.checksum_scope)
+    let req = s.required_features.clone()
+    req.sort()
+    fp_u64(mut h, req.len())
+    for feat in req { fp_tag(mut h, feat) }
+    fp_u64(mut h, s.defs.len())
+    for def in s.defs {
+        fp_type(mut h, def)
+    }
+    let hex = std.enc.hex_32(h.finish())
+    "blake3:$hex"
+}

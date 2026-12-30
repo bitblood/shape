@@ -1,0 +1,886 @@
+namespace shape
+
+// --- Compile-time single-struct versioned derive (`@derive(shape.Versioned)`) (E7) ---
+
+/// Struct- and field-level options for `@shape.Versioned(...)`.
+///
+/// Note on Blood 0.0.28 attributes: a `@deriver` only receives attributes owned by its own
+/// trait (`shape.Versioned`), and `derive_versioned` must resolve active fields per generated
+/// `{T}.V1`..`{T}.V3` struct at derive time. Standard `///` doc comments work directly on both
+/// the struct and its fields; `description` overrides `///`, and field rules (`id`, `name`,
+/// `alias`, `since`, `version`, `min`, `max`, `min_len`, `max_len`, `deprecated`) are written
+/// on `@shape.Versioned(...)`.
+pub struct VersionedOptions {
+    pub name: str = ""
+    pub version: i64 = 0
+    pub deny_unknown_fields: bool = false
+    pub alias: str = ""
+    pub id: i64 = -1
+    pub since: i64 = 0
+    pub min: i64 = 0
+    pub max: i64 = 0
+    pub min_len: i64 = -1
+    pub max_len: i64 = -1
+    pub default_empty: bool = false
+    pub description: str = ""
+    pub deprecated: bool = false
+}
+
+/// Generates per-version companion structs (`{T}.V1`, `{T}.V2`, `{T}.V3`) from a single
+/// versioned struct declaration (`version: 1`, `2`, or `3`), implementing `std.Json`,
+/// `shape.Validate`, and `shape.Describe` for each generated version type with ONLY its active
+/// fields and rules. When `version < 3`, higher version slots alias the highest declared version.
+@deriver(
+    derive_versioned,
+    attrs: shape.VersionedOptions,
+    outputs: [
+        "struct {T}.V1",
+        "impl std.Json for {T}.V1",
+        "impl shape.Validate for {T}.V1",
+        "impl shape.Describe for {T}.V1",
+        "struct {T}.V2",
+        "impl std.Json for {T}.V2",
+        "impl shape.Validate for {T}.V2",
+        "impl shape.Describe for {T}.V2",
+        "struct {T}.V3",
+        "impl std.Json for {T}.V3",
+        "impl shape.Validate for {T}.V3",
+        "impl shape.Describe for {T}.V3",
+    ],
+    uses: [
+        // 0..4: traits & Option/Vec
+        std.Json,
+        shape.Validate,
+        shape.Describe,
+        std.Option,
+        std.Vec,
+        // 5..15: JSON runtime helpers
+        shape.internal.jp_expect_open,
+        shape.internal.jp_next_key,
+        shape.internal.jp_decode_field_static,
+        shape.internal.jp_dup_error_static,
+        shape.internal.jp_unwrap_plain_static,
+        shape.internal.jp_put_plain_static,
+        shape.internal.jp_absent_error,
+        shape.internal.jp_opt_none,
+        shape.internal.jp_opt_some,
+        std.json.skip_value_at,
+        std.json.put,
+        // 16..24: validation and metadata helpers
+        shape.Context.enter_container,
+        shape.Context.leave_container,
+        shape.internal.push_name,
+        shape.Context.pop_segment,
+        shape.internal.check_str_min_len,
+        shape.internal.check_str_max_len,
+        shape.internal.compat_str_eq,
+        shape.internal.compat_desc_meta,
+        // 24..34: describe helpers
+        shape.GraphBuilder.begin_derived_type,
+        shape.GraphBuilder.add_type,
+        shape.TypeRef,
+        shape.TypeSchema,
+        shape.TypeKind,
+        shape.FieldSchema,
+        shape.Metadata,
+        shape.internal.compat_desc_field,
+        shape.internal.desc_new_fields,
+        shape.internal.desc_push_field,
+        // 34..37: extra helpers
+        shape.internal.compat_default_empty_vec,
+        shape.internal.compat_default_empty_str,
+        shape.internal.jp_unknown_error,
+        // 37..51: signed, unsigned, and floating-point checks
+        shape.internal.IntRange,
+        shape.internal.check_i64_spec,
+        shape.internal.widen_i8,
+        shape.internal.widen_i16,
+        shape.internal.widen_i32,
+        shape.internal.UintRange,
+        shape.internal.check_u64_spec,
+        shape.internal.widen_u8,
+        shape.internal.widen_u16,
+        shape.internal.widen_u32,
+        shape.internal.FloatBound,
+        shape.internal.FloatRange,
+        shape.internal.check_f32_spec,
+        shape.internal.check_f64_spec,
+    ]
+)
+pub trait Versioned {}
+
+// --- Runtime helpers called by generated `{T}.V1`..`{T}.V3` impls ---
+
+pub fn shape.internal.compat_default_empty_vec<T>() -> Vec<T> {
+    []
+}
+
+pub fn shape.internal.compat_default_empty_str() -> str {
+    ""
+}
+
+pub fn shape.internal.compat_str_eq(a: str, b: str) -> bool {
+    a == b
+}
+
+pub fn shape.internal.compat_desc_meta(description: str, deprecated: bool) -> Metadata {
+    Metadata {
+        description: if description.len() > 0 { .Some(description.clone()) } else { .None },
+        deprecated,
+    }
+}
+
+pub fn shape.internal.compat_desc_field(
+    mut g: GraphBuilder,
+    type_id: str,
+    wire_name: str,
+    alias: str,
+    id_raw: i64,
+    move ty: TypeRef,
+    rule_flags: u8,
+    min_val: i64,
+    max_val: i64,
+    min_len: i64,
+    max_len: i64,
+    description: str,
+) -> FieldSchema {
+    let default_empty = (rule_flags & 1) != 0
+    let has_min = (rule_flags & 2) != 0
+    let has_max = (rule_flags & 4) != 0
+    let deprecated = (rule_flags & 8) != 0
+    let c = Constraints {}
+    if has_min { c.min = .Some(std.json.encode(min_val)) }
+    if has_max { c.max = .Some(std.json.encode(max_val)) }
+    if min_len >= 0 { c.min_len = .Some(min_len.to_u64()) }
+    if max_len >= 0 { c.max_len = .Some(max_len.to_u64()) }
+    let presence: Presence = if default_empty { .Defaulted } else { .Required }
+    let default_value: DefaultValue = if default_empty {
+        match ty {
+            .Vec { .. } => {
+                g.set_historical_default(type_id, .None, wire_name, .EmptyList)
+                let empty: Vec<std.json.Value> = []
+                .Literal { value: .List { items: empty.items } }
+            }
+            .Str => {
+                g.set_historical_default(type_id, .None, wire_name, .Str { value: "" })
+                .Literal { value: .Str { value: "" } }
+            }
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+    FieldSchema {
+        name: wire_name.clone(),
+        wire_name: wire_name.clone(),
+        alias: if alias.len() > 0 { .Some(alias.clone()) } else { .None },
+        ty,
+        presence,
+        has_id: id_raw >= 0,
+        id_value: if id_raw >= 0 { id_raw.to_u32() } else { 0 },
+        default_value,
+        constraints: c,
+        metadata: shape.internal.compat_desc_meta(description, deprecated),
+    }
+}
+
+// --- Compile-time deriver implementation ---
+
+priv struct ParsedVField {
+    decl_name: str
+    wire_name: str
+    alias: str
+    ty: std.meta.Ty
+    id: i64
+    since: i64
+    field_version: i64
+    numeric: Option<(TargetKind, NumBounds)>
+    has_min: bool
+    min_val: i64
+    has_max: bool
+    max_val: i64
+    min_len: i64
+    max_len: i64
+    default_empty: bool
+    description: str
+    deprecated: bool
+}
+
+priv fn v_refuse(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+priv fn v_attr_str(attrs: Vec<std.meta.AttrArg>, key: str) -> Option<str> {
+    for a in attrs {
+        if a.key == key {
+            if a.value is .Str { value } { return .Some(value.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn v_attr_int(attrs: Vec<std.meta.AttrArg>, key: str) -> Option<i64> {
+    for a in attrs {
+        if a.key == key {
+            if a.value is .Int { value } { return .Some(value) }
+        }
+    }
+    .None
+}
+
+priv fn v_attr_bool(attrs: Vec<std.meta.AttrArg>, key: str) -> Option<bool> {
+    for a in attrs {
+        if a.key == key {
+            if a.value is .Bool { value } { return .Some(value) }
+        }
+    }
+    .None
+}
+
+priv fn v_effective_rev(f: ParsedVField) -> i64 {
+    if f.field_version > 0 { return f.field_version }
+    if f.since > 0 { return f.since }
+    1
+}
+
+priv fn v_default_empty(s: std.meta.Schema, f: std.meta.Field) -> bool fails { std.meta.Refused } {
+    let explicit = v_attr_bool(f.attrs, "default_empty") ?? false
+    if !explicit && f.default is .Required { return false }
+    if v_is_str_ty(s, f.ty) {
+        if f.default is .Required { return true }
+        if f.default is .Literal { value: .Str { value } } {
+            if value.is_empty() { return true }
+            fail v_refuse(
+                f.name,
+                "non-empty string default `$value` is not supported on @derive(shape.Versioned); use `= \"\"` or `@shape.Versioned(default_empty: true)`",
+            )
+        }
+        fail v_refuse(
+            f.name,
+            "computed default on str field is not supported on @derive(shape.Versioned); use `= \"\"` or `@shape.Versioned(default_empty: true)`",
+        )
+    }
+    // The compiler represents the existing `= []` spelling as a computed default.
+    if v_vec_elem_ty(s, f.ty).is_some() { return true }
+    if explicit {
+        fail v_refuse(f.name, "`default_empty` is only supported on str and Vec<T> fields")
+    }
+    fail v_refuse(
+        f.name,
+        "default initializer on this field type is not supported on @derive(shape.Versioned); only empty str (`= \"\"`) and Vec<T> (`= []`) defaults are supported",
+    )
+}
+
+priv fn parse_vfields(s: std.meta.Schema, fields: Vec<std.meta.Field>) -> Vec<Vec<ParsedVField>> fails { std.meta.Refused } {
+    let out: Vec<ParsedVField> = []
+    for f in fields {
+        let wire = parse_nonempty_opt_str(f.attrs, "name", f.name)? ?? f.name.clone()
+        let alias = parse_nonempty_opt_str(f.attrs, "alias", f.name)? ?? ""
+        let id = parse_opt_u32_range(f.attrs, "id", 0, f.name)? ?? -1
+        let since = parse_opt_u32_range(f.attrs, "since", 1, f.name)? ?? 0
+        let fver = parse_opt_u32_range(f.attrs, "version", 1, f.name)? ?? 0
+        let min_opt = v_attr_int(f.attrs, "min")
+        let max_opt = v_attr_int(f.attrs, "max")
+        let min_len = parse_count(f.attrs, "min_len", f.name)?
+        let max_len = parse_count(f.attrs, "max_len", f.name)?
+        if (min_len.is_some() || max_len.is_some()) && !v_is_str_ty(s, f.ty) {
+            fail v_refuse(f.name, "`min_len` and `max_len` require a str field")
+        }
+        check_count_order(min_len, max_len, "min_len", "max_len", f.name)?
+        let numeric: Option<(TargetKind, NumBounds)> = if min_opt.is_some() || max_opt.is_some() {
+            let (kind, _ord) = classify_unwrapped_ty(s, f.ty, f.name)?
+            let bounds = parse_number_rule(.Number, f.attrs, kind, f.name)?
+            .Some((kind, bounds.num))
+        } else { .None }
+        let default_empty = v_default_empty(s, f)?
+        let description = v_attr_str(f.attrs, "description") ?? f.doc.clone()
+        let deprecated = v_attr_bool(f.attrs, "deprecated") ?? false
+        out.push(ParsedVField {
+            decl_name: f.name.clone(),
+            wire_name: wire,
+            alias,
+            ty: f.ty,
+            id,
+            since,
+            field_version: fver,
+            numeric,
+            has_min: min_opt.is_some(),
+            min_val: min_opt ?? 0,
+            has_max: max_opt.is_some(),
+            max_val: max_opt ?? 0,
+            min_len: if min_len is .Some(lo) { lo.to_i64() } else { -1 },
+            max_len: if max_len is .Some(hi) { hi.to_i64() } else { -1 },
+            default_empty,
+            description,
+            deprecated,
+        })
+    }
+    validate_parsed_vfields(out)?
+    let revisions: Vec<Vec<ParsedVField>> = []
+    for ver in 1..=3 {
+        let active = resolve_vfields_for(out, ver.to_i64())
+        let seen: Vec<str> = []
+        for field in active {
+            for key in [field.wire_name.clone(), field.alias.clone()] {
+                if key.is_empty() { continue }
+                if seen.contains(key) {
+                    fail v_refuse(field.decl_name, "duplicate key or alias `$key` in version $ver")
+                }
+                seen.push(key.clone())
+            }
+        }
+        revisions.push(move active)
+    }
+    revisions
+}
+
+priv fn validate_parsed_vfields(fields: Vec<ParsedVField>) fails { std.meta.Refused } {
+    for i in 0..fields.len() {
+        let fi = fields[i]
+        let ri = v_effective_rev(fi)
+        for j in (i + 1)..fields.len() {
+            let fj = fields[j]
+            let rj = v_effective_rev(fj)
+            if fi.wire_name == fj.wire_name {
+                if fi.since > 0 || fj.since > 0 {
+                    fail v_refuse(fj.decl_name, "`since` cannot shadow another field with the same key")
+                }
+                if ri == rj {
+                    fail v_refuse(fj.decl_name, "duplicate or ambiguous active field `${fi.wire_name}` at revision $ri")
+                }
+                if fi.id >= 0 && fj.id >= 0 && fi.id != fj.id {
+                    fail v_refuse(fj.decl_name, "conflicting numeric tag on `${fi.wire_name}`: ${fi.id} vs ${fj.id}")
+                }
+            } else if fi.id >= 0 && fj.id >= 0 && fi.id == fj.id {
+                fail v_refuse(fj.decl_name, "conflicting identity: `${fi.wire_name}` and `${fj.wire_name}` share tag ${fi.id}")
+            }
+        }
+    }
+}
+
+priv fn resolve_vfields_for(fields: Vec<ParsedVField>, ver: i64) -> Vec<ParsedVField> {
+    let keys: Vec<str> = []
+    for f in fields {
+        if v_effective_rev(f) <= ver && !keys.contains(f.wire_name) {
+            keys.push(f.wire_name.clone())
+        }
+    }
+    let out: Vec<ParsedVField> = []
+    for k in keys {
+        let best_idx: Option<u64> = .None
+        let best_rev: i64 = 0
+        let inherited_id: i64 = -1
+        for i in 0..fields.len() {
+            if fields[i].wire_name != k { continue }
+            if fields[i].id >= 0 && inherited_id < 0 {
+                inherited_id = fields[i].id
+            }
+            let r = v_effective_rev(fields[i])
+            if r <= ver && (best_idx.is_none() || r > best_rev) {
+                best_idx = .Some(i)
+                best_rev = r
+            }
+        }
+        if best_idx is .Some(idx) {
+            let chosen = fields[idx].clone()
+            if chosen.id < 0 && inherited_id >= 0 {
+                chosen.id = inherited_id
+            }
+            out.push(move chosen)
+        }
+    }
+    out
+}
+
+priv fn v_is_str_ty(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    s.types[ty.id] is .Str
+}
+
+priv fn v_vec_elem_ty(s: std.meta.Schema, ty: std.meta.Ty) -> Option<std.meta.Ty> {
+    if s.types[ty.id] is .Named { def, args } {
+        if s.defs[def.id].path == "std.Vec" && args.len() == 1 {
+            return .Some(args[0])
+        }
+    }
+    .None
+}
+
+priv fn v_move_arg(value: std.meta.Expr) -> std.meta.CallArg {
+    std.meta.CallArg { convention: .Move, value }
+}
+
+priv fn v_i64_lit(mut b: std.meta.Builder, v: i64) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .LitI64 { value: v })
+}
+
+priv fn v_u32_lit(mut b: std.meta.Builder, v: u32) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .Lit { lit: .Int { high: 0, low: v.to_u64() } })
+}
+
+priv fn v_prop(mut b: std.meta.Builder, value: std.meta.Expr) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .Propagate { value })
+}
+
+priv fn v_call_typed(
+    mut b: std.meta.Builder,
+    callee: std.meta.Def,
+    targs: Vec<std.meta.Ty>,
+    args: Vec<std.meta.CallArg>,
+) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .Call { callee, type_args: targs.clone(), has_member: false, member: "", args: args.clone() })
+}
+
+priv fn v_build_validate_fns(
+    s: std.meta.Schema,
+    active: Vec<ParsedVField>,
+    mut b: std.meta.Builder,
+    uses: Vec<std.meta.Def>,
+) -> Vec<std.meta.ImplFn> {
+    let x_p = std.meta.param(mut b, 0)
+    let ctx_p = std.meta.param(mut b, 1)
+    let numbers = NumberUses {
+        int_range_ty: uses[37],
+        check_i64_fn: uses[38],
+        widen_i8_fn: uses[39],
+        widen_i16_fn: uses[40],
+        widen_i32_fn: uses[41],
+        uint_range_ty: uses[42],
+        check_u64_fn: uses[43],
+        widen_u8_fn: uses[44],
+        widen_u16_fn: uses[45],
+        widen_u32_fn: uses[46],
+        float_bound_ty: uses[47],
+        float_range_ty: uses[48],
+        check_f32_fn: uses[49],
+        check_f64_fn: uses[50],
+    }
+    let stmts: Vec<std.meta.Expr> = []
+    let normalizers: Vec<std.meta.Expr> = []
+    for f in active {
+        let f_stmts: Vec<std.meta.Expr> = []
+        let fv = std.meta.field_expr(mut b, x_p, f.wire_name)
+        normalizers.push(std.meta.trait_call(mut b, uses[1], "normalize", [std.meta.inout_arg(fv)]))
+        if f.numeric is .Some(bounds) {
+            emit_number_checks(mut b, numbers, bounds.0, bounds.1, fv, ctx_p, mut f_stmts)
+        } else {
+            f_stmts.push(std.meta.trait_call(mut b, uses[1], "validate_into", [
+                std.meta.read_arg(fv),
+                std.meta.inout_arg(ctx_p),
+            ]))
+        }
+        if v_is_str_ty(s, f.ty) {
+            if f.min_len >= 0 {
+                f_stmts.push(mk_check_call(mut b, uses[20], fv, mk_u64_lit(mut b, f.min_len.to_u64()), ctx_p))
+            }
+            if f.max_len >= 0 {
+                f_stmts.push(mk_check_call(mut b, uses[21], fv, mk_u64_lit(mut b, f.max_len.to_u64()), ctx_p))
+            }
+        }
+        let esc_len = shape.internal.escaped_segment_len(f.wire_name)
+        let push_k = std.meta.fn_call(mut b, uses[18], [
+            std.meta.inout_arg(ctx_p),
+            std.meta.read_arg(std.meta.str_lit(mut b, f.wire_name)),
+            std.meta.read_arg(std.meta.u64_lit(mut b, esc_len)),
+        ])
+        f_stmts.push(mk_call_ctx(mut b, uses[19], ctx_p))
+        stmts.push(mk_if_unit(mut b, push_k, std.meta.block_stmts(mut b, f_stmts)))
+    }
+    let enter = mk_call_ctx(mut b, uses[16], ctx_p)
+    stmts.push(mk_call_ctx(mut b, uses[17], ctx_p))
+    let body = mk_if_unit(mut b, enter, std.meta.block_stmts(mut b, stmts))
+    [
+        std.meta.ImplFn { name: "validate_into", overflow: .Default, body },
+        std.meta.ImplFn { name: "normalize", overflow: .Default, body: std.meta.block_stmts(mut b, normalizers) },
+    ]
+}
+
+priv fn v_build_describe_fns(
+    model_name: str,
+    source: str,
+    short_name: str,
+    ver: i64,
+    deny_unknown: bool,
+    model_description: str,
+    model_deprecated: bool,
+    active: Vec<ParsedVField>,
+    mut b: std.meta.Builder,
+    uses: Vec<std.meta.Def>,
+) -> Vec<std.meta.ImplFn> {
+    let g_p = std.meta.param(mut b, 0)
+    let id_lit = std.meta.str_lit(mut b, model_name)
+    let begin_call = std.meta.fn_call(mut b, uses[24], [
+        std.meta.inout_arg(g_p),
+        std.meta.read_arg(id_lit),
+        std.meta.read_arg(std.meta.str_lit(mut b, source)),
+    ])
+    let new_fields = std.meta.fn_call(mut b, uses[32], [])
+    let vec_field_ty = std.meta.push_ty(mut b, .Named {
+        def: uses[4],
+        args: [std.meta.push_ty(mut b, .Named { def: uses[29], args: [] })],
+    })
+    let stmts: Vec<std.meta.Expr> = []
+    let fl_local = std.meta.local(mut b, "vf_list")
+    for f in active {
+        let ty_expr = std.meta.trait_call_typed(mut b, uses[2], "describe_ref", [f.ty], [std.meta.inout_arg(g_p)])
+        let rflags: u8 = (if f.default_empty { 1 } else { 0 })
+            | (if f.has_min { 2 } else { 0 })
+            | (if f.has_max { 4 } else { 0 })
+            | (if f.deprecated { 8 } else { 0 })
+        let f_expr = std.meta.fn_call(mut b, uses[31], [
+            std.meta.inout_arg(g_p),
+            std.meta.read_arg(std.meta.str_lit(mut b, model_name)),
+            std.meta.read_arg(std.meta.str_lit(mut b, f.wire_name)),
+            std.meta.read_arg(std.meta.str_lit(mut b, f.alias)),
+            std.meta.read_arg(v_i64_lit(mut b, f.id)),
+            v_move_arg(ty_expr),
+            std.meta.read_arg(v_u32_lit(mut b, rflags.to_u32())),
+            std.meta.read_arg(v_i64_lit(mut b, f.min_val)),
+            std.meta.read_arg(v_i64_lit(mut b, f.max_val)),
+            std.meta.read_arg(v_i64_lit(mut b, f.min_len)),
+            std.meta.read_arg(v_i64_lit(mut b, f.max_len)),
+            std.meta.read_arg(std.meta.str_lit(mut b, f.description)),
+        ])
+        stmts.push(std.meta.fn_call(mut b, uses[33], [std.meta.inout_arg(fl_local), v_move_arg(f_expr)]))
+    }
+    let kind_expr = std.meta.push_expr(mut b, .EnumInit {
+        ty: uses[28],
+        type_args: [],
+        variant: "Record",
+        fields: [
+            std.meta.FieldInit { name: "fields", value: fl_local },
+            std.meta.FieldInit { name: "deny_unknown_fields", value: std.meta.bool_lit(mut b, deny_unknown) },
+        ],
+    })
+    let meta_expr = std.meta.fn_call(mut b, uses[23], [
+        std.meta.read_arg(std.meta.str_lit(mut b, model_description)),
+        std.meta.read_arg(std.meta.bool_lit(mut b, model_deprecated)),
+    ])
+    let ts_expr = std.meta.push_expr(mut b, .StructInit {
+        ty: uses[27],
+        type_args: [],
+        fields: [
+            std.meta.FieldInit { name: "id", value: std.meta.str_lit(mut b, model_name) },
+            std.meta.FieldInit { name: "name", value: std.meta.str_lit(mut b, short_name) },
+            std.meta.FieldInit { name: "kind", value: kind_expr },
+            std.meta.FieldInit { name: "metadata", value: meta_expr },
+            std.meta.FieldInit { name: "version_number", value: v_u32_lit(mut b, ver.to_u32()) },
+        ],
+    })
+    stmts.push(std.meta.fn_call(mut b, uses[25], [std.meta.inout_arg(g_p), v_move_arg(ts_expr)]))
+    let let_fl = std.meta.let_expr(mut b, "vf_list", vec_field_ty, new_fields, std.meta.block_stmts(mut b, stmts))
+    let ret_ref = std.meta.push_expr(mut b, .EnumInit {
+        ty: uses[26],
+        type_args: [],
+        variant: "Named",
+        fields: [std.meta.FieldInit { name: "id", value: std.meta.str_lit(mut b, model_name) }],
+    })
+    let body = std.meta.block_tail(
+        mut b,
+        [std.meta.if_expr(mut b, begin_call, let_fl, std.meta.unit(mut b))],
+        ret_ref,
+    )
+    [std.meta.ImplFn { name: "describe_ref", overflow: .Default, body }]
+}
+
+priv fn v_build_json_encode(
+    active: Vec<ParsedVField>,
+    mut b: std.meta.Builder,
+    uses: Vec<std.meta.Def>,
+) -> std.meta.Expr {
+    let x_p = std.meta.param(mut b, 0)
+    let out_p = std.meta.param(mut b, 1)
+    let at_p = std.meta.param(mut b, 2)
+    let first_local = std.meta.local(mut b, "first")
+    let stmts: Vec<std.meta.Expr> = [
+        std.meta.fn_call(mut b, uses[15], [
+            std.meta.inout_arg(out_p),
+            std.meta.inout_arg(at_p),
+            std.meta.read_arg(std.meta.str_lit(mut b, "{")),
+        ]),
+    ]
+    for f in active {
+        stmts.push(v_call_typed(mut b, uses[10], [f.ty], [
+            std.meta.read_arg(std.meta.field_expr(mut b, x_p, f.wire_name)),
+            std.meta.read_arg(std.meta.str_lit(mut b, f.wire_name)),
+            std.meta.inout_arg(out_p),
+            std.meta.inout_arg(at_p),
+            std.meta.inout_arg(first_local),
+        ]))
+    }
+    stmts.push(std.meta.fn_call(mut b, uses[15], [
+        std.meta.inout_arg(out_p),
+        std.meta.inout_arg(at_p),
+        std.meta.read_arg(std.meta.str_lit(mut b, "}")),
+    ]))
+    std.meta.let_expr(
+        mut b,
+        "first",
+        std.meta.push_ty(mut b, .Bool),
+        std.meta.bool_lit(mut b, true),
+        std.meta.block_stmts(mut b, stmts),
+    )
+}
+
+priv fn v_unwrap_or_default(
+    mut b: std.meta.Builder,
+    opt_def: std.meta.Def,
+    slot_loc: std.meta.Expr,
+    fallback: std.meta.Expr,
+) -> std.meta.Expr {
+    let some_p = std.meta.push_pat(mut b, .Variant {
+        ty: opt_def,
+        variant: "Some",
+        fields: [std.meta.PatField { name: "value", pat: std.meta.bind_pat(mut b, "v") }],
+    })
+    let none_p = std.meta.push_pat(mut b, .Variant {
+        ty: opt_def,
+        variant: "None",
+        fields: [],
+    })
+    std.meta.match_expr(mut b, slot_loc, [
+        std.meta.arm(mut b, some_p, std.meta.local(mut b, "v")),
+        std.meta.arm(mut b, none_p, fallback),
+    ])
+}
+
+priv fn v_build_json_decode(
+    s: std.meta.Schema,
+    struct_item_idx: u32,
+    deny_unknown: bool,
+    active: Vec<ParsedVField>,
+    mut b: std.meta.Builder,
+    uses: Vec<std.meta.Def>,
+) -> std.meta.Expr {
+    let bytes_p = std.meta.param(mut b, 0)
+    let at_p = std.meta.param(mut b, 1)
+    let depth_p = std.meta.param(mut b, 2)
+    let first_loc = std.meta.local(mut b, "vf_first")
+    let dec_open = v_prop(mut b, std.meta.fn_call(mut b, uses[5], [
+        std.meta.read_arg(bytes_p),
+        std.meta.inout_arg(at_p),
+        std.meta.read_arg(depth_p),
+    ]))
+    let key_call = v_prop(mut b, std.meta.fn_call(mut b, uses[6], [
+        std.meta.read_arg(bytes_p),
+        std.meta.inout_arg(at_p),
+        std.meta.inout_arg(first_loc),
+    ]))
+
+    let d_plus_1 = std.meta.bin(mut b, .Add, depth_p, std.meta.u64_lit(mut b, 1))
+    let fallback = if deny_unknown {
+        v_prop(mut b, std.meta.fn_call(mut b, uses[36], [
+            std.meta.read_arg(at_p),
+            std.meta.read_arg(std.meta.local(mut b, "k")),
+        ]))
+    } else {
+        v_prop(mut b, std.meta.fn_call(mut b, uses[14], [
+            std.meta.read_arg(bytes_p),
+            std.meta.inout_arg(at_p),
+            std.meta.read_arg(d_plus_1),
+        ]))
+    }
+    let chain = fallback
+    let n = active.len()
+    for rev_i in 0..n {
+        let i = n - 1 - rev_i
+        let f = active[i]
+        let slot_name = "vf_$i"
+        let seen_name = "vs_$i"
+        let k_loc = std.meta.local(mut b, "k")
+        let match_primary = std.meta.fn_call(mut b, uses[22], [
+            std.meta.read_arg(k_loc),
+            std.meta.read_arg(std.meta.str_lit(mut b, f.wire_name)),
+        ])
+        let cond = if f.alias.len() > 0 {
+            let match_alias = std.meta.fn_call(mut b, uses[22], [
+                std.meta.read_arg(k_loc),
+                std.meta.read_arg(std.meta.str_lit(mut b, f.alias)),
+            ])
+            std.meta.push_expr(mut b, .Binary { op: .Or, lhs: match_primary, rhs: match_alias })
+        } else {
+            match_primary
+        }
+        let dup_err = v_prop(mut b, std.meta.fn_call(mut b, uses[8], [
+            std.meta.read_arg(at_p),
+            std.meta.read_arg(std.meta.str_lit(mut b, f.wire_name)),
+        ]))
+        let dec_val = v_prop(mut b, v_call_typed(mut b, uses[7], [f.ty], [
+            std.meta.read_arg(bytes_p),
+            std.meta.inout_arg(at_p),
+            std.meta.read_arg(depth_p),
+            std.meta.read_arg(std.meta.str_lit(mut b, f.wire_name)),
+        ]))
+        let assign_val = std.meta.push_expr(mut b, .Assign {
+            place: std.meta.local(mut b, slot_name),
+            value: v_call_typed(mut b, uses[13], [f.ty], [v_move_arg(dec_val)]),
+        })
+        let assign_seen = std.meta.push_expr(mut b, .Assign {
+            place: std.meta.local(mut b, seen_name),
+            value: std.meta.bool_lit(mut b, true),
+        })
+        let on_hit = std.meta.if_expr(
+            mut b,
+            std.meta.local(mut b, seen_name),
+            dup_err,
+            std.meta.block_stmts(mut b, [assign_seen, assign_val]),
+        )
+        chain = std.meta.if_expr(mut b, cond, on_hit, chain)
+    }
+
+    let k_pat = std.meta.push_pat(mut b, .Variant {
+        ty: uses[3],
+        variant: "Some",
+        fields: [std.meta.PatField { name: "value", pat: std.meta.bind_pat(mut b, "k") }],
+    })
+    let none_pat = std.meta.push_pat(mut b, .Variant {
+        ty: uses[3],
+        variant: "None",
+        fields: [],
+    })
+    let recur_e = std.meta.push_expr(mut b, .Recur { args: [] })
+    let brk = std.meta.push_expr(mut b, .Break { value: std.meta.unit(mut b) })
+    let loop_body = std.meta.match_expr(mut b, key_call, [
+        std.meta.arm(mut b, k_pat, std.meta.block_stmts(mut b, [chain, recur_e])),
+        std.meta.arm(mut b, none_pat, brk),
+    ])
+    let loop_expr = std.meta.push_expr(mut b, .TailLoop { inits: [], body: loop_body })
+
+    let struct_fields: Vec<std.meta.FieldInit> = []
+    for i in 0..n {
+        let f = active[i]
+        let slot_loc = std.meta.local(mut b, "vf_$i")
+        let val_expr = if f.default_empty && v_vec_elem_ty(s, f.ty) is .Some(elem_ty) {
+            let def_call = v_call_typed(mut b, uses[34], [elem_ty], [])
+            v_unwrap_or_default(mut b, uses[3], slot_loc, def_call)
+        } else if f.default_empty && v_is_str_ty(s, f.ty) {
+            v_unwrap_or_default(mut b, uses[3], slot_loc, std.meta.fn_call(mut b, uses[35], []))
+        } else {
+            v_prop(mut b, v_call_typed(mut b, uses[9], [f.ty], [
+                v_move_arg(slot_loc),
+                std.meta.read_arg(at_p),
+                std.meta.read_arg(std.meta.str_lit(mut b, f.wire_name)),
+            ]))
+        }
+        struct_fields.push(std.meta.FieldInit { name: f.wire_name.clone(), value: val_expr })
+    }
+    let build_struct = std.meta.push_expr(mut b, .StructInit {
+        ty: std.meta.emitted_def(struct_item_idx.to_u64()),
+        type_args: [],
+        fields: struct_fields,
+    })
+    let dec_inner = std.meta.block_tail(mut b, [dec_open, loop_expr], build_struct)
+    let dec_body = std.meta.let_expr(
+        mut b,
+        "vf_first",
+        std.meta.push_ty(mut b, .Bool),
+        std.meta.bool_lit(mut b, true),
+        dec_inner,
+    )
+    for rev_i in 0..n {
+        let i = n - 1 - rev_i
+        let f = active[i]
+        let opt_ty = std.meta.push_ty(mut b, .Named { def: uses[3], args: [f.ty] })
+        let none_call = v_call_typed(mut b, uses[12], [f.ty], [])
+        dec_body = std.meta.let_expr(mut b, "vs_$i", std.meta.push_ty(mut b, .Bool), std.meta.bool_lit(mut b, false), dec_body)
+        dec_body = std.meta.let_expr(mut b, "vf_$i", opt_ty, none_call, dec_body)
+    }
+    dec_body
+}
+
+priv fn v_build_json_fns(
+    s: std.meta.Schema,
+    struct_item_idx: u32,
+    self_ty: std.meta.Ty,
+    deny_unknown: bool,
+    active: Vec<ParsedVField>,
+    mut b: std.meta.Builder,
+    uses: Vec<std.meta.Def>,
+) -> Vec<std.meta.ImplFn> {
+    let bytes_p = std.meta.param(mut b, 0)
+    let at_p = std.meta.param(mut b, 1)
+    let from_json_body = v_prop(mut b, std.meta.trait_call_typed(mut b, uses[0], "from_json_at", [self_ty], [
+        std.meta.read_arg(bytes_p),
+        std.meta.inout_arg(at_p),
+        std.meta.read_arg(std.meta.u64_lit(mut b, 0)),
+    ]))
+    let absent_body = v_prop(mut b, v_call_typed(mut b, uses[11], [self_ty], []))
+    [
+        std.meta.ImplFn { name: "to_json", overflow: .Default, body: v_build_json_encode(active, mut b, uses) },
+        std.meta.ImplFn { name: "from_json", overflow: .Default, body: from_json_body },
+        std.meta.ImplFn { name: "from_json_at", overflow: .Default, body: v_build_json_decode(s, struct_item_idx, deny_unknown, active, mut b, uses) },
+        std.meta.ImplFn { name: "absent", overflow: .Default, body: absent_body },
+    ]
+}
+
+@budget(max_steps: 4_000_000)
+priv fn derive_versioned(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { plan_versioned(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn plan_versioned(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = s.defs[s.target.id]
+    let .Struct { fields, .. } = info.shape else {
+        fail v_refuse("", "@derive(shape.Versioned) requires a struct")
+    }
+    let header_attrs = std.meta.def_attrs(s, s.target)
+    let model_name = v_attr_str(header_attrs, "name") ?? info.path.clone()
+    let max_ver = v_attr_int(header_attrs, "version") ?? 1
+    let deny_unknown = v_attr_bool(header_attrs, "deny_unknown_fields") ?? false
+    let model_desc = v_attr_str(header_attrs, "description") ?? info.doc.clone()
+    let model_dep = v_attr_bool(header_attrs, "deprecated") ?? false
+    if max_ver < 1 || max_ver > 3 {
+        fail v_refuse("", "@shape.Versioned `version` must be between 1 and 3 (use shape.compat.VersionedModel for >3)")
+    }
+    let parsed = parse_vfields(s, fields)?
+    let b = std.meta.builder(s)
+    let items: Vec<std.meta.Item> = []
+    let parts = model_name.split(".")
+    let short_name = if parts.len() > 0 { parts[parts.len() - 1].clone() } else { model_name.clone() }
+
+    // Emit V1..V3 so Blood's static `@deriver(outputs: ...)` contract holds for version 1, 2, or 3.
+    // Any slot above `max_ver` resolves against `max_ver` (matching the highest declared revision).
+    for v_idx in 1..=3 {
+        let slot_ver = v_idx.to_i64()
+        let active_ver = if slot_ver <= max_ver { slot_ver } else { max_ver }
+        let active = parsed[active_ver.to_u64() - 1]
+        let sfields: Vec<std.meta.StructField> = []
+        for f in active {
+            let default_expr: Option<std.meta.Expr> = if f.default_empty && v_vec_elem_ty(s, f.ty) is .Some(elem_ty) {
+                .Some(v_call_typed(mut b, s.uses[34], [elem_ty], []))
+            } else if f.default_empty && v_is_str_ty(s, f.ty) {
+                .Some(std.meta.str_lit(mut b, ""))
+            } else {
+                .None
+            }
+            sfields.push(std.meta.StructField {
+                name: f.wire_name.clone(),
+                ty: f.ty,
+                default: default_expr,
+            })
+        }
+        let struct_item_idx = items.len().to_u32()
+        items.push(.Struct {
+            name: "${info.name}.V$slot_ver",
+            fields: sfields,
+        })
+        let ver_ty = std.meta.push_ty(mut b, .Emitted { item: struct_item_idx.to_u64() })
+        let json_fns = v_build_json_fns(s, struct_item_idx, ver_ty, deny_unknown, active, mut b, s.uses)
+        let val_fns = v_build_validate_fns(s, active, mut b, s.uses)
+        let desc_fns = v_build_describe_fns(
+            model_name,
+            "${info.path}.V$active_ver",
+            short_name,
+            active_ver,
+            deny_unknown,
+            model_desc,
+            model_dep,
+            active,
+            mut b,
+            s.uses,
+        )
+        items.push(.Impl { trait_def: s.uses[0], self_type: ver_ty, fns: json_fns })
+        items.push(.Impl { trait_def: s.uses[1], self_type: ver_ty, fns: val_fns })
+        items.push(.Impl { trait_def: s.uses[2], self_type: ver_ty, fns: desc_fns })
+    }
+    std.meta.items(b, items)
+}

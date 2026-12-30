@@ -1,0 +1,700 @@
+namespace shape.compat
+
+// --- Deterministic JSON serialization & forward-compatible decoding for Snapshot (E1, E5) ---
+
+/// Built-in required descriptor features understood by this version of Shape.
+pub fn is_supported_snapshot_feature(feature: str) -> bool {
+    match feature {
+        "snapshot_v1" | "named_fields" | "tagged_fields" | "historical_defaults" | "normalizations" => true,
+        _ => false,
+    }
+}
+
+// --- JSON encoding ---
+
+priv fn encode_type_ref_json(ty: shape.TypeRef) -> std.json.Value {
+    let o = std.json.object()
+    match ty {
+        .Bool => o.push("kind", .Str { value: "bool" }),
+        .Str => o.push("kind", .Str { value: "str" }),
+        .Int { signed, bits } => {
+            o.push("kind", .Str { value: "int" })
+            o.push("signed", .Bool { value: signed })
+            o.push("bits", .Number { value: std.json.Number { text: std.json.encode(bits.to_u64()) } })
+        }
+        .Float { bits } => {
+            o.push("kind", .Str { value: "float" })
+            o.push("bits", .Number { value: std.json.Number { text: std.json.encode(bits.to_u64()) } })
+        }
+        .Vec { item } => {
+            o.push("kind", .Str { value: "vec" })
+            o.push("item", encode_type_ref_json(item.view()))
+        }
+        .Map { value } => {
+            o.push("kind", .Str { value: "map" })
+            o.push("value", encode_type_ref_json(value.view()))
+        }
+        .Nullable { inner } => {
+            o.push("kind", .Str { value: "nullable" })
+            o.push("inner", encode_type_ref_json(inner.view()))
+        }
+        .Named { id } => {
+            o.push("kind", .Str { value: "named" })
+            o.push("id", .Str { value: id.clone() })
+        }
+    }
+    o.finish()
+}
+
+priv fn encode_presence_str(p: shape.Presence) -> str {
+    match p {
+        .Required => "required",
+        .Optional => "optional",
+        .Patch => "patch",
+        .Defaulted => "defaulted",
+        .OmitEmpty => "omit_empty",
+    }
+}
+
+priv fn encode_default_json(d: shape.DefaultValue) -> std.json.Value {
+    let o = std.json.object()
+    match d {
+        .None => o.push("kind", .Str { value: "none" }),
+        .Literal { value } => {
+            o.push("kind", .Str { value: "literal" })
+            o.push("value", value)
+        }
+        .Computed => o.push("kind", .Str { value: "computed" }),
+    }
+    o.finish()
+}
+
+priv fn encode_historical_json(h: shape.HistoricalDefault) -> std.json.Value {
+    let o = std.json.object()
+    match h {
+        .Absent => o.push("kind", .Str { value: "absent" }),
+        .Bool { value } => { o.push("kind", .Str { value: "bool" }); o.push("value", .Bool { value }) }
+        .Int { value } => {
+            o.push("kind", .Str { value: "int" })
+            o.push("value", .Number { value: std.json.Number { text: std.json.encode(value) } })
+        }
+        .Uint { value } => {
+            o.push("kind", .Str { value: "uint" })
+            o.push("value", .Number { value: std.json.Number { text: std.json.encode(value) } })
+        }
+        .Float { value } => {
+            o.push("kind", .Str { value: "float" })
+            o.push("value", .Number { value: std.json.Number { text: std.json.encode(value) } })
+        }
+        .Str { value } => { o.push("kind", .Str { value: "str" }); o.push("value", .Str { value: value.clone() }) }
+        .EmptyList => o.push("kind", .Str { value: "empty_list" }),
+        .EmptyMap => o.push("kind", .Str { value: "empty_map" }),
+        .Unknown => o.push("kind", .Str { value: "unknown" }),
+    }
+    o.finish()
+}
+
+priv fn encode_metadata_json(m: shape.Metadata) -> std.json.Value {
+    let o = std.json.object()
+    if m.title is .Some(t) { o.push("title", .Str { value: t.clone() }) }
+    if m.description is .Some(d) { o.push("description", .Str { value: d.clone() }) }
+    if m.deprecated { o.push("deprecated", .Bool { value: true }) }
+    if m.read_only { o.push("read_only", .Bool { value: true }) }
+    if m.write_only { o.push("write_only", .Bool { value: true }) }
+    if m.examples.len() > 0 { o.push("examples", .List { items: m.examples.clone().items }) }
+    o.finish()
+}
+
+priv fn encode_constraints_json(c: shape.Constraints) -> std.json.Value {
+    let o = std.json.object()
+    if c.min is .Some(v) { o.push("min", .Str { value: v.clone() }) }
+    if c.gt is .Some(v) { o.push("gt", .Str { value: v.clone() }) }
+    if c.max is .Some(v) { o.push("max", .Str { value: v.clone() }) }
+    if c.lt is .Some(v) { o.push("lt", .Str { value: v.clone() }) }
+    if c.multiple_of is .Some(v) { o.push("multiple_of", .Str { value: v.clone() }) }
+    if c.min_len is .Some(v) { o.push("min_len", .Number { value: std.json.Number { text: std.json.encode(v) } }) }
+    if c.max_len is .Some(v) { o.push("max_len", .Number { value: std.json.Number { text: std.json.encode(v) } }) }
+    if c.starts_with is .Some(v) { o.push("starts_with", .Str { value: v.clone() }) }
+    if c.ends_with is .Some(v) { o.push("ends_with", .Str { value: v.clone() }) }
+    if c.contains is .Some(v) { o.push("contains", .Str { value: v.clone() }) }
+    if c.not_blank { o.push("not_blank", .Bool { value: true }) }
+    if c.ascii { o.push("ascii", .Bool { value: true }) }
+    if c.alphanumeric { o.push("alphanumeric", .Bool { value: true }) }
+    if c.lowercase { o.push("lowercase", .Bool { value: true }) }
+    if c.uppercase { o.push("uppercase", .Bool { value: true }) }
+    if c.unique_items { o.push("unique_items", .Bool { value: true }) }
+    if c.min_items is .Some(v) { o.push("min_items", .Number { value: std.json.Number { text: std.json.encode(v) } }) }
+    if c.max_items is .Some(v) { o.push("max_items", .Number { value: std.json.Number { text: std.json.encode(v) } }) }
+    if c.items is .Some(inner) { o.push("items", encode_constraints_json(inner.view())) }
+    o.finish()
+}
+
+priv fn encode_norm_step_json(step: NormStep) -> std.json.Value {
+    let o = std.json.object()
+    match step {
+        .Trim => o.push("kind", .Str { value: "trim" }),
+        .ToLower => o.push("kind", .Str { value: "to_lower" }),
+        .ToUpper => o.push("kind", .Str { value: "to_upper" }),
+        .Nfc => o.push("kind", .Str { value: "nfc" }),
+        .Custom { name, revision } => {
+            o.push("kind", .Str { value: "custom" })
+            o.push("name", .Str { value: name.clone() })
+            o.push("revision", .Number { value: std.json.Number { text: std.json.encode(revision.to_u64()) } })
+        }
+    }
+    o.finish()
+}
+
+priv fn encode_field_json(f: FieldSnapshot) -> std.json.Value {
+    let o = std.json.object()
+    o.push("name", .Str { value: f.name.clone() })
+    o.push("wire_name", .Str { value: f.wire_name.clone() })
+    if f.alias is .Some(a) { o.push("alias", .Str { value: a.clone() }) }
+    if f.id is .Some(id) { o.push("id", .Number { value: std.json.Number { text: std.json.encode(id.to_u64()) } }) }
+    if f.since is .Some(s) { o.push("since", .Number { value: std.json.Number { text: std.json.encode(s.to_u64()) } }) }
+    if f.field_version is .Some(v) { o.push("field_version", .Number { value: std.json.Number { text: std.json.encode(v.to_u64()) } }) }
+    o.push("ty", encode_type_ref_json(f.ty))
+    o.push("presence", .Str { value: encode_presence_str(f.presence) })
+    if f.omit_empty { o.push("omit_empty", .Bool { value: true }) }
+    o.push("default_value", encode_default_json(f.default_value))
+    o.push("historical_default", encode_historical_json(f.historical_default))
+    o.push("constraints", encode_constraints_json(f.constraints))
+    if f.normalizations.len() > 0 {
+        let norms: Vec<std.json.Value> = [encode_norm_step_json(st) for st in f.normalizations]
+        o.push("normalizations", .List { items: norms.items })
+    }
+    if f.validation_order.len() > 0 {
+        let vord: Vec<std.json.Value> = [.Str { value: x.clone() } for x in f.validation_order]
+        o.push("validation_order", .List { items: vord.items })
+    }
+    if f.has_custom_check {
+        o.push("has_custom_check", .Bool { value: true })
+        o.push("custom_check_revision", .Number { value: std.json.Number { text: std.json.encode(f.custom_check_revision.to_u64()) } })
+    }
+    if f.has_custom_transform {
+        o.push("has_custom_transform", .Bool { value: true })
+        o.push("custom_transform_revision", .Number { value: std.json.Number { text: std.json.encode(f.custom_transform_revision.to_u64()) } })
+    }
+    o.push("metadata", encode_metadata_json(f.metadata))
+    o.finish()
+}
+
+priv fn encode_type_json(ts: TypeSnapshot) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", .Str { value: ts.id.clone() })
+    o.push("name", .Str { value: ts.name.clone() })
+    o.push("version", .Number { value: std.json.Number { text: std.json.encode(ts.version.to_u64()) } })
+    match ts.kind {
+        .Record { fields, deny_unknown_fields } => {
+            o.push("kind", .Str { value: "record" })
+            o.push("deny_unknown_fields", .Bool { value: deny_unknown_fields })
+            let flist: Vec<std.json.Value> = [encode_field_json(f) for f in fields]
+            o.push("fields", .List { items: flist.items })
+        }
+        .Enum { variants, tag, deny_unknown_fields } => {
+            o.push("kind", .Str { value: "enum" })
+            if tag is .Some(t) { o.push("tag", .Str { value: t.clone() }) }
+            o.push("deny_unknown_fields", .Bool { value: deny_unknown_fields })
+            let vlist: Vec<std.json.Value> = []
+            for v in variants {
+                let vo = std.json.object()
+                vo.push("name", .Str { value: v.name.clone() })
+                vo.push("wire_name", .Str { value: v.wire_name.clone() })
+                if v.id is .Some(id) { vo.push("id", .Number { value: std.json.Number { text: std.json.encode(id.to_u64()) } }) }
+                let vf: Vec<std.json.Value> = [encode_field_json(f) for f in v.fields]
+                vo.push("fields", .List { items: vf.items })
+                vo.push("metadata", encode_metadata_json(v.metadata))
+                vlist.push(vo.finish())
+            }
+            o.push("variants", .List { items: vlist.items })
+        }
+        .Value { inner, format, constraints } => {
+            o.push("kind", .Str { value: "value" })
+            o.push("inner", encode_type_ref_json(inner))
+            if format is .Some(fmt) { o.push("format", .Str { value: fmt.clone() }) }
+            o.push("constraints", encode_constraints_json(constraints))
+        }
+    }
+    o.push("metadata", encode_metadata_json(ts.metadata))
+    if ts.has_model_check {
+        o.push("has_model_check", .Bool { value: true })
+        o.push("model_check_revision", .Number { value: std.json.Number { text: std.json.encode(ts.model_check_revision.to_u64()) } })
+    }
+    if ts.has_model_transform {
+        o.push("has_model_transform", .Bool { value: true })
+        o.push("model_transform_revision", .Number { value: std.json.Number { text: std.json.encode(ts.model_transform_revision.to_u64()) } })
+    }
+    if ts.reserved_ids.len() > 0 {
+        let rids: Vec<std.json.Value> = [.Number { value: std.json.Number { text: std.json.encode(id.to_u64()) } } for id in ts.reserved_ids]
+        o.push("reserved_ids", .List { items: rids.items })
+    }
+    if ts.reserved_names.len() > 0 {
+        let rnames: Vec<std.json.Value> = [.Str { value: n.clone() } for n in ts.reserved_names]
+        o.push("reserved_names", .List { items: rnames.items })
+    }
+    o.finish()
+}
+
+priv fn encode_codec_json(c: CodecMeta) -> std.json.Value {
+    let o = std.json.object()
+    o.push("codec", .Str { value: c.codec.clone() })
+    o.push("layout", .Str { value: c.layout.clone() })
+    o.push("order_sensitive", .Bool { value: c.order_sensitive })
+    if c.endian is .Some(e) { o.push("endian", .Str { value: e.clone() }) }
+    if c.packing is .Some(p) { o.push("packing", .Str { value: p.clone() }) }
+    if c.checksum_scope is .Some(cs) { o.push("checksum_scope", .Str { value: cs.clone() }) }
+    o.finish()
+}
+
+/// Serialize `s` deterministically as JSON, including `snapshot_format_version` and `wire_fingerprint`.
+pub fn Snapshot.to_json(s: Snapshot) -> str {
+    let o = std.json.object()
+    o.push("snapshot_format_version", .Number { value: std.json.Number { text: std.json.encode(s.snapshot_format_version.to_u64()) } })
+    o.push("model_name", .Str { value: s.model_name.clone() })
+    o.push("model_version", .Number { value: std.json.Number { text: std.json.encode(s.model_version.to_u64()) } })
+    o.push("wire_fingerprint", .Str { value: wire_fingerprint(s) })
+    o.push("root", encode_type_ref_json(s.root))
+    o.push("codec", encode_codec_json(s.codec))
+    let defs: Vec<std.json.Value> = [encode_type_json(d) for d in s.defs]
+    o.push("defs", .List { items: defs.items })
+    let req: Vec<std.json.Value> = [.Str { value: f.clone() } for f in s.required_features]
+    o.push("required_features", .List { items: req.items })
+    if s.optional_features.len() > 0 {
+        let opt: Vec<std.json.Value> = [.Str { value: f.clone() } for f in s.optional_features]
+        o.push("optional_features", .List { items: opt.items })
+    }
+    if s.reference_bytes_hex is .Some(hex) {
+        o.push("reference_bytes_hex", .Str { value: hex.clone() })
+    }
+    std.json.encode(o.finish())
+}
+
+// --- JSON decoding (forward-compatible for unknown optional fields, strict on required features) ---
+
+priv fn snap_err(path: str, code: shape.IssueCode, msg: str) -> shape.Error {
+    shape.Error.single(path, code, msg)
+}
+
+priv fn obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(inner) => .Some(inner.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn obj_str(v: std.json.Value, key: str, path: str) -> str fails { shape.Error } {
+    let .Some(val) = obj_get(v, key) else { fail snap_err("$path/$key", .Missing, "missing required string `$key`") }
+    let .Some(s) = val.as_str() else { fail snap_err("$path/$key", .Decode, "expected string for `$key`") }
+    s.clone()
+}
+
+priv fn obj_opt_str(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(val) = obj_get(v, key) else { return .None }
+    match val.as_str() {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+priv fn obj_bool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    let .Some(val) = obj_get(v, key) else { return fallback }
+    if val is .Bool { value } { value } else { fallback }
+}
+
+priv fn obj_opt_u64(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(val) = obj_get(v, key) else { return .None }
+    if val is .Number { value } {
+        let parsed = std.num.parse_u64(value.text) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .None,
+        }
+        .Some(parsed)
+    } else {
+        .None
+    }
+}
+
+priv fn obj_opt_u32(v: std.json.Value, key: str) -> Option<u32> {
+    let .Some(n) = obj_opt_u64(v, key) else { return .None }
+    if n <= 4_294_967_295 { .Some(n.to_u32()) } else { .None }
+}
+
+priv fn obj_str_vec(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(val) = obj_get(v, key) else { return out }
+    if val is .List { items } {
+        for i in 0..items.len() {
+            if items[i].as_str() is .Some(s) { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+priv fn decode_type_ref_json(v: std.json.Value, path: str) -> shape.TypeRef fails { shape.Error } {
+    let kind = obj_str(v, "kind", path)?
+    match kind {
+        "bool" => .Bool,
+        "str" => .Str,
+        "int" | "float" => {
+            let width = if v.get_view("bits").is_none() { 64 } else { obj_opt_u64(v, "bits") ?? 0 }
+            let valid = width == 32 || width == 64 || (kind == "int" && (width == 8 || width == 16))
+            if !valid {
+                fail snap_err("$path/bits", .UnsupportedProfile, "unsupported numeric bit width for `$kind`")
+            }
+            let bits = width.to_u8()
+            if kind == "int" {
+                .Int { signed: obj_bool(v, "signed", true), bits }
+            } else {
+                .Float { bits }
+            }
+        }
+        "vec" => {
+            let .Some(item) = obj_get(v, "item") else { fail snap_err("$path/item", .Missing, "missing vec item type") }
+            .Vec { item: Box.new(decode_type_ref_json(item, "$path/item")?) }
+        }
+        "map" => {
+            let .Some(val) = obj_get(v, "value") else { fail snap_err("$path/value", .Missing, "missing map value type") }
+            .Map { value: Box.new(decode_type_ref_json(val, "$path/value")?) }
+        }
+        "nullable" => {
+            let .Some(inner) = obj_get(v, "inner") else { fail snap_err("$path/inner", .Missing, "missing nullable inner type") }
+            .Nullable { inner: Box.new(decode_type_ref_json(inner, "$path/inner")?) }
+        }
+        "named" => .Named { id: obj_str(v, "id", path)? },
+        _ => fail snap_err(path, .UnsupportedProfile, "unsupported type reference kind `$kind`"),
+    }
+}
+
+priv fn decode_presence_str(s: str, path: str) -> shape.Presence fails { shape.Error } {
+    match s {
+        "required" => .Required,
+        "optional" => .Optional,
+        "patch" => .Patch,
+        "defaulted" => .Defaulted,
+        "omit_empty" => .OmitEmpty,
+        _ => fail snap_err(path, .Decode, "unknown field presence `$s`"),
+    }
+}
+
+priv fn decode_default_json(v: std.json.Value) -> shape.DefaultValue {
+    let kind = obj_opt_str(v, "kind") ?? "none"
+    match kind {
+        "literal" => match obj_get(v, "value") {
+            .Some(inner) => .Literal { value: inner },
+            .None => .None,
+        },
+        "computed" => .Computed,
+        _ => .None,
+    }
+}
+
+priv fn decode_historical_json(v: std.json.Value) -> shape.HistoricalDefault {
+    let kind = obj_opt_str(v, "kind") ?? "unknown"
+    match kind {
+        "absent" => .Absent,
+        "bool" => .Bool { value: obj_bool(v, "value", false) },
+        "int" => {
+            if obj_get(v, "value") is .Some(n) {
+                if n is .Number { value } {
+                    let parsed: Option<i64> = try std.num.parse_i64(value.text)
+                    if parsed is .Some(iv) { return .Int { value: iv } }
+                }
+            }
+            .Unknown
+        }
+        "uint" => match obj_opt_u64(v, "value") {
+            .Some(uv) => .Uint { value: uv },
+            .None => .Unknown,
+        },
+        "float" => {
+            if obj_get(v, "value") is .Some(n) {
+                if n is .Number { value } {
+                    let parsed: Option<f64> = try std.num.parse_f64(value.text)
+                    if parsed is .Some(fv) { return .Float { value: fv } }
+                }
+            }
+            .Unknown
+        }
+        "str" => .Str { value: obj_opt_str(v, "value") ?? "" },
+        "empty_list" => .EmptyList,
+        "empty_map" => .EmptyMap,
+        _ => .Unknown,
+    }
+}
+
+priv fn decode_metadata_json(v: std.json.Value) -> shape.Metadata {
+    let examples: Vec<std.json.Value> = []
+    if obj_get(v, "examples") is .Some(ex) {
+        if ex is .List { items } {
+            for i in 0..items.len() { examples.push(items[i].clone()) }
+        }
+    }
+    shape.Metadata {
+        title: obj_opt_str(v, "title"),
+        description: obj_opt_str(v, "description"),
+        deprecated: obj_bool(v, "deprecated", false),
+        read_only: obj_bool(v, "read_only", false),
+        write_only: obj_bool(v, "write_only", false),
+        examples,
+    }
+}
+
+priv fn decode_constraints_json(v: std.json.Value) -> shape.Constraints {
+    let items_opt: Option<Box<shape.Constraints>> = match obj_get(v, "items") {
+        .Some(inner) => .Some(Box.new(decode_constraints_json(inner))),
+        .None => .None,
+    }
+    shape.Constraints {
+        min: obj_opt_str(v, "min"),
+        gt: obj_opt_str(v, "gt"),
+        max: obj_opt_str(v, "max"),
+        lt: obj_opt_str(v, "lt"),
+        multiple_of: obj_opt_str(v, "multiple_of"),
+        min_len: obj_opt_u64(v, "min_len"),
+        max_len: obj_opt_u64(v, "max_len"),
+        starts_with: obj_opt_str(v, "starts_with"),
+        ends_with: obj_opt_str(v, "ends_with"),
+        contains: obj_opt_str(v, "contains"),
+        not_blank: obj_bool(v, "not_blank", false),
+        ascii: obj_bool(v, "ascii", false),
+        alphanumeric: obj_bool(v, "alphanumeric", false),
+        lowercase: obj_bool(v, "lowercase", false),
+        uppercase: obj_bool(v, "uppercase", false),
+        unique_items: obj_bool(v, "unique_items", false),
+        unique_items_schema: obj_bool(v, "unique_items", false),
+        min_items: obj_opt_u64(v, "min_items"),
+        max_items: obj_opt_u64(v, "max_items"),
+        items: items_opt,
+    }
+}
+
+priv fn decode_norm_steps_json(v: std.json.Value) -> Vec<NormStep> {
+    let out: Vec<NormStep> = []
+    let .Some(list) = obj_get(v, "normalizations") else { return out }
+    let .List { items } = list else { return out }
+    for i in 0..items.len() {
+        let item = items[i]
+        let kind = obj_opt_str(item, "kind") ?? ""
+        match kind {
+            "trim" => out.push(.Trim),
+            "to_lower" => out.push(.ToLower),
+            "to_upper" => out.push(.ToUpper),
+            "nfc" => out.push(.Nfc),
+            "custom" => out.push(.Custom {
+                name: obj_opt_str(item, "name") ?? "custom",
+                revision: obj_opt_u32(item, "revision") ?? 1,
+            }),
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn decode_field_json(v: std.json.Value, path: str) -> FieldSnapshot fails { shape.Error } {
+    let name = obj_str(v, "name", path)?
+    let wire_name = obj_opt_str(v, "wire_name") ?? name.clone()
+    let .Some(ty_v) = obj_get(v, "ty") else { fail snap_err("$path/ty", .Missing, "missing field type") }
+    let ty = decode_type_ref_json(ty_v, "$path/ty")?
+    let presence = decode_presence_str(obj_opt_str(v, "presence") ?? "required", "$path/presence")?
+    let default_value: shape.DefaultValue = match obj_get(v, "default_value") {
+        .Some(dv) => decode_default_json(dv),
+        .None => .None,
+    }
+    let historical_default: shape.HistoricalDefault = match obj_get(v, "historical_default") {
+        .Some(hv) => decode_historical_json(hv),
+        .None => .Unknown,
+    }
+    let constraints = match obj_get(v, "constraints") {
+        .Some(cv) => decode_constraints_json(cv),
+        .None => shape.Constraints {},
+    }
+    let metadata = match obj_get(v, "metadata") {
+        .Some(mv) => decode_metadata_json(mv),
+        .None => shape.Metadata {},
+    }
+    FieldSnapshot {
+        name,
+        wire_name,
+        alias: obj_opt_str(v, "alias"),
+        id: obj_opt_u32(v, "id"),
+        since: obj_opt_u32(v, "since"),
+        field_version: obj_opt_u32(v, "field_version"),
+        ty,
+        presence,
+        omit_empty: obj_bool(v, "omit_empty", false),
+        default_value,
+        historical_default,
+        constraints,
+        normalizations: decode_norm_steps_json(v),
+        validation_order: obj_str_vec(v, "validation_order"),
+        has_custom_check: obj_bool(v, "has_custom_check", false),
+        custom_check_revision: obj_opt_u32(v, "custom_check_revision") ?? 0,
+        has_custom_transform: obj_bool(v, "has_custom_transform", false),
+        custom_transform_revision: obj_opt_u32(v, "custom_transform_revision") ?? 0,
+        metadata,
+    }
+}
+
+priv fn decode_fields_list(v: std.json.Value, key: str, path: str) -> Vec<FieldSnapshot> fails { shape.Error } {
+    let out: Vec<FieldSnapshot> = []
+    let .Some(list) = obj_get(v, key) else { return out }
+    let .List { items } = list else { fail snap_err("$path/$key", .Decode, "expected array for `$key`") }
+    for i in 0..items.len() {
+        out.push(decode_field_json(items[i], "$path/$key/$i")?)
+    }
+    out
+}
+
+priv fn decode_type_json(v: std.json.Value, path: str) -> TypeSnapshot fails { shape.Error } {
+    let id = obj_str(v, "id", path)?
+    let name = obj_opt_str(v, "name") ?? id.clone()
+    let version = obj_opt_u32(v, "version") ?? 0
+    let kind_s = obj_str(v, "kind", path)?
+    let kind: TypeKindSnapshot = match kind_s {
+        "record" => .Record {
+            fields: decode_fields_list(v, "fields", path)?,
+            deny_unknown_fields: obj_bool(v, "deny_unknown_fields", false),
+        },
+        "enum" => {
+            let variants: Vec<VariantSnapshot> = []
+            if obj_get(v, "variants") is .Some(vl) {
+                if vl is .List { items } {
+                    for i in 0..items.len() {
+                        let vi = items[i]
+                        let vname = obj_str(vi, "name", "$path/variants/$i")?
+                        let vwire = obj_opt_str(vi, "wire_name") ?? vname.clone()
+                        let vmeta = match obj_get(vi, "metadata") {
+                            .Some(mv) => decode_metadata_json(mv),
+                            .None => shape.Metadata {},
+                        }
+                        variants.push(VariantSnapshot {
+                            name: vname,
+                            wire_name: vwire,
+                            id: obj_opt_u32(vi, "id"),
+                            fields: decode_fields_list(vi, "fields", "$path/variants/$i")?,
+                            metadata: vmeta,
+                        })
+                    }
+                }
+            }
+            .Enum {
+                variants,
+                tag: obj_opt_str(v, "tag"),
+                deny_unknown_fields: obj_bool(v, "deny_unknown_fields", false),
+            }
+        }
+        "value" => {
+            let .Some(iv) = obj_get(v, "inner") else { fail snap_err("$path/inner", .Missing, "missing value inner type") }
+            let constraints = match obj_get(v, "constraints") {
+                .Some(cv) => decode_constraints_json(cv),
+                .None => shape.Constraints {},
+            }
+            .Value {
+                inner: decode_type_ref_json(iv, "$path/inner")?,
+                format: obj_opt_str(v, "format"),
+                constraints,
+            }
+        }
+        _ => fail snap_err("$path/kind", .UnsupportedProfile, "unsupported type kind `$kind_s`"),
+    }
+    let metadata = match obj_get(v, "metadata") {
+        .Some(mv) => decode_metadata_json(mv),
+        .None => shape.Metadata {},
+    }
+    let reserved_ids: Vec<u32> = []
+    if obj_get(v, "reserved_ids") is .Some(rl) {
+        if rl is .List { items } {
+            for i in 0..items.len() {
+                if items[i] is .Number { value } {
+                    let parsed: Option<u64> = try std.num.parse_u64(value.text)
+                    if parsed is .Some(n) && n <= 4_294_967_295 { reserved_ids.push(n.to_u32()) }
+                }
+            }
+        }
+    }
+    TypeSnapshot {
+        id,
+        name,
+        version,
+        kind,
+        metadata,
+        has_model_check: obj_bool(v, "has_model_check", false),
+        model_check_revision: obj_opt_u32(v, "model_check_revision") ?? 0,
+        has_model_transform: obj_bool(v, "has_model_transform", false),
+        model_transform_revision: obj_opt_u32(v, "model_transform_revision") ?? 0,
+        reserved_ids,
+        reserved_names: obj_str_vec(v, "reserved_names"),
+    }
+}
+
+/// Decode a durable `Snapshot` from JSON without compiling its original model types.
+/// Unknown optional descriptor fields are ignored; unsupported `snapshot_format_version`
+/// or unknown `required_features` are rejected with a typed `Error`.
+pub fn Snapshot.from_json(raw: str) -> Snapshot fails { shape.Error } {
+    let val = std.json.Value.parse(raw) catch {
+        bad => fail shape.Error.from_json_bad(bad, shape.Limits.default().max_path_bytes)
+    }
+    if !(val is .Object { .. }) {
+        fail snap_err("", .Decode, "snapshot JSON must be an object")
+    }
+    let fmt_ver = obj_opt_u32(val, "snapshot_format_version") ?? 0
+    if fmt_ver == 0 || fmt_ver > SNAPSHOT_FORMAT_VERSION {
+        fail snap_err(
+            "/snapshot_format_version",
+            .UnsupportedProfile,
+            "unsupported snapshot_format_version `$fmt_ver` (max supported: $SNAPSHOT_FORMAT_VERSION)",
+        )
+    }
+    let req_features: Vec<str> = []
+    if obj_get(val, "required_features") is .Some(features) {
+        let .List { items } = features else {
+            fail snap_err("/required_features", .Decode, "expected an array of required features")
+        }
+        for i in 0..items.len() {
+            let .Some(feat) = items[i].as_str() else {
+                fail snap_err("/required_features", .Decode, "expected a required feature name")
+            }
+            if !is_supported_snapshot_feature(feat) {
+                fail snap_err(
+                    "/required_features",
+                    .UnsupportedProfile,
+                    "unsupported required snapshot feature `$feat`",
+                )
+            }
+            req_features.push(feat.clone())
+        }
+    }
+    let model_name = obj_str(val, "model_name", "")?
+    let model_version = obj_opt_u32(val, "model_version") ?? 1
+    let .Some(root_v) = obj_get(val, "root") else { fail snap_err("/root", .Missing, "missing snapshot root type") }
+    let root = decode_type_ref_json(root_v, "/root")?
+    let codec = match obj_get(val, "codec") {
+        .Some(cv) => CodecMeta {
+            codec: obj_opt_str(cv, "codec") ?? "json",
+            layout: obj_opt_str(cv, "layout") ?? "named",
+            order_sensitive: obj_bool(cv, "order_sensitive", false),
+            endian: obj_opt_str(cv, "endian"),
+            packing: obj_opt_str(cv, "packing"),
+            checksum_scope: obj_opt_str(cv, "checksum_scope"),
+        },
+        .None => CodecMeta {},
+    }
+    let defs: Vec<TypeSnapshot> = []
+    if obj_get(val, "defs") is .Some(dl) {
+        let .List { items } = dl else { fail snap_err("/defs", .Decode, "expected array for `defs`") }
+        for i in 0..items.len() {
+            defs.push(decode_type_json(items[i], "/defs/$i")?)
+        }
+    }
+    verify_snapshot_definitions(root, defs)?
+    Snapshot {
+        snapshot_format_version: fmt_ver,
+        model_name,
+        model_version,
+        root,
+        codec,
+        defs,
+        required_features: req_features,
+        optional_features: obj_str_vec(val, "optional_features"),
+        reference_bytes_hex: obj_opt_str(val, "reference_bytes_hex"),
+    }
+}

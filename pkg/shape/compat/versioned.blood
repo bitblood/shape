@@ -1,0 +1,379 @@
+namespace shape.compat
+
+// --- Single-model versioned rules & resolution (E7) ---
+
+/// One field declaration inside a `VersionedModel`.
+/// Multiple declarations may share the same canonical external `wire_name` when
+/// distinguished by explicit `field_version` (e.g. `age` at V1 and `age_new` with
+/// `name: "age", version: 2`).
+pub struct VersionedField {
+    pub decl_name: str
+    pub since: Option<u32> = .None
+    pub field_version: Option<u32> = .None
+    pub id: Option<u32> = .None
+    pub wire_name: str
+    pub alias: Option<str> = .None
+    pub ty: shape.TypeRef
+    pub presence: shape.Presence = .Required
+    pub omit_empty: bool = false
+    pub default_value: shape.DefaultValue = .None
+    pub historical_default: Option<shape.HistoricalDefault> = .None
+    pub constraints: shape.Constraints = shape.Constraints {}
+    pub normalizations: Vec<NormStep> = []
+    pub metadata: shape.Metadata = shape.Metadata {}
+}
+
+pub fn VersionedField.new(decl_name: str, move ty: shape.TypeRef) -> VersionedField {
+    VersionedField {
+        decl_name: decl_name.clone(),
+        wire_name: decl_name.clone(),
+        ty,
+    }
+}
+
+pub fn VersionedField.str(decl_name: str) -> VersionedField { VersionedField.new(decl_name, .Str) }
+pub fn VersionedField.u8(decl_name: str) -> VersionedField { VersionedField.new(decl_name, .Int { signed: false, bits: 8 }) }
+pub fn VersionedField.u32(decl_name: str) -> VersionedField { VersionedField.new(decl_name, .Int { signed: false, bits: 32 }) }
+pub fn VersionedField.i64(decl_name: str) -> VersionedField { VersionedField.new(decl_name, .Int { signed: true, bits: 64 }) }
+pub fn VersionedField.bool(decl_name: str) -> VersionedField { VersionedField.new(decl_name, .Bool) }
+pub fn VersionedField.list(decl_name: str, move item: shape.TypeRef) -> VersionedField {
+    VersionedField.new(decl_name, shape.TypeRef.list(move item))
+}
+
+pub fn VersionedField.name(move f: VersionedField, wire_name: str) -> VersionedField {
+    f.wire_name = wire_name.clone()
+    f
+}
+
+pub fn VersionedField.alias(move f: VersionedField, alias: str) -> VersionedField {
+    f.alias = .Some(alias.clone())
+    f
+}
+
+pub fn VersionedField.id(move f: VersionedField, tag: u32) -> VersionedField {
+    f.id = .Some(tag)
+    f
+}
+
+pub fn VersionedField.since(move f: VersionedField, ver: u32) -> VersionedField {
+    f.since = .Some(ver)
+    f
+}
+
+pub fn VersionedField.version(move f: VersionedField, ver: u32) -> VersionedField {
+    f.field_version = .Some(ver)
+    f
+}
+
+pub fn VersionedField.min(move f: VersionedField, v: i64) -> VersionedField {
+    f.constraints.min = .Some(std.json.encode(v))
+    f
+}
+
+pub fn VersionedField.max(move f: VersionedField, v: i64) -> VersionedField {
+    f.constraints.max = .Some(std.json.encode(v))
+    f
+}
+
+pub fn VersionedField.min_len(move f: VersionedField, n: u64) -> VersionedField {
+    f.constraints.min_len = .Some(n)
+    f
+}
+
+pub fn VersionedField.max_len(move f: VersionedField, n: u64) -> VersionedField {
+    f.constraints.max_len = .Some(n)
+    f
+}
+
+pub fn VersionedField.default_empty(move f: VersionedField) -> VersionedField {
+    f.presence = .Defaulted
+    match f.ty {
+        .Vec { .. } => {
+            let empty: Vec<std.json.Value> = []
+            f.default_value = .Literal { value: .List { items: empty.items } }
+            f.historical_default = .Some(.EmptyList)
+        }
+        .Map { .. } => {
+            f.default_value = .Literal { value: std.json.object().finish() }
+            f.historical_default = .Some(.EmptyMap)
+        }
+        .Str => {
+            f.default_value = .Literal { value: .Str { value: "" } }
+            f.historical_default = .Some(.Str { value: "" })
+        }
+        _ => {}
+    }
+    f
+}
+
+pub fn VersionedField.optional(move f: VersionedField) -> VersionedField {
+    f.presence = .Optional
+    f.ty = shape.TypeRef.nullable(f.ty.clone())
+    f.historical_default = .Some(.Absent)
+    f
+}
+
+pub fn VersionedField.description(move f: VersionedField, desc: str) -> VersionedField {
+    f.metadata.description = .Some(desc.clone())
+    f
+}
+
+/// Optional per-version check hook registered on a `VersionedModel`.
+priv struct VersionCheckHook {
+    pub version: u32
+    pub check: fn(std.json.Value) -> bool
+    pub message: str
+}
+
+/// Single-model declaration with versioned field rules (`since` and `version`),
+/// automatic numeric tag inheritance, ambiguity rejection, and per-version resolution.
+pub struct VersionedModel {
+    pub model_name: str
+    pub max_version: u32
+    pub deny_unknown_fields: bool = false
+    priv fields: Vec<VersionedField> = []
+    priv checks: Vec<VersionCheckHook> = []
+}
+
+pub fn VersionedModel.new(model_name: str, max_version: u32) -> VersionedModel {
+    VersionedModel {
+        model_name: model_name.clone(),
+        max_version,
+    }
+}
+
+pub fn VersionedModel.deny_unknown(move m: VersionedModel) -> VersionedModel {
+    m.deny_unknown_fields = true
+    m
+}
+
+pub fn VersionedModel.field(move m: VersionedModel, move f: VersionedField) -> VersionedModel {
+    m.fields.push(move f)
+    m
+}
+
+pub fn VersionedModel.version_check(
+    move m: VersionedModel,
+    version: u32,
+    check: fn(std.json.Value) -> bool,
+    message: str,
+) -> VersionedModel {
+    m.checks.push(VersionCheckHook { version, check, message: message.clone() })
+    m
+}
+
+priv fn effective_field_rev(f: VersionedField) -> u32 {
+    if f.field_version is .Some(v) { return v }
+    if f.since is .Some(s) { return s }
+    1
+}
+
+/// Validate all declarations in `m`:
+/// - `max_version >= 1`
+/// - Reject `since` and `version` set to `0`
+/// - Reject duplicate active revisions for the same canonical key (including omitting `version` on a second decl)
+/// - Reject conflicting numeric tags for the same canonical key
+/// - Reject two different canonical keys claiming the same numeric tag
+pub fn VersionedModel.validate_declarations(m: VersionedModel) fails { shape.Error } {
+    if m.max_version == 0 {
+        fail shape.Error.single("", .UnsupportedProfile, "model `version` must be >= 1")
+    }
+    for i in 0..m.fields.len() {
+        let fi = m.fields[i]
+        if fi.since == .Some(0) || fi.field_version == .Some(0) {
+            fail shape.Error.single("/${fi.wire_name}", .UnsupportedProfile, "field `since` and `version` must be >= 1")
+        }
+        let rev_i = effective_field_rev(fi)
+        for j in (i + 1)..m.fields.len() {
+            let fj = m.fields[j]
+            let rev_j = effective_field_rev(fj)
+            if fi.wire_name == fj.wire_name {
+                // Same logical key: must have distinct explicit revisions and compatible numeric tags.
+                if fi.since.is_some() || fj.since.is_some() {
+                    fail shape.Error.single(
+                        "/${fi.wire_name}",
+                        .UnsupportedProfile,
+                        "`since` introduces a new field and cannot shadow `${fi.wire_name}`",
+                    )
+                }
+                if rev_i == rev_j {
+                    fail shape.Error.single(
+                        "/${fi.wire_name}",
+                        .UnsupportedProfile,
+                        "duplicate or ambiguous active field `${fi.wire_name}` at revision $rev_i",
+                    )
+                }
+                if fi.id is .Some(id_i) {
+                    if fj.id is .Some(id_j) && id_i != id_j {
+                        fail shape.Error.single(
+                            "/${fi.wire_name}",
+                            .UnsupportedProfile,
+                            "conflicting numeric tag on `${fi.wire_name}`: `$id_i` vs `$id_j`",
+                        )
+                    }
+                }
+            } else {
+                // Different logical keys cannot share a numeric tag.
+                if fi.id is .Some(id_i) {
+                    if fj.id is .Some(id_j) && id_i == id_j {
+                        fail shape.Error.single(
+                            "/${fj.wire_name}",
+                            .UnsupportedProfile,
+                            "conflicting identity: fields `${fi.wire_name}` and `${fj.wire_name}` both claim tag `$id_i`",
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn inherited_tag_for_key(fields: [VersionedField], wire_name: str) -> Option<u32> {
+    for f in fields {
+        if f.wire_name == wire_name && f.id.is_some() {
+            return f.id
+        }
+    }
+    .None
+}
+
+/// Resolve the active fields for `selected_version` (`1 <= selected_version <= m.max_version`).
+/// For each canonical wire key, picks the highest declaration revision `<= selected_version`,
+/// inherits any numeric tag declared on another revision of the same key, and publishes ONLY
+/// the canonical wire name (never internal declaration labels like `age_new`).
+pub fn VersionedModel.resolve_fields(m: VersionedModel, selected_version: u32) -> Vec<VersionedField> fails { shape.Error } {
+    m.validate_declarations()?
+    if selected_version == 0 || selected_version > m.max_version {
+        fail shape.Error.single(
+            "",
+            .UnsupportedProfile,
+            "unsupported version `$selected_version` for `${m.model_name}` (supported: 1..=${m.max_version})",
+        )
+    }
+    let key_order: Vec<str> = []
+    for f in m.fields {
+        let rev = effective_field_rev(f)
+        if rev > selected_version { continue }
+        if !key_order.contains(f.wire_name) {
+            key_order.push(f.wire_name.clone())
+        }
+    }
+    let resolved: Vec<VersionedField> = []
+    for key in key_order {
+        let best_idx: Option<u64> = .None
+        let best_rev: u32 = 0
+        for i in 0..m.fields.len() {
+            let f = m.fields[i]
+            if f.wire_name != key { continue }
+            let rev = effective_field_rev(f)
+            if rev <= selected_version && (best_idx.is_none() || rev > best_rev) {
+                best_idx = .Some(i)
+                best_rev = rev
+            }
+        }
+        if best_idx is .Some(idx) {
+            let chosen = m.fields[idx].clone()
+            // Never expose internal declaration labels like `age_new`; canonical key is `wire_name`.
+            chosen.decl_name = chosen.wire_name.clone()
+            if chosen.id.is_none() {
+                chosen.id = inherited_tag_for_key(m.fields.view_of(), key)
+            }
+            resolved.push(move chosen)
+        }
+    }
+    resolved
+}
+
+/// Build the resolved `Description` for `selected_version`.
+pub fn VersionedModel.describe_version(m: VersionedModel, selected_version: u32) -> shape.Description fails { shape.Error } {
+    let active = m.resolve_fields(selected_version)?
+    let g = shape.GraphBuilder.new()
+    let fields: Vec<shape.FieldSchema> = []
+    for f in active {
+        let has_id = f.id.is_some()
+        let id_value = f.id ?? 0
+        if f.historical_default is .Some(hd) {
+            g.set_historical_default(m.model_name, .None, f.wire_name, hd.clone())
+        }
+        fields.push(shape.FieldSchema {
+            name: f.wire_name.clone(),
+            wire_name: f.wire_name.clone(),
+            alias: f.alias.clone(),
+            ty: f.ty.clone(),
+            presence: f.presence,
+            omit_empty: f.omit_empty,
+            has_id,
+            id_value,
+            default_value: f.default_value.clone(),
+            constraints: f.constraints.clone(),
+            metadata: f.metadata.clone(),
+        })
+    }
+    let parts = m.model_name.split(".")
+    let short = if parts.len() > 0 { parts[parts.len() - 1].clone() } else { m.model_name.clone() }
+    g.add_type(shape.TypeSchema {
+        id: m.model_name.clone(),
+        name: short,
+        version_number: selected_version,
+        kind: .Record { fields, deny_unknown_fields: m.deny_unknown_fields },
+    })
+    g.finish(.Named { id: m.model_name.clone() })?
+}
+
+/// Build a durable `Snapshot` for `selected_version`.
+pub fn VersionedModel.snapshot_version(m: VersionedModel, selected_version: u32) -> Snapshot fails { shape.Error } {
+    let d = m.describe_version(selected_version)?
+    Snapshot.from_description(d)
+}
+
+/// Validate raw JSON against `selected_version`, running active field rules and any
+/// per-version check hook registered for `selected_version`.
+pub fn VersionedModel.validate_json(m: VersionedModel, selected_version: u32, raw: str) fails { shape.Error } {
+    let d = m.describe_version(selected_version)?
+    d.validate_json(raw)?
+    let val = std.json.Value.parse(raw) catch {
+        bad => fail shape.Error.from_json_bad(bad, shape.Limits.default().max_path_bytes)
+    }
+    for hook in m.checks {
+        if hook.version == selected_version {
+            if !(hook.check)(val) {
+                fail shape.Error.single("", .Custom, hook.message)
+            }
+        }
+    }
+}
+
+/// Return `true` iff `raw` is valid JSON under `selected_version`.
+pub fn VersionedModel.is_valid_json(m: VersionedModel, selected_version: u32, raw: str) -> bool {
+    (try m.validate_json(selected_version, raw)).is_ok()
+}
+
+/// Parse and validate `raw` under `selected_version`, materializing active defaults for
+/// absent keys while rejecting explicit `null` on non-nullable fields and emitting ONLY
+/// active canonical keys (never `age_new` or inactive fields).
+pub fn VersionedModel.parse_json_value(
+    m: VersionedModel,
+    selected_version: u32,
+    raw: str,
+) -> std.json.Value fails { shape.Error } {
+    m.validate_json(selected_version, raw)?
+    let active = m.resolve_fields(selected_version)?
+    let val = std.json.Value.parse(raw) catch {
+        bad => fail shape.Error.from_json_bad(bad, shape.Limits.default().max_path_bytes)
+    }
+    let out = std.json.object()
+    for f in active {
+        if val.get_view(f.wire_name) is .Some(v) {
+            out.push(f.wire_name, v.to_owned())
+        } else if f.alias is .Some(al) {
+            if val.get_view(al) is .Some(v) {
+                out.push(f.wire_name, v.to_owned())
+            } else if f.default_value is .Literal { value } {
+                out.push(f.wire_name, value)
+            }
+        } else if f.default_value is .Literal { value } {
+            out.push(f.wire_name, value)
+        }
+    }
+    out.finish()
+}

@@ -1,0 +1,148 @@
+namespace shape
+
+@derive(Copy, shape.Versioned)
+@shape.Versioned(name: "app.Measurement", version: 2)
+priv struct VersionedMeasurement {
+    @shape.Versioned(min: 18, max: 300)
+    age: u16
+
+    @shape.Versioned(min: -10, max: 10)
+    offset: i32
+
+    @shape.Versioned(min: 0, max: 1)
+    ratio: f64
+}
+
+test "versioned records enforce numeric bounds beyond u8" {
+    let d = describe<VersionedMeasurement.V2>()?
+    let ok = r#"{"age":300,"offset":-10,"ratio":1}"#
+    assert d.is_valid_json(ok)
+    assert parse<VersionedMeasurement.V2>(ok)?.age == 300
+    let bad = r#"{"age":17,"offset":11,"ratio":-0.1}"#
+    assert !d.is_valid_json(bad)
+    let .Err(err) = try parse<VersionedMeasurement.V2>(bad) else { assert false; return }
+    assert err.issues.len() == 3
+    assert err.issues[0].path == "/age" && err.issues[0].code == .Min
+    assert err.issues[1].path == "/offset" && err.issues[1].code == .Max
+    assert err.issues[2].path == "/ratio" && err.issues[2].code == .Min
+}
+
+@derive(shape.Schema)
+priv struct NestedContact {
+    @shape.str(trim)
+    email: Email
+}
+
+@derive(shape.Versioned)
+priv struct VersionedDirectory { contacts: Vec<NestedContact> }
+
+test "versioned records normalize and validate the active children" {
+    let bad = r#"{"contacts":[{"email":"invalid"}]}"#
+    assert !describe<VersionedDirectory.V1>()?.is_valid_json(bad)
+    let .Err(err) = try parse<VersionedDirectory.V1>(bad) else { assert false; return }
+    assert err.issues.len() == 1
+    assert err.issues[0].path == "/contacts/0/email"
+    assert err.issues[0].code == .Format
+    let got = parse<VersionedDirectory.V1>(r#"{"contacts":[{"email":" ada@example.com "}]}"#)?
+    assert got.contacts[0].email.value == "ada@example.com"
+    let .Err(depth) = try validate_with(got, Limits { max_depth: 1 }) else { assert false; return }
+    assert depth.issues[0].code == .LimitExceeded
+    assert depth.issues[0].path == "/contacts"
+}
+
+test "versioned records refuse incompatible or impossible field rules" {
+    let cases: Vec<(std.meta.TyNode, str, i64)> = [
+        (.Str, "min", 5),
+        (.Scalar { kind: .U8 }, "min", 256),
+        (.Bool, "min_len", 1),
+        (.Str, "max_len", -1),
+        (.Str, "id", 4_294_967_296),
+        (.Str, "since", 0),
+        (.Str, "version", 0),
+    ]
+    for (ty, key, value) in move cases {
+        let fields: Vec<std.meta.Field> = [mk_field("input", 0, [std.meta.AttrArg { key, value: .Int { value } }])]
+        let s = make_simple_struct_schema([], fields, [], [], [ty])
+        let .Err(err) = try parse_vfields(s, fields) else { assert false; return }
+        assert err.field == "input"
+    }
+}
+
+test "versioned records refuse initializers they cannot carry into generated types" {
+    let f = mk_field("label", 0, [])
+    f.default = .Literal { value: .Str { value: "published" } }
+    let s = make_simple_struct_schema([], [f.clone()], [], [], [.Str])
+    let .Err(err) = try parse_vfields(s, [f]) else { assert false; return }
+    assert err.field == "label"
+    assert err.reason.contains("default")
+}
+
+test "versioned records check names and aliases only within active revisions" {
+    let revision = std.meta.AttrArg { key: "version", value: .Int { value: 2 } }
+    let nickname = std.meta.AttrArg { key: "alias", value: .Str { value: "nick" } }
+    let fields: Vec<std.meta.Field> = [
+        mk_field("name", 0, [nickname.clone()]),
+        mk_field("name_v2", 0, [revision.clone(), std.meta.AttrArg { key: "name", value: .Str { value: "name" } }]),
+        mk_field("nick", 0, [std.meta.AttrArg { key: "since", value: .Int { value: 2 } }]),
+    ]
+    let s = make_simple_struct_schema([revision], fields, [], [], [.Str])
+    assert (try parse_vfields(s, fields)).is_ok()
+    fields[1].attrs.push(nickname)
+    let .Err(err) = try parse_vfields(s, fields) else { assert false; return }
+    assert err.reason.contains("nick")
+}
+
+@derive(shape.Versioned)
+@shape.Versioned(name: "app.TagSet", version: 2)
+priv struct VersionedTagSet {
+    @shape.Versioned(id: 1)
+    name: str
+
+    @shape.Versioned(id: 2, since: 2)
+    scores: Vec<u32> = []
+
+    @shape.Versioned(id: 3, since: 2)
+    note: str = ""
+}
+
+test "versioned records support empty Vec<T> and str defaults in JSON and struct literals" {
+    let parsed = parse<VersionedTagSet.V2>(r#"{"name":"Ada"}"#)?
+    assert parsed.name == "Ada"
+    assert parsed.scores.is_empty()
+    assert parsed.note == ""
+
+    let filled = parse<VersionedTagSet.V2>(r#"{"name":"Ada","scores":[7,9],"note":"ok"}"#)?
+    assert filled.scores.len() == 2 && filled.scores[0] == 7 && filled.scores[1] == 9
+    assert filled.note == "ok"
+
+    // Generated struct fields also carry their empty defaults for direct Blood construction.
+    let direct = VersionedTagSet.V2 { name: "Grace" }
+    assert direct.scores.is_empty() && direct.note == ""
+
+    let desc = describe<VersionedTagSet.V2>()?
+    assert desc.effective_historical_default("app.TagSet", "scores") == .EmptyList
+    assert desc.effective_historical_default("app.TagSet", "note") == .Str { value: "" }
+}
+
+test "versioned default diagnostics distinguish non-empty strings, computed str, and unsupported types" {
+    let non_empty = mk_field("label", 0, [])
+    non_empty.default = .Literal { value: .Str { value: "published" } }
+    let s_str = make_simple_struct_schema([], [non_empty.clone()], [], [], [.Str])
+    let .Err(e1) = try parse_vfields(s_str, [non_empty]) else { assert false; return }
+    assert e1.field == "label" && e1.reason.contains("published")
+
+    let computed = mk_field("label", 0, [])
+    computed.default = .Computed
+    let .Err(e2) = try parse_vfields(s_str, [computed]) else { assert false; return }
+    assert e2.field == "label" && e2.reason.contains("computed default")
+
+    let bad_flag = mk_field("count", 0, [std.meta.AttrArg { key: "default_empty", value: .Bool { value: true } }])
+    let s_u32 = make_simple_struct_schema([], [bad_flag.clone()], [], [], [.Scalar { kind: .U32 }])
+    let .Err(e3) = try parse_vfields(s_u32, [bad_flag]) else { assert false; return }
+    assert e3.field == "count" && e3.reason.contains("default_empty")
+
+    let int_lit = mk_field("count", 0, [])
+    int_lit.default = .Literal { value: .U32 { value: 42 } }
+    let .Err(e4) = try parse_vfields(s_u32, [int_lit]) else { assert false; return }
+    assert e4.field == "count" && e4.reason.contains("default initializer")
+}

@@ -1,0 +1,411 @@
+namespace shape_compat_e3_tests
+
+// =========================================================================
+// Stage E3 + Stage A6: Cross-layer integration across Wire, Layout, and Compat
+// =========================================================================
+
+// --- E3 Models: Dual Schema + Wire Codec models for bidirectional evolution & rewrite ---
+
+@derive(shape.Schema, shape.Codec, Eq, Show)
+@shape.Schema(name: "storage.account", version: 1)
+@shape.Codec(name: "storage.account", version: 1)
+pub struct StorageAccountV1 {
+    @shape.field(id: 1)
+    @shape.str(min_len: 2)
+    pub name: str
+
+    @shape.field(id: 2)
+    @shape.number(min: 18)
+    pub age: u8
+}
+
+@derive(shape.Schema, shape.Codec, Eq, Show)
+@shape.Schema(name: "storage.account", version: 2)
+@shape.Codec(name: "storage.account", version: 2)
+pub struct StorageAccountV2 {
+    @shape.field(id: 1)
+    @shape.str(min_len: 2)
+    pub name: str
+
+    @shape.field(id: 2)
+    @shape.number(min: 18)
+    pub age: u8
+
+    @shape.field(id: 3, historical_empty: true)
+    pub roles: Vec<str> = []
+
+    @shape.field(id: 4)
+    pub tier: str = "free"
+}
+
+@derive(shape.Codec, Eq, Show)
+@shape.Codec(name: "storage.account", version: 2)
+pub struct StrictAccountV2 {
+    @shape.field(id: 1)
+    pub name: str
+
+    @shape.field(id: 2)
+    pub age: u8
+
+    @shape.field(id: 3)
+    pub roles: Vec<str>
+
+    @shape.field(id: 4)
+    pub tier: str
+}
+
+// --- E3 Physical Layout models: Equal-length endianness flip ---
+
+@derive(Copy, Eq, Show, shape.Layout)
+@shape.Layout(name: "storage.trailer", version: 1, size: 48)
+pub struct TrailerBig {
+    @shape.layout(offset: 0, magic: "STRG0001")
+    pub magic: [u8; 8]
+
+    @shape.layout(offset: 8)
+    pub blob_id: [u8; 32]
+
+    @shape.layout(offset: 40, endian: .Big)
+    pub size: u64
+}
+
+@derive(Copy, Eq, Show, shape.Layout)
+@shape.Layout(name: "storage.trailer", version: 2, size: 48)
+pub struct TrailerLittle {
+    @shape.layout(offset: 0, magic: "STRG0001")
+    pub magic: [u8; 8]
+
+    @shape.layout(offset: 8)
+    pub blob_id: [u8; 32]
+
+    @shape.layout(offset: 40, endian: .Little)
+    pub size: u64
+}
+
+// --- A6 Models: Documentation-only edits on Schema + Codec derived types ---
+
+/// Account profile stored in binary wire format.
+/// Second line of original model docs.
+@derive(shape.Schema, shape.Codec, Eq, Show)
+@shape.Schema(name: "docs.account", version: 1)
+@shape.Codec(name: "docs.account", version: 1)
+pub struct DocAccountBefore {
+    /// Original display name doc comment.
+    /// Multiline detail.
+    @shape.field(id: 1)
+    @shape.str(min_len: 2)
+    pub name: str
+
+    /// Original source comment to be overridden later.
+    @shape.field(id: 2)
+    @shape.number(min: 18)
+    pub age: u8
+
+    @shape.field(id: 3)
+    pub active: bool
+}
+
+/// Completely rewritten source comment (overridden by explicit description).
+@derive(shape.Schema, shape.Codec, Eq, Show)
+@shape.Schema(name: "docs.account", version: 1, description: "Revised model description via attribute.")
+@shape.Codec(name: "docs.account", version: 1)
+pub struct DocAccountAfter {
+    /// Updated display name doc comment.
+    @shape.field(id: 1)
+    @shape.str(min_len: 2)
+    pub name: str
+
+    /// Ignored because explicit description wins.
+    @shape.field(id: 2, description: "Minimum legal age in years.")
+    @shape.number(min: 18)
+    pub age: u8
+
+    @shape.field(id: 3)
+    pub active: bool
+}
+
+priv fn has_code_at(findings: [shape.compat.Finding], code: shape.compat.FindingCode, path: str) -> bool {
+    for f in findings {
+        if f.code == code && f.path == path {
+            return true
+        }
+    }
+    false
+}
+
+priv fn make_trailer_snapshot(version: u32, endian: str) -> shape.compat.Snapshot fails { shape.Error } {
+    let desc = shape.Model.record("storage.trailer")
+        .version(version)
+        .field(shape.Field.str("magic").id(1))
+        .field(shape.Field.u64("size").id(2))
+        .build()?
+    shape.compat.Snapshot.from_description(desc)
+        .with_codec("binary", "fixed")
+        .with_endian(endian)
+}
+
+priv fn guarded_trailer_mutate(
+    mut target: Vec<u8>,
+    base_layout: shape.LayoutSpec,
+    cand_layout: shape.LayoutSpec,
+    base_snap: shape.compat.Snapshot,
+    cand_snap: shape.compat.Snapshot,
+    new_trailer: TrailerLittle,
+) -> bool {
+    let ldiff = shape.compare_layouts(base_layout, cand_layout)
+    let crep = shape.compat.check_snapshots(base_snap, cand_snap, .Backward, .None)
+    if ldiff.has_breaking() || !crep.passed {
+        return false
+    }
+    if (try shape.encode_layout<TrailerLittle>(new_trailer)) is .Ok(encoded) {
+        target = encoded
+        return true
+    }
+    false
+}
+
+test "E3: Wire bidirectional read and decode_record V2->V1->V2 rewrite vs plain decode loss" {
+    // Compat report predicts safe backward/forward reads but unsafe naive rewrite on /roles and /tier.
+    let rep = shape.compat.check<StorageAccountV1, StorageAccountV2>()?
+    assert rep.passed
+    assert rep.backward
+    assert rep.forward
+    assert !rep.rewrite_safe
+    assert has_code_at(rep.findings.view_of(), .FieldAdded, "/roles")
+    assert has_code_at(rep.findings.view_of(), .RewriteWouldLoseData, "/roles")
+    assert has_code_at(rep.findings.view_of(), .RewriteWouldLoseData, "/tier")
+
+    // Encode real V1 and V2 Wire bytes.
+    let v1_orig = StorageAccountV1 { name: "Ada", age: 36 }
+    let v2_orig = StorageAccountV2 { name: "Augusta", age: 36, roles: ["admin", "ops"], tier: "pro" }
+    let v1_bytes = shape.encode(v1_orig)?
+    let v2_bytes = shape.encode(v2_orig)?
+
+    // Direction 1: V1 reads V2 bytes cleanly (skips unknown tags 3 & 4).
+    let v1_from_v2 = shape.decode<StorageAccountV1>(v2_bytes)?
+    assert v1_from_v2 == StorageAccountV1 { name: "Augusta", age: 36 }
+
+    // Direction 2: V2 reads V1 bytes cleanly (applies defaults [] and "free" for absent fields).
+    let v2_from_v1 = shape.decode<StorageAccountV2>(v1_bytes)?
+    assert v2_from_v1 == StorageAccountV2 { name: "Ada", age: 36, roles: [], tier: "free" }
+    let rec_v2_from_v1 = shape.decode_record<StorageAccountV2>(v1_bytes)?
+    assert !rec_v2_from_v1.preserved.was_present("#3")
+    assert !rec_v2_from_v1.preserved.was_present("#4")
+
+    // Mixed-version rewrite (safe): decode_record V2 -> edit in V1 -> encode_record -> reopen in V2.
+    let rec = shape.decode_record<StorageAccountV1>(v2_bytes)?
+    assert rec.schema_name == "storage.account"
+    assert rec.schema_version == 2
+    rec.value.name = "Ada Lovelace"
+    let safe_rewritten = shape.encode_record(rec)?
+    let reopened = shape.decode<StorageAccountV2>(safe_rewritten)?
+    assert reopened == StorageAccountV2 {
+        name: "Ada Lovelace",
+        age: 36,
+        roles: ["admin", "ops"],
+        tier: "pro",
+    }
+    let strict_ok = shape.decode<StrictAccountV2>(safe_rewritten)?
+    assert strict_ok.roles == ["admin", "ops"] && strict_ok.tier == "pro"
+
+    // Negative control (unsafe plain decode): V2 -> plain V1 -> edit -> encode drops unknown fields!
+    let plain_v1 = shape.decode<StorageAccountV1>(v2_bytes)?
+    plain_v1.name = "Ada Lovelace"
+    let lossy_bytes = shape.encode(plain_v1)?
+    let lossy_v2 = shape.decode<StorageAccountV2>(lossy_bytes)?
+    assert lossy_v2.roles.len() == 0
+    assert lossy_v2.tier == "free"
+    let strict_loss = try shape.decode<StrictAccountV2>(lossy_bytes)
+    assert strict_loss is .Err(.IncompatibleSchema { .. })
+}
+
+test "E3: compare_layouts flags equal-length endianness change alongside compat failure before mutation" {
+    let base_layout = shape.layout_spec<TrailerBig>()
+    let cand_layout = shape.layout_spec<TrailerLittle>()
+    assert base_layout.total_size == 48 && cand_layout.total_size == 48
+
+    // Physical layout diff flags the equal-length endianness flip on `size`.
+    let ldiff = shape.compare_layouts(base_layout, cand_layout)
+    assert !ldiff.is_identical()
+    assert ldiff.has_breaking()
+    assert ldiff.affected_fields() == ["size"]
+    assert ldiff.changes.len() == 1
+    assert ldiff.changes[0].kind == .EndianChanged {
+        field: "size",
+        before: .Some(.Big),
+        after: .Some(.Little),
+    }
+
+    // Compatibility engine flags codec endianness break across all mutation/read policies.
+    let base_snap = make_trailer_snapshot(1, "big")?
+    let cand_snap = make_trailer_snapshot(2, "little")?
+    let rep = shape.compat.check_snapshots(base_snap, cand_snap, .Backward, .None)
+    assert !rep.passed
+    assert !rep.backward
+    assert !rep.forward
+    assert !rep.rewrite_safe
+    assert !rep.write_safe
+    assert has_code_at(rep.findings.view_of(), .OrderChanged, "/codec")
+
+    // Pre-mutation gate refuses to mutate stored big-endian bytes.
+    let magic: [u8; 8] = [83, 84, 82, 71, 48, 48, 48, 49] // "STRG0001"
+    let blob_id: [u8; 32] = [7; 32]
+    let original_trailer = TrailerBig { magic, blob_id, size: 0x0102030405060708 }
+    let original_bytes = shape.encode_layout<TrailerBig>(original_trailer)?
+    let stored = original_bytes.clone()
+
+    let mutated = guarded_trailer_mutate(
+        mut stored,
+        base_layout,
+        cand_layout,
+        base_snap,
+        cand_snap,
+        TrailerLittle { magic, blob_id, size: 999 },
+    )
+    assert !mutated
+    assert stored == original_bytes
+    assert shape.decode_layout<TrailerBig>(stored)? == original_trailer
+}
+
+test "E3: expected refusal of retired wire and snapshot format versions passes cleanly" {
+    let valid_bytes = shape.encode(StorageAccountV1 { name: "Ada", age: 36 })?
+
+    // 1. Retired Wire format version 0 and unsupported format version 99 -> WireError.UnsupportedVersion.
+    for retired_ver in [0u8, 99u8] {
+        let retired_bytes = valid_bytes.clone()
+        retired_bytes[4] = retired_ver
+        retired_bytes[5] = 0x00
+
+        let dec_res = try shape.decode<StorageAccountV1>(retired_bytes)
+        assert dec_res is .Err(.UnsupportedVersion { at: .Some(4), .. })
+
+        let rec_res = try shape.decode_record<StorageAccountV1>(retired_bytes)
+        assert rec_res is .Err(.UnsupportedVersion { at: .Some(4), .. })
+    }
+
+    // 2. Retired snapshot format version refused by Snapshot.from_json with UnsupportedProfile.
+    let retired_snap_json = """
+        {
+            "snapshot_format_version": 0,
+            "model_name": "storage.account",
+            "model_version": 1,
+            "root": {"kind": "named", "id": "storage.account"},
+            "defs": [],
+            "required_features": []
+        }
+    """
+    let snap_err = try shape.compat.Snapshot.from_json(retired_snap_json)
+    assert snap_err.is_err()
+    if snap_err is .Err(e) {
+        assert e.issues.len() == 1
+        assert e.issues[0].code == .UnsupportedProfile
+        assert e.issues[0].path == "/snapshot_format_version"
+    }
+
+    // 3. shape.compat.Policy refuses unsupported retired wire feature and transitive retired ID reuse.
+    let base_snap = shape.compat.Snapshot.from_type<StorageAccountV1>()?
+    let retired_feat_snap = shape.compat.Snapshot.from_type<StorageAccountV1>()?
+        .with_required_feature("retired_wire_format_v0")
+    for policy in [shape.compat.Policy.Backward, .Full, .Write, .ReadOnly, .RewriteSafe] {
+        let rep = shape.compat.check_snapshots(base_snap, retired_feat_snap, policy, .None)
+        assert !rep.passed
+        assert has_code_at(rep.findings.view_of(), .UnsupportedFeature, "/required_features")
+    }
+
+    // Transitive policy with History refuses V3 reusing ID 4 retired when moving past V2.
+    let v2_snap = shape.compat.Snapshot.from_type<StorageAccountV2>()?
+    let v3_dropped = shape.Model.record("storage.account")
+        .version(3)
+        .field(shape.Field.str("name").id(1).min_len(2))
+        .field(shape.Field.u8("age").id(2).min(18))
+        .field(shape.Field.list("roles", .Str).id(3).default_empty())
+        .build()?
+    let v4_reused = shape.Model.record("storage.account")
+        .version(4)
+        .field(shape.Field.str("name").id(1).min_len(2))
+        .field(shape.Field.u8("age").id(2).min(18))
+        .field(shape.Field.list("roles", .Str).id(3).default_empty())
+        .field(shape.Field.str("reused_tag").id(4).default_str(""))
+        .build()?
+    let hist = shape.compat.History.new()
+    hist.register(base_snap)?
+    hist.register(v2_snap)?
+    hist.register_description(v3_dropped)?
+    let trans_rep = shape.compat.check_with(v3_dropped, v4_reused, .Transitive, .Some(hist))
+    assert !trans_rep.passed
+    assert has_code_at(trans_rep.findings.view_of(), .RetiredIdReused, "/reused_tag")
+}
+
+test "A6: /// and description edits change Description while leaving Wire bytes, wire_fingerprint, and compat verdicts unchanged" {
+    // 1. Description metadata actually changed and follows /// vs explicit override vs neither rules.
+    let desc_a = shape.describe<DocAccountBefore>()?
+    let desc_b = shape.describe<DocAccountAfter>()?
+    assert desc_a != desc_b
+
+    let .Some(def_a) = desc_a.find_def("docs.account") else { assert false; return }
+    let .Some(def_b) = desc_b.find_def("docs.account") else { assert false; return }
+    assert def_a.metadata.description == .Some("Account profile stored in binary wire format.\nSecond line of original model docs.")
+    assert def_b.metadata.description == .Some("Revised model description via attribute.")
+
+    let .Record { fields: fa, .. } = def_a.kind else { assert false; return }
+    let .Record { fields: fb, .. } = def_b.kind else { assert false; return }
+    assert fa[0].metadata.description == .Some("Original display name doc comment.\nMultiline detail.")
+    assert fb[0].metadata.description == .Some("Updated display name doc comment.")
+    assert fa[1].metadata.description == .Some("Original source comment to be overridden later.")
+    assert fb[1].metadata.description == .Some("Minimum legal age in years.")
+    assert fa[2].metadata.description.is_none()
+    assert fb[2].metadata.description.is_none()
+
+    // Exported JSON Schema reflects updated docs while keeping constraints identical.
+    let js_a = std.json.encode(shape.json_schema<DocAccountBefore>()?)
+    let js_b = std.json.encode(shape.json_schema<DocAccountAfter>()?)
+    assert js_a != js_b
+    assert js_b.contains("Revised model description via attribute.")
+    assert js_b.contains("Minimum legal age in years.")
+    assert !js_b.contains("Ignored because explicit description wins.")
+
+    // 2. Encoded Wire bytes are byte-for-byte identical and cross-decode cleanly.
+    let val_a = DocAccountBefore { name: "Ada", age: 36, active: true }
+    let val_b = DocAccountAfter { name: "Ada", age: 36, active: true }
+    let wire_a = shape.encode(val_a)?
+    let wire_b = shape.encode(val_b)?
+    assert wire_a == wire_b
+    assert shape.decode<DocAccountAfter>(wire_a)? == val_b
+    assert shape.decode<DocAccountBefore>(wire_b)? == val_a
+
+    // 3. wire_fingerprint is completely unchanged.
+    let snap_a = shape.compat.Snapshot.from_type<DocAccountBefore>()?
+    let snap_b = shape.compat.Snapshot.from_type<DocAccountAfter>()?
+    assert shape.compat.wire_fingerprint(snap_a) == shape.compat.wire_fingerprint(snap_b)
+
+    // 4. Generic shape.compat.check and shape.compat.check_with pass EVERY policy while recording DocChanged.
+    let generic_rep = shape.compat.check<DocAccountBefore, DocAccountAfter>()?
+    assert generic_rep.passed
+    assert generic_rep.source_fingerprint == generic_rep.target_fingerprint
+    assert has_code_at(generic_rep.findings.view_of(), .DocChanged, "")
+
+    let policies: [shape.compat.Policy; 7] = [
+        .Backward, .Forward, .Full, .Strict, .RewriteSafe, .ReadOnly, .Write,
+    ]
+    for policy in policies {
+        let rep = shape.compat.check_with(desc_a, desc_b, policy, .None)
+        assert rep.source_fingerprint == rep.target_fingerprint
+        assert rep.passed
+        assert rep.backward
+        assert rep.forward
+        assert rep.rewrite_safe
+        assert rep.read_only
+        assert rep.write_safe
+        assert has_code_at(rep.findings.view_of(), .DocChanged, "")
+        assert has_code_at(rep.findings.view_of(), .DocChanged, "/name")
+        assert has_code_at(rep.findings.view_of(), .DocChanged, "/age")
+        for f in rep.findings {
+            assert f.code == .DocChanged && f.status == .Pass && f.operation == .Describe && f.direction == .None
+        }
+    }
+
+    // 5. History allows doc-only revision at the same (model_name, version) without conflict.
+    let hist = shape.compat.History.new()
+    hist.register(snap_a)?
+    hist.register(snap_b)?
+}
