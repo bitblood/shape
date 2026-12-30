@@ -1,6 +1,6 @@
 # List libraries with consumers outside this repository by manifest name.
 # Add new public packages here when publishing additional libraries.
-public_packages = ["shape", "shape.http", "shape.mcp"]
+public_packages = ["shape", "shape.cli", "shape.config", "shape.jsonrpc", "shape.grpc", "shape.http", "shape.mcp"]
 
 [complexity]
 # The gate fails when a function's cognitive complexity exceeds this score.
@@ -9,3 +9,6 @@ max = 50
 [rules]
 # Explain intentional exceptions so reviewers can verify them.
 missing-suppression-reason = "warn"
+# Surface untested changes and new manifest permissions during `bandage audit`.
+untested-change = "warn"
+new-access = "warn"
