@@ -8,7 +8,7 @@
 # Add project tasks here. Shared defaults live in .mise/config.toml.
 
 [tasks.sync-version]
-description = "Sync package.blood manifests, README and skill tags to the latest releases/v*.md version"
+description = "Sync package.blood manifests, README, docs and skill tags to the latest releases/v*.md version"
 run = '''
 python3 - <<'PY'
 import pathlib, re, sys
@@ -40,8 +40,16 @@ doc_patterns = [
     re.compile(r'(raw\.githubusercontent\.com/bitblood/shape/v)\d+\.\d+\.\d+'),
     re.compile(r'(With tag `v)\d+\.\d+\.\d+(`)'),
 ]
-for name in ("README.md", "skills/shape/SKILL.md"):
-    p = pathlib.Path(name)
+required_docs = [
+    pathlib.Path("README.md"),
+    pathlib.Path("skills/shape/SKILL.md"),
+    pathlib.Path("docs/adapters.md"),
+]
+optional_docs = [
+    p for p in sorted(pathlib.Path("docs").glob("*.md"))
+    if p not in required_docs
+]
+for p in required_docs + optional_docs:
     text = p.read_text()
     new = text
     hits = 0
@@ -49,7 +57,7 @@ for name in ("README.md", "skills/shape/SKILL.md"):
         repl = rf"\g<1>{ver}\2" if pat.groups == 2 else rf"\g<1>{ver}"
         new, n = pat.subn(repl, new)
         hits += n
-    if hits == 0:
+    if p in required_docs and hits == 0:
         sys.exit(f"error: no shape version references found in {p}")
     if new != text:
         p.write_text(new)
@@ -63,7 +71,7 @@ PY
 '''
 
 [tasks.check-version]
-description = "Check that package.blood manifests, README and skill tags match the latest releases/v*.md version"
+description = "Check that package.blood manifests, README, docs and skill tags match the latest releases/v*.md version"
 run = '''
 python3 - <<'PY'
 import pathlib, re, sys
@@ -93,13 +101,24 @@ doc_patterns = [
     re.compile(r'raw\.githubusercontent\.com/bitblood/shape/v(\d+\.\d+\.\d+)'),
     re.compile(r'With tag `v(\d+\.\d+\.\d+)`'),
 ]
-for name in ("README.md", "skills/shape/SKILL.md"):
-    p = pathlib.Path(name)
+required_docs = [
+    pathlib.Path("README.md"),
+    pathlib.Path("skills/shape/SKILL.md"),
+    pathlib.Path("docs/adapters.md"),
+]
+optional_docs = [
+    p for p in sorted(pathlib.Path("docs").glob("*.md"))
+    if p not in required_docs
+]
+for p in required_docs + optional_docs:
+    if not p.exists():
+        errors.append(f"{p}: missing file")
+        continue
     text = p.read_text()
     found = []
     for pat in doc_patterns:
         found.extend(pat.findall(text))
-    if not found:
+    if p in required_docs and not found:
         errors.append(f"{p}: no shape version references found")
     for got in found:
         if got != ver:
@@ -125,10 +144,92 @@ cd "$scratch"
 blood new --lib consumer
 cd consumer
 blood pkg add "$source_url" --rev "$rev" --name shape --path pkg/shape
+cat > lib_tests.blood <<'TESTS'
+namespace consumer
+
+@derive(shape.Codec, Copy, Eq, Show)
+@shape.Codec(name: "consumer.scan", version: 1)
+pub struct Scan {
+    @shape.field(id: 1)
+    pub partition: u32
+    @shape.field(id: 2)
+    pub limit: u32
+}
+
+@derive(Copy, Eq, Show, shape.Layout)
+@shape.Layout(name: "consumer.trailer", version: 1, size: 16)
+pub struct Trailer {
+    @shape.layout(offset: 0, magic: "SHP1")
+    pub magic: [u8; 4]
+
+    @shape.field(description: "Record format flags")
+    @shape.layout(offset: 4, endian: .Big)
+    pub flags: u32
+
+    /// Payload length in bytes.
+    @shape.layout(offset: 8, endian: .Big)
+    pub size: u64
+}
+
+@derive(shape.Versioned)
+@shape.Versioned(name: "consumer.user", version: 2)
+pub struct User {
+    @shape.Versioned(id: 1, min_len: 2)
+    pub name: str
+
+    @shape.Versioned(id: 3, min: 18)
+    pub age: u8
+
+    @shape.Versioned(name: "age", version: 2, min: 21)
+    pub age_new: u8
+
+    @shape.Versioned(id: 4, since: 2)
+    pub roles: Vec<str> = []
+}
+
+test "installed core shape exercises Codec, Layout, compat.check, and migrate.Plan with zero caps" {
+    // 1. Wire Codec (tagged, record-preserving, compact verified)
+    let scan = Scan { partition: 7, limit: 1000 }
+    let encoded = shape.encode(scan)?
+    assert shape.decode<Scan>(encoded)? == scan
+    let rec = shape.decode_record<Scan>(encoded)?
+    assert shape.encode_record(rec)? == encoded
+    let compact = shape.encode_compact(scan)?
+    assert shape.decode_compact<Scan>(compact, shape.compact_descriptor<Scan>())? == scan
+
+    // 2. Physical Layout (derive, spec, encode/decode, compare_layouts)
+    let spec = shape.layout_spec<Trailer>()
+    assert spec.total_size == 16
+    assert shape.compare_layouts(spec, spec).is_identical()
+    let trailer = Trailer { magic: [83, 72, 80, 49], flags: 3, size: 4096 }
+    let raw_layout = shape.encode_layout<Trailer>(trailer)?
+    assert shape.decode_layout<Trailer>(raw_layout)? == trailer
+
+    // 3. Versioned models + compat.check + Snapshot/wire_fingerprint
+    assert shape.parse<User.V1>(r#"{"name":"Ada","age":19}"#)?.age == 19
+    assert (try shape.parse<User.V2>(r#"{"name":"Ada","age":19}"#)).is_err()
+    assert shape.parse<User.V2>(r#"{"name":"Ada","age":21}"#)?.roles.is_empty()
+    let report = shape.compat.check<User.V1, User.V2>()?
+    assert !report.backward && report.forward && !report.rewrite_safe
+    let snap = shape.compat.Snapshot.from_type<User.V1>()?
+    assert shape.compat.wire_fingerprint(snap).starts_with("blake3:")
+
+    // 4. Staged migration Plan + preview
+    let plan = shape.migrate.Plan.new("consumer.user")
+        .step(1, 2, "add_roles")
+        .lossy_step(2, 3, "drop_legacy", "legacy field dropped")
+    let route = plan.resolve(1, 3)?
+    assert route.step_count() == 2 && route.is_lossy
+    let strict_err = try plan.resolve_checked(1, 3, .None, .Strict, shape.migrate.Limits.default())
+    assert strict_err.is_err()
+}
+TESTS
 blood check --all-errors
+blood test -k installed
 # The CLI resolves its sibling shape package from the same local repository.
 BLOOD_PKG_ALLOW_LOCAL=1 blood pkg add "$source_url" --rev "$rev" --name shape.cli --path pkg/shape/cli --caps Env,Stdio
 blood check --all-errors
+blood test -k installed
 
 # Check adapters separately from the CLI so its grants cannot mask missing permissions.
 cd "$scratch"
@@ -161,8 +262,8 @@ namespace adapters
 @derive(Copy, shape.config.Model, shape.Schema)
 pub struct Settings {
     @config.Config(key: "broker.port", env: "PORT")
-    @shape.Schema(rename: "listenPort")
-    @shape.Number(min: 1024)
+    @shape.field(name: "listenPort")
+    @shape.number(min: 1024)
     pub port: u16
 }
 
@@ -229,9 +330,9 @@ namespace http_consumer
 
 @derive(shape.Schema)
 pub struct User {
-    @shape.Str(min_len: 2)
+    @shape.str(min_len: 2)
     pub name: str
-    @shape.Number(min: 18)
+    @shape.number(min: 18)
     pub age: u8
 }
 
@@ -281,9 +382,9 @@ namespace mcp_consumer
 
 @derive(shape.Schema)
 pub struct NewUser {
-    @shape.Str(min_len: 2)
+    @shape.str(min_len: 2)
     pub name: str
-    @shape.Number(min: 18)
+    @shape.number(min: 18)
     pub age: u8
 }
 
@@ -307,4 +408,78 @@ test "installed MCP validates tool calls" {
 TESTS
 blood check --all-errors
 blood test -k installed
+'''
+
+[tasks.test-docs]
+description = "Compile and run the README and guide examples against the source in a temporary workspace"
+run = '''
+python3 - <<'PY'
+from pathlib import Path
+import re, shutil, subprocess, tempfile
+
+def blocks(text, language="blood"):
+    return re.findall(r"^```" + language + r"\n(.*?)^```", text, re.M | re.S)
+
+def guide(name):
+    return Path("docs", name + ".md").read_text()
+
+def blood(*args, capture=False):
+    return subprocess.run(
+        ["blood", *args], cwd=app, check=True, text=True,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.STDOUT if capture else None,
+    ).stdout
+
+def check(name, text, *, program=False, output=False, tests=True):
+    print(f"Checking {name}", flush=True)
+    source = "\n".join(blocks(text))
+    if not source:
+        raise SystemExit(f"{name}: no Blood examples found")
+    main.write_text(source if program else starter)
+    test_file.write_text("namespace example\n" if program else source)
+    blood("check", "--all-errors")
+    if tests:
+        blood("test", "-k", "guide:")
+    if output:
+        actual = blood("run", capture=True).strip()
+        expected = blocks(text, "text")[0].strip()
+        if actual != expected:
+            raise SystemExit(f"{name}: expected {expected!r}, got {actual!r}")
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    shutil.copytree("pkg", root / "pkg")
+    for filename in ["workspace.blood", "package.lock"]:
+        shutil.copy(filename, root)
+    subprocess.run(["blood", "new", "pkg/example"], cwd=root, check=True)
+    app = root / "pkg/example"
+    main, test_file = app / "main.blood", app / "guide_tests.blood"
+    starter = main.read_text()
+    blood("pkg", "add", "../shape")
+    manifest = app / "package.blood"
+    core = manifest.read_text()
+
+    check("README", Path("README.md").read_text(), program=True, output=True, tests=False)
+    check("schemas", guide("schemas-and-validation"), program=True, output=True)
+    for name in ["wire-codec", "physical-layouts", "compatibility-and-versioning", "migrations"]:
+        check(name, guide(name))
+
+    # Each adapter starts with just core. The combined MCP/HTTP example needs both.
+    source = re.sub(r"<details>.*?</details>", "", guide("adapters"), flags=re.S)
+    sections = source.split("### Install for ")[1:]
+    adapters = dict(section.split("\n", 1) for section in sections)
+    expected = {"HTTP", "MCP", "gRPC", "CLI", "Config", "JSON-RPC"}
+    if set(adapters) != expected or len(sections) != len(expected):
+        raise SystemExit("Expected one install section for each of the six adapters")
+    for name, text in adapters.items():
+        manifest.write_text(core)
+        for dep in ([name, "HTTP"] if name == "MCP" else [name]):
+            # Only install workspace adapters and the three direct Blood packages.
+            for line in blocks(adapters[dep], "sh")[0].splitlines():
+                m = re.fullmatch(r"blood pkg add (\.\./shape/[a-z]+|grpc|http|config)(?: --caps ([A-Za-z,]+))?", line)
+                if not m:
+                    raise SystemExit(f"{name}: unexpected local install instruction {line!r}")
+                blood("pkg", "add", m[1], *(["--caps", m[2]] if m[2] else []))
+        check(name, text, program=name in {"CLI", "MCP"})
+PY
 '''
