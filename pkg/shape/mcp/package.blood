@@ -6,4 +6,8 @@ Package {
         Dep { name: "mcp", source: .Blood }
         Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
     ]
+    test_deps: [
+        Dep { name: "mcp.testing", source: .Blood }
+        Dep { name: "mcp.client", source: .Blood }
+    ]
 }

@@ -1,0 +1,311 @@
+namespace shape_mcp_test
+
+// End-to-end MCP protocol tests using `mcp.testing` and `mcp.client`.
+
+@derive(shape.Schema)
+pub struct Member {
+    @shape.Str(trim: true, min_len: 2)
+    pub name: str
+    @shape.Number(min: 18)
+    pub age: u8
+}
+
+@derive(shape.Schema)
+pub struct PairInput {
+    pub left: str
+    pub right: str
+}
+
+@derive(shape.mcp.Tools)
+pub service Directory {
+    /// List all members.
+    @shape.mcp.tool(output_schema: true)
+    fn list_members() -> Vec<Member>
+
+    /// Count members.
+    @shape.mcp.tool(output_schema: true)
+    fn member_count() -> i64
+
+    /// Check whether a member exists.
+    @shape.mcp.tool(output_schema: true)
+    fn has_member(name: str) -> bool
+
+    /// Get a validated member profile.
+    @shape.mcp.tool(output_schema: true, validate_output: true)
+    fn get_member(id: u64) -> Member
+
+    /// Get a validated list of members.
+    @shape.mcp.tool(output_schema: true, validate_output: true)
+    fn checked_members(bad_item: bool) -> Vec<Member>
+
+    /// Validate output without publishing outputSchema.
+    @shape.mcp.tool(validate_output: true)
+    fn validate_only(bad: bool) -> Member
+
+    /// Accept a single record input.
+    fn record(pair: PairInput) -> str
+
+    /// Accept multiple named inputs.
+    fn named(left: str, right: str) -> str
+}
+
+pub layer DirectoryLive: Directory {
+    fn list_members() -> Vec<Member> {
+        [
+            Member { name: "Ada", age: 36 },
+            Member { name: "Grace", age: 42 },
+        ]
+    }
+    fn member_count() -> i64 { 2 }
+    fn has_member(name: str) -> bool { name == "Ada" }
+    fn get_member(id: u64) -> Member {
+        if id == 1 {
+            Member { name: "Ada", age: 36 }
+        } else if id == 2 {
+            // Violates @shape.Str(min_len: 2)
+            Member { name: "A", age: 36 }
+        } else {
+            // Violates @shape.Number(min: 18)
+            Member { name: "Bob", age: 12 }
+        }
+    }
+    fn checked_members(bad_item: bool) -> Vec<Member> {
+        if bad_item {
+            [Member { name: "Ada", age: 36 }, Member { name: "X", age: 10 }]
+        } else {
+            [Member { name: "Ada", age: 36 }]
+        }
+    }
+    fn validate_only(bad: bool) -> Member {
+        if bad { Member { name: "A", age: 10 } } else { Member { name: "Ada", age: 36 } }
+    }
+    fn record(pair: PairInput) -> str { "${pair.left}:${pair.right}" }
+    fn named(left: str, right: str) -> str { "$left:$right" }
+}
+
+priv fn make_pair() -> mcp.testing.Pair needs { shape.mcp.App } fails { mcp.Error, mcp.client.Error } {
+    let catalog = mcp.Catalog.new(tools: shape.mcp.App.tools()?)?
+    let session = mcp.Session.new(mcp.Session.Config.new("directory", "0.4.0"), move catalog)?
+    let client = mcp.client.Client.new(mcp.client.Client.Config.new("test-client", "1.0.0"))?
+    let pair = mcp.testing.Pair.new(move client, move session)
+    let _ = pair.client.start()?
+    let _ = pair.pump()
+    pair
+}
+
+priv fn call_over_pair(
+    mut pair: mcp.testing.Pair,
+    name: str,
+    arguments: Option<mcp.JsonObject> = .None,
+) -> Option<mcp.client.ToolResult> needs { shape.mcp.App } fails { mcp.client.Error } {
+    let _ = pair.client.call_tool(name, arguments)?
+    let step1 = pair.pump()
+    for ev in step1.server_events {
+        if ev is .CallTool(call) {
+            let reply = shape.mcp.App.call(call.name, call.arguments_raw)
+            let _ = pair.server.reply_tool(call.id, move reply)
+        }
+    }
+    let step2 = pair.pump()
+    for ev in step2.client_events {
+        if ev is .Response { response: .CallTool { outcome: .Complete { result } }, .. } {
+            return .Some(result.clone())
+        }
+    }
+    .None
+}
+
+priv fn client_text_of(result: mcp.client.ToolResult) -> str {
+    if result.content.len() == 0 { return "" }
+    if result.content[0] is .Text { text } { text.clone() } else { "not text" }
+}
+
+priv fn find_client_tool(tools: [mcp.client.Tool], name: str) -> Option<mcp.client.Tool> {
+    for t in tools {
+        if t.name == name { return .Some(t.clone()) }
+    }
+    .None
+}
+
+test "MCP protocol handshake and tools/list publish inputSchema and outputSchema" {
+    provide { DirectoryLive, Directory.Mcp.App } {
+        let pair = make_pair()?
+        let _ = pair.client.list_tools_page()?
+        let pumped = pair.pump()
+        let page_opt: Option<mcp.client.ToolPage> = .None
+        for ev in pumped.client_events {
+            if ev is .Response { response: .Tools { page }, .. } {
+                page_opt = .Some(page.clone())
+            }
+        }
+        let .Some(page) = page_opt else { assert(false); return }
+        assert page.tools.len() == 8
+
+        // Vec<Member> outputSchema is an array schema with items
+        let .Some(list_tool) = find_client_tool(page.tools, "list_members") else { assert(false); return }
+        let .Some(list_out) = list_tool.output_schema else { assert(false); return }
+        let list_val = std.json.Value.parse(list_out.as_str())?
+        assert list_val.get("type")?.as_str() == .Some("array")
+        assert list_val.get_view("items").is_some()
+
+        // i64 outputSchema is an integer schema
+        let .Some(count_tool) = find_client_tool(page.tools, "member_count") else { assert(false); return }
+        let .Some(count_out) = count_tool.output_schema else { assert(false); return }
+        let count_val = std.json.Value.parse(count_out.as_str())?
+        assert count_val.get("type")?.as_str() == .Some("integer")
+
+        // bool outputSchema is a boolean schema
+        let .Some(has_tool) = find_client_tool(page.tools, "has_member") else { assert(false); return }
+        let has_in = std.json.Value.parse(has_tool.input_schema.as_str())?
+        assert has_in.get("properties")?.get("name")?.get("type")?.as_str() == .Some("string")
+        let .Some(has_out) = has_tool.output_schema else { assert(false); return }
+        let has_val = std.json.Value.parse(has_out.as_str())?
+        assert has_val.get("type")?.as_str() == .Some("boolean")
+
+        // Struct Member outputSchema is an object schema with properties & rules
+        let .Some(get_tool) = find_client_tool(page.tools, "get_member") else { assert(false); return }
+        let .Some(get_out) = get_tool.output_schema else { assert(false); return }
+        let get_val = std.json.Value.parse(get_out.as_str())?
+        assert get_val.get("type")?.as_str() == .Some("object")
+        assert get_val.get("properties")?.get("name")?.get("minLength")?.as_u64() == .Some(2)
+        assert get_val.get("properties")?.get("age")?.get("minimum")?.as_u64() == .Some(18)
+
+        // Tool without output_schema: true omits outputSchema
+        let .Some(rec_tool) = find_client_tool(page.tools, "record") else { assert(false); return }
+        assert rec_tool.output_schema.is_none()
+    }
+}
+
+test "MCP tools/call emits structuredContent and text fallback for arrays, numbers, booleans, and objects" {
+    provide { DirectoryLive, Directory.Mcp.App } {
+        let pair = make_pair()?
+
+        // Array (Vec<Member>)
+        let .Some(list_res) = call_over_pair(mut pair, "list_members")? else { assert(false); return }
+        assert !list_res.is_error
+        let expected_list = r#"[{"name":"Ada","age":36},{"name":"Grace","age":42}]"#
+        assert client_text_of(list_res) == expected_list
+        let .Some(list_sc) = list_res.structured else { assert(false); return }
+        assert list_sc.as_str() == expected_list
+
+        // Number (i64)
+        let .Some(count_res) = call_over_pair(mut pair, "member_count")? else { assert(false); return }
+        assert !count_res.is_error
+        assert client_text_of(count_res) == "2"
+        let .Some(count_sc) = count_res.structured else { assert(false); return }
+        assert count_sc.as_str() == "2"
+
+        // Boolean (bool)
+        let has_args = mcp.JsonObject.parse(r#"{"name":"Ada"}"#)?
+        let .Some(has_res) = call_over_pair(mut pair, "has_member", .Some(has_args))? else { assert(false); return }
+        assert !has_res.is_error
+        assert client_text_of(has_res) == "true"
+        let .Some(has_sc) = has_res.structured else { assert(false); return }
+        assert has_sc.as_str() == "true"
+
+        // Object (Member)
+        let get_args = mcp.JsonObject.parse(r#"{"id":1}"#)?
+        let .Some(get_res) = call_over_pair(mut pair, "get_member", .Some(get_args))? else { assert(false); return }
+        assert !get_res.is_error
+        let expected_member = r#"{"name":"Ada","age":36}"#
+        assert client_text_of(get_res) == expected_member
+        let .Some(get_sc) = get_res.structured else { assert(false); return }
+        assert get_sc.as_str() == expected_member
+    }
+}
+
+test "MCP tools/call input validation failure returns MCP tool error" {
+    provide { DirectoryLive, Directory.Mcp.App } {
+        let pair = make_pair()?
+        let bad_args = mcp.JsonObject.parse(r#"{"id":"not-a-number"}"#)?
+        let .Some(res) = call_over_pair(mut pair, "get_member", .Some(bad_args))? else { assert(false); return }
+        assert res.is_error
+        assert res.structured.is_none()
+        let msg = client_text_of(res)
+        assert msg.contains(r#""path":"/id""#) && msg.contains(r#""code":"decode""#)
+    }
+}
+
+test "MCP tools/call with validate_output catches invalid return values" {
+    provide { DirectoryLive, Directory.Mcp.App } {
+        let pair = make_pair()?
+
+        // Valid struct output succeeds
+        let .Some(ok_res) = call_over_pair(mut pair, "get_member", .Some(mcp.JsonObject.parse(r#"{"id":1}"#)?))? else { assert(false); return }
+        assert !ok_res.is_error && ok_res.structured.is_some()
+
+        // Invalid struct name (min_len: 2) fails with MCP tool error
+        let .Some(bad_name) = call_over_pair(mut pair, "get_member", .Some(mcp.JsonObject.parse(r#"{"id":2}"#)?))? else { assert(false); return }
+        assert bad_name.is_error
+        assert bad_name.structured.is_none()
+        let name_msg = client_text_of(bad_name)
+        assert name_msg.starts_with("output validation failed: ")
+        assert name_msg.contains(r#""path":"/name""#) && name_msg.contains(r#""code":"min_len""#)
+
+        // Invalid struct age (min: 18) fails with MCP tool error
+        let .Some(bad_age) = call_over_pair(mut pair, "get_member", .Some(mcp.JsonObject.parse(r#"{"id":3}"#)?))? else { assert(false); return }
+        assert bad_age.is_error
+        let age_msg = client_text_of(bad_age)
+        assert age_msg.contains(r#""path":"/age""#) && age_msg.contains(r#""code":"min""#)
+
+        // Valid Vec<Member> succeeds, invalid element in Vec<Member> fails
+        let .Some(ok_vec) = call_over_pair(mut pair, "checked_members", .Some(mcp.JsonObject.parse(r#"{"bad_item":false}"#)?))? else { assert(false); return }
+        assert !ok_vec.is_error && ok_vec.structured.is_some()
+        let .Some(bad_vec) = call_over_pair(mut pair, "checked_members", .Some(mcp.JsonObject.parse(r#"{"bad_item":true}"#)?))? else { assert(false); return }
+        assert bad_vec.is_error
+        let vec_msg = client_text_of(bad_vec)
+        assert vec_msg.contains(r#""path":"/1/name""#) && vec_msg.contains(r#""path":"/1/age""#)
+
+        // validate_output without output_schema still validates
+        let .Some(vo_ok) = call_over_pair(mut pair, "validate_only", .Some(mcp.JsonObject.parse(r#"{"bad":false}"#)?))? else { assert(false); return }
+        assert !vo_ok.is_error
+        let .Some(vo_bad) = call_over_pair(mut pair, "validate_only", .Some(mcp.JsonObject.parse(r#"{"bad":true}"#)?))? else { assert(false); return }
+        assert vo_bad.is_error && client_text_of(vo_bad).contains("output validation failed:")
+    }
+}
+
+test "MCP ready_session helper completes handshake and serves tools/list" {
+    provide { DirectoryLive, Directory.Mcp.App } {
+        let catalog = mcp.Catalog.new(tools: shape.mcp.App.tools()?)?
+        let session = mcp.Session.new(mcp.Session.Config.new("directory", "0.4.0"), move catalog)?
+        let init_ev = mcp.testing.ready_session(mut session)
+        assert init_ev.is_some()
+        let (_, frames) = mcp.testing.feed_one(mut session, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+        assert frames.len() == 1
+        let reply = std.bytes.to_str(frames[0])?
+        assert reply.contains("list_members") && reply.contains("outputSchema")
+    }
+}
+
+priv fn make_oversized_pair_json() -> str {
+    let limit = shape.Limits.default().max_input_bytes
+    let prefix = r#"{"left":""#
+    let suffix = r#"","right":"b"}"#
+    let pad = limit - prefix.len() - suffix.len() + 1
+    let buf = std.bytes.Bytes.with_capacity(limit + 16)
+    buf.push_str(prefix)
+    for _ in 0..pad {
+        buf.push_byte('a')
+    }
+    buf.push_str(suffix)
+    buf.into_str_lossy()
+}
+
+test "MCP enforces 8 MiB input size limit consistently for single-record and multi-arg tools" {
+    let oversized = make_oversized_pair_json()
+    assert oversized.len() == shape.Limits.default().max_input_bytes + 1
+    provide { DirectoryLive, Directory.Mcp.App } {
+        let rec = shape.mcp.App.call("record", oversized)
+        assert rec.is_error()
+        let rec_msg = text_of(rec)
+        assert rec_msg.contains(r#""code":"limit_exceeded""#)
+        assert rec_msg.contains("8388608 bytes")
+
+        let named = shape.mcp.App.call("named", oversized)
+        assert named.is_error()
+        let named_msg = text_of(named)
+        assert named_msg.contains(r#""code":"limit_exceeded""#)
+        assert named_msg.contains("8388608 bytes")
+        assert rec_msg == named_msg
+    }
+}
