@@ -567,3 +567,123 @@ test "the stacked transform preserves non-ASCII text" {
     let parsed = shape.parse<StackedTicket>(r#"{"owner":{"code":"OPS"},"title":" OPEN  Café   最終 "}"#)?
     assert parsed.title == "open café 最終"
 }
+
+// --- 9. Unicode NFC normalization (@shape.Str(nfc: true)) ---
+
+@derive(shape.Schema, Eq)
+pub struct NfcText {
+    @shape.Str(nfc: true)
+    pub text: str
+}
+
+@derive(shape.Schema, Eq)
+pub struct NfcLengthBounded {
+    @shape.Str(nfc: true, min_len: 4, max_len: 4)
+    pub word: str
+}
+
+@derive(shape.Schema, Eq)
+pub struct NfcCombo {
+    @shape.Str(trim: true, to_lower: true, nfc: true)
+    pub lowered: str
+    @shape.Str(trim: true, to_upper: true, nfc: true)
+    pub uppered: str
+    @shape.Str(nfc: true)
+    pub opt: Option<str>
+    @shape.Str(nfc: true)
+    pub items: Vec<str>
+    @shape.Str(nfc: true)
+    pub patch: std.FieldPatch<str>
+}
+
+@budget(max_heap_allocs: 0)
+priv fn normalize_ascii_nfc_zero_alloc(mut m: NfcText) {
+    shape.normalize(mut m)
+}
+
+test "Str(nfc: true) fast-paths pure ASCII and empty strings with zero allocations" {
+    let empty = NfcText { text: "" }
+    normalize_ascii_nfc_zero_alloc(mut empty)
+    assert empty.text == ""
+
+    let ascii = NfcText { text: "pure ascii string longer than inline sso threshold" }
+    normalize_ascii_nfc_zero_alloc(mut ascii)
+    assert ascii.text == "pure ascii string longer than inline sso threshold"
+}
+
+test "Str(nfc: true) composes decomposed accents before min_len and max_len checks" {
+    let decomposed = shape.parse<NfcLengthBounded>(r#"{"word":"cafe\u0301"}"#)?
+    let precomposed = shape.parse<NfcLengthBounded>(r#"{"word":"caf\u00e9"}"#)?
+    assert decomposed.word == "caf\u{00E9}"
+    assert decomposed == precomposed
+    assert shape.is_valid(decomposed)
+}
+
+test "Str(nfc: true) canonically reorders combining marks and respects same-class blocking" {
+    // Non-canonical order: circumflex (cc=230) before dot-below (cc=220) -> reordered and composed to U+1ED9
+    let o_hat_dot = shape.clean(NfcText { text: "o\u{0302}\u{0323}" })?
+    assert o_hat_dot.text == "\u{1ED9}"
+
+    // Horn (cc=216) before dot-below (cc=220): 'a' + horn doesn't compose, 'a' + dot-below composes (216 < 220)
+    let a_horn_dot = shape.clean(NfcText { text: "a\u{031B}\u{0323}" })?
+    assert a_horn_dot.text == "\u{1EA1}\u{031B}"
+
+    // Reordered horn + dot-below on 'o': dot-below (220) before horn (216) -> o + horn -> ơ, then + dot-below -> ợ (U+1EE3)
+    let o_dot_horn = shape.clean(NfcText { text: "o\u{0323}\u{031B}" })?
+    assert o_dot_horn.text == "\u{1EE3}"
+
+    // Same combining class (both cc=230): non-composing U+030E blocks U+0301 from composing with 'a'
+    let blocked = shape.clean(NfcText { text: "a\u{030E}\u{0301}" })?
+    assert blocked.text == "a\u{030E}\u{0301}"
+}
+
+test "Str(nfc: true) handles multi-step decomposition, singletons, and composition exclusions" {
+    // Singleton canonical decompositions
+    let angstrom = shape.clean(NfcText { text: "\u{212B}" })?
+    assert angstrom.text == "\u{00C5}"
+
+    let ohm = shape.clean(NfcText { text: "\u{2126}" })?
+    assert ohm.text == "\u{03A9}"
+
+    // Full_Composition_Exclusion: U+0958 (Devanagari QA) decomposes and must stay decomposed
+    let qa = shape.clean(NfcText { text: "\u{0958}" })?
+    assert qa.text == "\u{0915}\u{093C}"
+
+    // Greek oxia singleton -> tonos
+    let greek = shape.clean(NfcText { text: "\u{1F71}" })?
+    assert greek.text == "\u{03AC}"
+}
+
+test "Str(nfc: true) composes Hangul Jamo and blocks composition across intervening marks" {
+    let lv = shape.clean(NfcText { text: "\u{1100}\u{1161}" })?
+    assert lv.text == "\u{AC00}"
+
+    let lvt = shape.clean(NfcText { text: "\u{1100}\u{1161}\u{11A8}" })?
+    assert lvt.text == "\u{AC01}"
+
+    // Intervening combining mark (cc=230) blocks starter+starter Hangul L+V composition
+    let blocked_hangul = shape.clean(NfcText { text: "\u{1100}\u{0301}\u{1161}" })?
+    assert blocked_hangul.text == "\u{1100}\u{0301}\u{1161}"
+}
+
+test "Str(nfc: true) combines with trim, case-folding, carriers, collections, and is idempotent" {
+    let parsed = shape.parse<NfcCombo>(r#"{
+        "lowered": "  CAFE\u0301  ",
+        "uppered": "  cafe\u0301  ",
+        "opt": "e\u0301",
+        "items": ["\u1100\u1161", "o\u0302\u0323", "plain"],
+        "patch": "\u212B"
+    }"#)?
+    // trim -> to_lower -> nfc: "  CAFE\u0301  " -> "cafe\u0301" -> "café"
+    assert parsed.lowered == "caf\u{00E9}"
+    // trim -> to_upper -> nfc: "  cafe\u0301  " -> "CAFE\u0301" -> "CAFÉ"
+    assert parsed.uppered == "CAF\u{00C9}"
+    assert parsed.opt == .Some("\u{00E9}")
+    assert parsed.items == ["\u{AC00}", "\u{1ED9}", "plain"]
+    assert parsed.patch == .Set { value: "\u{00C5}" }
+
+    // Idempotence: normalizing again leaves everything identical
+    let again = parsed.clone()
+    shape.normalize(mut again)
+    assert again == parsed
+}

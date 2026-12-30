@@ -376,6 +376,7 @@ pub fn shape.internal.with_item_constraints(collection: Constraints, item: Const
 priv const NORM_TRIM: u8 = 1
 priv const NORM_TO_LOWER: u8 = 2
 priv const NORM_TO_UPPER: u8 = 4
+priv const NORM_NFC: u8 = 8
 
 priv fn has_ascii_upper(s: str) -> bool {
     for i in 0..s.len() {
@@ -393,6 +394,86 @@ priv fn has_ascii_lower(s: str) -> bool {
     false
 }
 
+priv fn push_nfd(mut out: Vec<std.text.Char>, c: std.text.Char) {
+    match std.text.decompose(c) {
+        .None => out.push(c),
+        .Some(.Single(a)) => push_nfd(mut out, a),
+        .Some(.Pair(a, b)) => {
+            push_nfd(mut out, a)
+            push_nfd(mut out, b)
+        }
+    }
+}
+
+priv fn canonical_order(mut chars: Vec<std.text.Char>) {
+    let n = chars.len()
+    let i: u64 = 0
+    while i < n {
+        if std.text.combining_class(chars[i]) == 0 {
+            i += 1
+            continue
+        }
+        let run_start = i
+        while i < n && std.text.combining_class(chars[i]) > 0 {
+            i += 1
+        }
+        let j = run_start + 1
+        while j < i {
+            let key = chars[j]
+            let key_cc = std.text.combining_class(key)
+            let k = j
+            while k > run_start && std.text.combining_class(chars[k - 1]) > key_cc {
+                chars[k] = chars[k - 1]
+                k -= 1
+            }
+            chars[k] = key
+            j += 1
+        }
+    }
+}
+
+priv fn canonical_compose(mut chars: Vec<std.text.Char>) -> u64 {
+    let out_len: u64 = 0
+    let starter_idx: u64 = 0
+    let has_starter = false
+    let last_cc: u8 = 0
+    for i in 0..chars.len() {
+        let c = chars[i]
+        let cc = std.text.combining_class(c)
+        if has_starter && (last_cc < cc || last_cc == 0) {
+            if std.text.compose(chars[starter_idx], c) is .Some(comp) {
+                chars[starter_idx] = comp
+                continue
+            }
+        }
+        if cc == 0 {
+            starter_idx = out_len
+            has_starter = true
+        }
+        last_cc = cc
+        chars[out_len] = c
+        out_len += 1
+    }
+    out_len
+}
+
+priv fn to_nfc(s: str) -> str {
+    if std.text.is_ascii(s) {
+        return s.clone()
+    }
+    let chars = Vec.with_capacity<std.text.Char>(s.len())
+    for c in s.chars() {
+        push_nfd(mut chars, c)
+    }
+    canonical_order(mut chars)
+    let out_len = canonical_compose(mut chars)
+    let b = std.text.Builder.with_capacity(s.len())
+    for i in 0..out_len {
+        b.push_char(chars[i])
+    }
+    b.finish()
+}
+
 priv fn apply_str_norm(mut s: str, flags: u8) {
     if (flags & NORM_TRIM) != 0 {
         let trimmed = std.text.trim_view(s)
@@ -405,9 +486,12 @@ priv fn apply_str_norm(mut s: str, flags: u8) {
     } else if (flags & NORM_TO_UPPER) != 0 && has_ascii_lower(s) {
         s = std.text.ascii_upper_str(s)
     }
+    if (flags & NORM_NFC) != 0 && !std.text.is_ascii(s) {
+        s = to_nfc(s)
+    }
 }
 
-/// Internal helper trait for `@shape.Str(trim, to_lower, to_upper)` across strings,
+/// Internal helper trait for `@shape.Str(trim, to_lower, to_upper, nfc)` across strings,
 /// built-in format wrappers, and their carriers/collections.
 pub trait shape.internal.TextMut {
     fn norm_text(mut x: Self, flags: u8)

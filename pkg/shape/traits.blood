@@ -453,6 +453,8 @@ pub struct StrOptions {
     pub trim: bool = false
     pub to_lower: bool = false
     pub to_upper: bool = false
+    /// Normalize text to Unicode NFC (Canonical Decomposition, followed by Canonical Composition).
+    pub nfc: bool = false
 }
 
 /// Options of `@shape.Number`: integer limits for any number field.

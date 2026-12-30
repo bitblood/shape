@@ -191,3 +191,108 @@ test "parse_target_refusal_matrix" {
         .Err(r) => assert(r.reason.contains("Set<T>")),
     }
 }
+
+priv fn mk_borrowed_field(name: str, ty_id: u64, attrs: Vec<std.meta.AttrArg>) -> std.meta.Field {
+    std.meta.Field {
+        may_borrow: true,
+        ..mk_field(name, ty_id, attrs)
+    }
+}
+
+test "may_borrow fields are refused with actionable diagnostics" {
+    let str_ty = std.meta.TyNode.Str
+    let elem = std.meta.Ty { id: 0 }
+
+    // 1. Direct borrowed slice field (`[str]`) advises `Vec<T>`
+    let slice_schema = make_simple_struct_schema(
+        [],
+        [mk_borrowed_field("items", 1, [])],
+        [],
+        [],
+        [str_ty.clone(), .Slice { elem }],
+    )
+    match (try parse_target(slice_schema)) {
+        .Ok(_v) => assert(false),
+        .Err(r) => {
+            assert r.field == "items"
+            assert r.reason.contains("borrowed") && r.reason.contains("Vec<T>")
+        }
+    }
+
+    // 2. Direct borrowed `view T` and `mut T` fields advise an owned type
+    for (name, ty_node) in [
+        ("seen", std.meta.TyNode.View { elem }),
+        ("cursor", std.meta.TyNode.Mut { elem }),
+    ] {
+        let s = make_simple_struct_schema(
+            [],
+            [mk_borrowed_field(name, 1, [])],
+            [],
+            [],
+            [str_ty.clone(), ty_node.clone()],
+        )
+        match (try parse_target(s)) {
+            .Ok(_v) => assert(false),
+            .Err(r) => {
+                assert r.field == name
+                assert r.reason.contains("borrowed") && r.reason.contains("owned")
+            }
+        }
+    }
+
+    // 3. Transitively borrowing named struct field (`.Named` with `may_borrow: true`)
+    let holder_def = std.meta.DefInfo {
+        name: "Holder",
+        has_origin: true,
+        shape: .Struct { linear: false, fields: [mk_borrowed_field("buf", 0, [])] },
+        path: "app.Holder",
+        generic_path: "",
+        type_args: [],
+    }
+    let named_schema = make_simple_struct_schema(
+        [],
+        [mk_borrowed_field("holder", 1, [])],
+        [holder_def],
+        [[]],
+        [str_ty.clone(), .Named { def: std.meta.Def { id: 1 }, args: [] }],
+    )
+    match (try parse_target(named_schema)) {
+        .Ok(_v) => assert(false),
+        .Err(r) => {
+            assert r.field == "holder"
+            assert r.reason.contains("borrowed") && r.reason.contains("owned")
+        }
+    }
+
+    // 4. Transparent struct with a borrowed field
+    let transparent_schema = make_simple_struct_schema(
+        [std.meta.AttrArg { key: "transparent", value: .Bool { value: true } }],
+        [mk_borrowed_field("raw", 1, [])],
+        [],
+        [],
+        [str_ty.clone(), .Slice { elem }],
+    )
+    match (try parse_target(transparent_schema)) {
+        .Ok(_v) => assert(false),
+        .Err(r) => {
+            assert r.field == "raw"
+            assert r.reason.contains("borrowed") && r.reason.contains("Vec<T>")
+        }
+    }
+
+    // 5. Rule deriver (`read_slot_rules`) also refuses borrowed fields before type classification
+    let rule_schema = make_simple_struct_schema(
+        [],
+        [mk_borrowed_field("items", 1, [std.meta.AttrArg { key: "min_items", value: .Int { value: 1 } }])],
+        [],
+        [],
+        [str_ty.clone(), .Slice { elem }],
+    )
+    match derive_list(rule_schema) {
+        .Refuse { field, reason } => {
+            assert field == "items"
+            assert reason.contains("borrowed") && reason.contains("Vec<T>")
+        }
+        _ => assert(false),
+    }
+}

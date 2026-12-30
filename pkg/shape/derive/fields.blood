@@ -221,6 +221,20 @@ priv fn refuse_default_conflicts(
     }
 }
 
+priv fn refuse_borrowed_field(s: std.meta.Schema, f: std.meta.Field) fails { std.meta.Refused } {
+    if !f.may_borrow {
+        return
+    }
+    let hint = match s.types[f.ty.id] {
+        .Slice { .. } => "; use `Vec<T>` instead",
+        _ => "; use an owned type instead",
+    }
+    fail std.meta.Refused {
+        field: f.name.clone(),
+        reason: "borrowed field `${f.name}` cannot be decoded into an owned Shape model${hint}",
+    }
+}
+
 priv fn parse_field_list(
     s: std.meta.Schema,
     fields: Vec<std.meta.Field>,
@@ -238,6 +252,7 @@ priv fn parse_field_list(
         let loc = f.name
 
         refuse_header_keys(f)?
+        refuse_borrowed_field(s, f)?
 
         let (carrier, unwrapped_ty) = unwrap_field_carrier(s, f.ty, allow_patch, loc)?
         if carrier == .FieldPatch {
@@ -310,6 +325,7 @@ priv fn parse_transparent_field(
         fail std.meta.Refused { field: "", reason: "`transparent` cannot be combined with `rename_all` or `deny_unknown_fields`" }
     }
     let f0 = fields[0]
+    refuse_borrowed_field(s, f0)?
     let (c0, unwrapped0) = unwrap_field_carrier(s, f0.ty, true, f0.name)?
     if c0 != .Plain {
         fail std.meta.Refused { field: f0.name.clone(), reason: "`transparent` cannot wrap `Option<T>` or `std.FieldPatch<T>`" }
@@ -780,6 +796,7 @@ priv struct TextBounds {
     trim: bool = false
     to_lower: bool = false
     to_upper: bool = false
+    nfc: bool = false
 }
 
 @derive(Copy)
@@ -829,7 +846,7 @@ priv fn is_rule_option(rule: RuleKind, key: str) -> bool {
         .Str => key == "min_len" || key == "max_len" || key == "starts_with" || key == "ends_with"
             || key == "contains" || key == "not_blank" || key == "ascii"
             || key == "alphanumeric" || key == "lowercase" || key == "uppercase"
-            || key == "trim" || key == "to_lower" || key == "to_upper",
+            || key == "trim" || key == "to_lower" || key == "to_upper" || key == "nfc",
         .Number | .Decimal => key == "min" || key == "gt" || key == "max" || key == "lt" || key == "multiple_of",
         .List => key == "min_items" || key == "max_items" || key == "unique_items",
     }
@@ -953,6 +970,7 @@ priv fn parse_text_rule(attrs: Vec<std.meta.AttrArg>, kind: TargetKind, loc: str
         trim: (attr_bool(attrs, "trim", loc)?) ?? false,
         to_lower,
         to_upper,
+        nfc: (attr_bool(attrs, "nfc", loc)?) ?? false,
     }
     refuse_empty_text_rule(text, kind, loc)?
     ParsedBounds { text }

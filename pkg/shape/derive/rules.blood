@@ -36,6 +36,7 @@ priv fn read_slot_rules(
             out.push(.None)
             continue
         }
+        refuse_borrowed_field(s, f)?
         let (carrier, inner) = unwrap_field_carrier(s, f.ty, allow_patch, f.name)?
         let (kind, ord) = classify_unwrapped_ty(s, inner, f.name)?
         // `@shape.List` is about the collection. Every other rule is about its items.
@@ -48,10 +49,10 @@ priv fn read_slot_rules(
             }
         }
         let bounds = parse_rule(rule, f.attrs, checked, ord, f.name)?
-        if !allow_patch && rule == .Str && (bounds.text.trim || bounds.text.to_lower || bounds.text.to_upper) {
+        if !allow_patch && rule == .Str && (bounds.text.trim || bounds.text.to_lower || bounds.text.to_upper || bounds.text.nfc) {
             fail std.meta.Refused {
                 field: f.name.clone(),
-                reason: "`trim`, `to_lower` and `to_upper` are not supported on enum variant fields; wrap the payload in a struct or use `transform` on the enum",
+                reason: "`trim`, `to_lower`, `to_upper` and `nfc` are not supported on enum variant fields; wrap the payload in a struct or use `transform` on the enum",
             }
         }
         if rule == .List {
@@ -407,6 +408,7 @@ priv fn mk_str_normalize_body(
         let flags: u8 = (if bounds.text.trim { NORM_TRIM } else { 0 })
             | (if bounds.text.to_lower { NORM_TO_LOWER } else { 0 })
             | (if bounds.text.to_upper { NORM_TO_UPPER } else { 0 })
+            | (if bounds.text.nfc { NORM_NFC } else { 0 })
         if flags == 0 { continue }
         let field = std.meta.field_expr(mut b, model, r.name)
         let flags_lit = std.meta.push_expr(mut b, .Uint { value: flags.to_u64() })
@@ -820,6 +822,7 @@ priv fn push_field_options(
 ) fails { std.meta.Refused } {
     for i in 0..fields.len() {
         let f = fields[i]
+        refuse_borrowed_field(s, f)?
         let (_carrier, inner) = unwrap_field_carrier(s, f.ty, allow_patch, f.name)?
         let (kind, _ord) = classify_unwrapped_ty(s, inner, f.name)?
         let held = match item_target(s, inner, kind, f.name)? { .Some(item) => item.ty, .None => inner }
