@@ -2,18 +2,18 @@
 [tasks]
 check = "blood check --all-errors"
 lint = "blood lint ."
-bandage = ["bandage", "bandage complexity --fail-on warn"]
+bandage = ["bandage", "bandage bugs --fail-on warn", "bandage complexity --fail-on warn"]
 test = "blood test"
 
 [tasks.layout]
-description = "Catch packages outside pkg/ that Blood would skip"
+description = "Check workspace packages and isolated fixtures"
 run = '''
 set -eu
 if [ -f workspace.blood ]; then
-    git ls-files --cached --others --exclude-standard -- 'package.blood' '*/package.blood' ':!pkg/*/package.blood' |
+    git -c core.quotePath=false ls-files --cached --others --exclude-standard -- 'package.blood' '*/package.blood' |
     while IFS= read -r file; do
-        if [ -f "$file" ]; then echo "$file is outside pkg/" >&2; exit 1; fi
-    done
+        if [ -f "$file" ]; then printf '%s\n' "$file"; fi
+    done | awk -f .mise/layout.awk workspace.blood - >&2
 fi
 '''
 
@@ -50,7 +50,6 @@ fi
 description = "Delete this project's build files and saved results. The next build is slower"
 run = '''
 set -eu
-blood daemon stop >/dev/null 2>&1 || true
 cache=${BLOOD_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/blood}
 for origin in "$cache"/v1/ws/*/origin; do
     if grep -qsF "\"physical_path\":\"$(pwd -P)\"" "$origin"; then rm -rf "$(dirname "$origin")"; fi

@@ -31,6 +31,8 @@ Read the file if your tool does not load skills by itself.
 | Brainstorm, write a spec, split work | `.agents/skills/bb-plan/SKILL.md` |
 | Design an API, split packages, refactor | `.agents/skills/bb-architecture/SKILL.md` |
 | Build a feature or fix a known bug | `.agents/skills/bb-implement/SKILL.md` |
+| Choose tests, cover failures or isolate consumers | `.agents/skills/bb-testing/SKILL.md` |
+| Benchmark or optimize performance | `.agents/skills/bb-performance/SKILL.md` |
 | Find an unknown cause | `.agents/skills/bb-debug/SKILL.md` |
 | Dependencies, permissions, untrusted input, secrets | `.agents/skills/bb-security/SKILL.md` |
 | Write a README or examples | `.agents/skills/bb-readme/SKILL.md` |
@@ -41,7 +43,8 @@ Read the file if your tool does not load skills by itself.
 ## Code rules
 
 - Keep functions under 150 lines, files under 1,500 lines and cognitive complexity under 50. Split by responsibility.
-- Keep each workspace package in its own folder in `pkg/`. Run `blood new --lib pkg/text-tools` for a library or `blood new pkg/my-tool` for a CLI. Blood checks and tests both automatically.
+- Keep each workspace package in its own folder in `pkg/`. Run `blood new --lib pkg/text-tools` for a library or `blood new pkg/my-tool` for a CLI. The default `pkg/*` covers direct packages. Add nested packages to `workspace.blood` explicitly.
+- Keep optional development tooling in `pkg/bdev/`. Run standalone `examples/` and isolated consumer, emulator and live fixtures separately from workspace tests.
 - Use hyphens for directories and binaries (`my-tool`), underscores for package names and namespaces (`my_tool`). A CLI declares its `entry` in `package.blood`.
 - Name files in `snake_case`. Test `decoder.blood` in `decoder_tests.blood`, in the same folder and namespace.
 - Ask for the fewest permissions in `caps`. Run `blood pkg add` in the folder of the package that needs it.
@@ -62,7 +65,7 @@ Read the file if your tool does not load skills by itself.
 
 - Add project tasks to `mise.toml`. Shared tasks in `.mise/config.toml` come from the template.
 - **Release:** merging `releases/v1.2.0.md` publishes v1.2.0 with that text. Other merges publish nothing.
-- **Update the shared files:** commit your work, then run `uvx copier update --defaults`. It never touches your code, README, `package.blood`, `mise.toml`, `bandage.toml` or `blood-lint.json`.
+- **Update the shared files:** commit your work, then run `uvx copier update --defaults`. It never touches your code, README, `package.blood`, `mise.toml`, `bandage.toml`, `blood-lint.json` or `.github/workflows/ci.yml`.
 
 ## Project notes
 
