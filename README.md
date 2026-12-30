@@ -11,7 +11,7 @@ With Blood `0.0.28` and Clang 16 or newer, run these commands from a new folder.
 ```sh
 blood new example
 cd example
-blood pkg add github:bitblood/shape@v0.3.1 --path pkg/shape
+blood pkg add github:bitblood/shape@v0.4.0 --path pkg/shape
 ```
 
 Replace `main.blood` with this program. The `shape.Email` type supplies the rule. Calling `validate()` checks the value you built.
@@ -49,7 +49,7 @@ Change `"ada"` to `"ada@example.com"` and run it again. It prints `Looks good`. 
 
 ## Documentation
 
-**Choose the matching version.** The quick start works with both the [published release](https://github.com/bitblood/shape/blob/v0.3.1/README.md) and this checkout. The guides below cover the development API. If Blood reports that `shape.str` is unbound, check your installed revision. Shape `0.3.1` uses `@shape.Str(min_len: 2)` and `@shape.Number(min: 18)`. This checkout uses `@shape.str(min_len: 2)` and `@shape.number(min: 18)` and adds the binary and evolution APIs.
+All guides below match Shape `v0.4.0` on Blood `0.0.28` (lowercase `@shape.str` / `@shape.number` rules, binary wire codecs, physical layouts, compatibility checks, staged migrations, and all six adapters). Keep all Shape packages on the same revision.
 
 | I want to… | Start here |
 |---|---|
@@ -77,7 +77,7 @@ Stay in `pkg/example`. Follow each guide’s file instructions and start fresh f
 
 ## Packages & capabilities
 
-Install only the adapters you use. The [adapter guide](docs/adapters.md) shows the required grants and examples for each package. Check the [MCP version note](docs/adapters.md#install-for-mcp) if you use the released adapter.
+Install only the adapters you use. The [adapter guide](docs/adapters.md) shows the required grants and examples for each package.
 
 | Package | Path | Purpose | Required `caps` |
 |---|---|---|---|

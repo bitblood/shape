@@ -5,7 +5,7 @@ description: Check data in Blood with the shape package. Use when code imports s
 
 # Use shape
 
-Targets Blood `0.0.28` and the current development checkout of Shape. Check the installed revision first: tag `v0.3.1` uses `@shape.Str` / `@shape.Number` and predates the binary wire, physical layout, compatibility, and migration APIs.
+Targets Blood `0.0.28` and Shape `v0.4.0` (lowercase `@shape.str` / `@shape.number` rules, binary wire codecs, physical layouts, compatibility checks, staged migrations, and all six adapters).
 
 Put rules on the struct. Use `shape.parse` to decode, normalize and validate incoming JSON.
 
@@ -40,7 +40,7 @@ Read the matching guide before guessing an API or capability grant:
 
 ## Look it up, do not guess
 
-- With tag `v0.3.1`, read `https://raw.githubusercontent.com/bitblood/shape/v0.3.1/README.md`. With Blood `0.0.28`, install `shape.mcp` from the checkout (the `v0.3.1` tag predates Blood `0.0.28`'s `mcp.JsonValue` API).
+- With tag `v0.4.0`, read `https://raw.githubusercontent.com/bitblood/shape/v0.4.0/README.md`. All six adapters (including `shape.mcp`) target Blood `0.0.28`.
 - In the checkout, start with [README](../../README.md) ([GitHub](https://github.com/bitblood/shape/blob/main/README.md)). Run `mise run test-docs` to compile and run the README and guide examples against the local source.
 - **Exact names:** `blood map --sig 'shape.*'` and `blood show --docs shape.parse`.
 - **Permissions.** `shape` (`pkg/shape`) and `shape.jsonrpc` (`pkg/shape/jsonrpc`) need none (`caps: []`). Install `shape.cli` (`pkg/shape/cli`) with `--caps Env,Stdio`, `shape.config` (`pkg/shape/config`, plus `config`) with `--caps Env,Fs`, `shape.mcp` (`pkg/shape/mcp`) with `--caps Stdio`, and `shape.http` (`pkg/shape/http`) / `shape.grpc` (`pkg/shape/grpc`) with `--caps Clock,Fs,Net,Process,Random,Scheduler` and the grants shown in [Protocol & app adapters](../../docs/adapters.md). Keep all Shape packages on the same revision.

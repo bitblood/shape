@@ -15,7 +15,7 @@ Each adapter is a separate package. Start with one transport. A typed request is
 
 **Run the examples from source.** [Create the example workspace](../README.md#run-the-guides-from-a-checkout) and stay in `pkg/example`. Use a fresh example for each adapter because several declare a service named `Users`. Unless a section says otherwise, put its Blood examples in `guide_tests.blood` in order. Run `blood test -k "guide:"` to check them locally. These tests need no live services. Let Blood choose the test engine. The in-memory HTTP test needs native execution.
 
-**Using a release?** The expandable install instructions are for standalone apps with the published core package. Match all Shape packages to one revision and follow the [release examples](https://github.com/bitblood/shape/blob/v0.3.1/README.md) for its annotation spellings. The source examples here use the new lowercase rules.
+**Using a release?** The expandable install instructions are for standalone apps with the published `v0.4.0` packages on Blood `0.0.28`. Match all Shape packages to one revision.
 
 ## Contents
 
@@ -50,10 +50,10 @@ HTTP needs transport and scheduler capabilities. Put this in `package.blood` and
 Package {
     name: "example"
     deps: [
-        Dep { name: "shape", source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.3.1", path: "pkg/shape" } }
+        Dep { name: "shape", source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.4.0", path: "pkg/shape" } }
         Dep {
             name: "shape.http"
-            source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.3.1", path: "pkg/shape/http" }
+            source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.4.0", path: "pkg/shape/http" }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
         }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -198,11 +198,37 @@ It is built on Blood's own `mcp` package, which handles MCP messages. Use that p
 
 ### Install for MCP
 
-**Version note.** With Blood `0.0.28`, install `shape.mcp` from the checkout — the older `v0.3.1` tag predates Blood `0.0.28`'s `mcp.JsonValue` API.
-
 ```sh
 blood pkg add ../shape/mcp --caps Stdio
 ```
+
+<details>
+<summary>Install the released MCP adapter (Blood 0.0.28)</summary>
+
+Put this in `package.blood` and run `blood pkg lock`:
+
+```blood
+Package {
+    name: "example"
+    entry: "example.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "shape", source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.4.0", path: "pkg/shape" } }
+        Dep {
+            name: "shape.mcp"
+            source: .Git { url: "https://github.com/bitblood/shape.git", tag: "v0.4.0", path: "pkg/shape/mcp" }
+            caps: [.Stdio]
+        }
+    ]
+    grants: [
+        Grant { via: ["shape.mcp", "mcp.stdio"], source: .Blood, caps: [.Stdio] }
+    ]
+}
+```
+
+In a workspace, move `grants` to `workspace.blood`.
+
+</details>
 
 ### MCP tool server
 
@@ -356,7 +382,7 @@ Run these commands in your app's folder (add `blood pkg add proto` if you decode
 
 ```sh
 blood pkg add grpc --caps Clock,Fs,Net,Process,Random,Scheduler
-blood pkg add github:bitblood/shape@v0.3.1 --name shape.grpc --path pkg/shape/grpc --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:bitblood/shape@v0.4.0 --name shape.grpc --path pkg/shape/grpc --caps Clock,Fs,Net,Process,Random,Scheduler
 ```
 
 </details>
@@ -415,7 +441,7 @@ blood pkg add ../shape/cli --caps Env,Stdio
 Run this after installing the core package in your app.
 
 ```sh
-blood pkg add github:bitblood/shape@v0.3.1 --name shape.cli --path pkg/shape/cli --caps Env,Stdio
+blood pkg add github:bitblood/shape@v0.4.0 --name shape.cli --path pkg/shape/cli --caps Env,Stdio
 ```
 
 </details>
@@ -546,7 +572,7 @@ Run these commands in your app's folder:
 
 ```sh
 blood pkg add config --caps Env,Fs
-blood pkg add github:bitblood/shape@v0.3.1 --name shape.config --path pkg/shape/config --caps Env,Fs
+blood pkg add github:bitblood/shape@v0.4.0 --name shape.config --path pkg/shape/config --caps Env,Fs
 ```
 
 </details>
@@ -598,7 +624,7 @@ blood pkg add ../shape/jsonrpc
 Run this in your app's folder:
 
 ```sh
-blood pkg add github:bitblood/shape@v0.3.1 --name shape.jsonrpc --path pkg/shape/jsonrpc
+blood pkg add github:bitblood/shape@v0.4.0 --name shape.jsonrpc --path pkg/shape/jsonrpc
 ```
 
 </details>
