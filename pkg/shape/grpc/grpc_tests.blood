@@ -112,23 +112,18 @@ test "proto_error_status maps wire decode errors to InvalidArgument with Decode 
 
 test "status Any values contain protobuf messages for both detail types" {
     let err = shape.Error.single("/name", .MinLen, "Too short")
-    let .Some(wire) = to_status(err).details_wire() else { assert false; return }
-    let raw = wire.view_of()
-    let status = proto.Reader.new(raw, proto.Options.standard())?
+    let .Some(details) = to_status(err).details() else { assert false; return }
     let saw_shape = false
     let saw_reason = false
-    while status.next(raw)? is .Some(field) {
-        if field.number() != 3u32 { continue }
-        let any = status.child(raw, field)?
-        let (url, bytes) = decode_any(mut any, raw)?
-        let data = bytes.view_of()
+    for any in details.details {
+        let data = any.value.view_of()
         let detail = proto.Reader.new(data, proto.Options.standard())?
         let .Some(first) = detail.next(data)? else { assert false; return }
         assert first.number() == 1u32 && first.wire() is .LengthDelimited
-        if url == SHAPE_ERROR_TYPE_URL {
+        if any.type_url == SHAPE_ERROR_TYPE_URL {
             assert std.json.decode<shape.Error>(detail.string(data, first)?)? == err
             saw_shape = true
-        } else if url == BAD_REQUEST_TYPE_URL {
+        } else if any.type_url == grpc.BAD_REQUEST_TYPE_URL {
             let violation = detail.child(data, first)?
             while violation.next(data)? is .Some(f) {
                 if f.number() == 3u32 {
@@ -139,4 +134,78 @@ test "status Any values contain protobuf messages for both detail types" {
     }
     assert saw_shape && saw_reason
     assert reason_to_issue_code("MIN_LEN") is .MinLen
+}
+
+priv fn repeat_text(unit: str, count: u64) -> str {
+    let out: str = ""
+    for _ in 0..count {
+        out.push(unit)
+    }
+    out
+}
+
+test "to_status truncates oversized validation errors to fit MAX_STATUS_DETAILS_BYTES" {
+    let padding = repeat_text("abcdefghij", 80)
+    let issues: Vec<shape.Issue> = []
+    for i in 0..64 {
+        issues.push(shape.Issue {
+            path: "/records/$i/nested/field/with/a/long/path",
+            code: .MaxLen,
+            message: "value $i is invalid: $padding",
+            at: .Some(i),
+            field: .Some("field_$i"),
+        })
+    }
+    let err = shape.Error { issues: issues, truncated: false }
+
+    let st = to_status(err)
+    assert st.code is .InvalidArgument
+    let .Some(d) = st.details() else { assert false; return }
+    assert d.encode().len() <= grpc.MAX_STATUS_DETAILS_BYTES
+
+    let fields = grpc.response_trailers(st, grpc.Metadata.new())
+    let trailers = grpc.parse_trailers(fields)?
+    let wire_status = trailers.status_or_fallback(200)
+    assert wire_status.code is .InvalidArgument
+    let .Some(decoded) = from_status(wire_status) else { assert false; return }
+    assert decoded.truncated
+    assert decoded.issues.len() > 0
+    assert decoded.issues.len() < 64
+    for i in 0..decoded.issues.len() {
+        assert decoded.issues[i] == err.issues[i]
+    }
+
+    let ist = to_internal_status(err)
+    assert ist.code is .Internal
+    let .Some(id) = ist.details() else { assert false; return }
+    assert id.encode().len() <= grpc.MAX_STATUS_DETAILS_BYTES
+    let .Some(idec) = from_status(ist) else { assert false; return }
+    assert idec.truncated
+    assert idec.issues.len() > 0
+    assert idec.issues.len() < 64
+}
+
+test "to_status handles single issue exceeding MAX_STATUS_DETAILS_BYTES" {
+    // Repeat a 3-byte UTF-8 sequence ("é" is 2 bytes, "€" is 3 bytes) to exceed 65,536 bytes
+    // and exercise UTF-8 boundary truncation of the status summary message.
+    let huge = repeat_text("€€€€€€€€€€", 2400)
+    let err = shape.Error.single("/payload", .MaxLen, huge)
+
+    let st = to_status(err)
+    assert st.code is .InvalidArgument
+    let .Some(d) = st.details() else { assert false; return }
+    assert d.encode().len() <= grpc.MAX_STATUS_DETAILS_BYTES
+
+    let fields = grpc.response_trailers(st, grpc.Metadata.new())
+    let trailers = grpc.parse_trailers(fields)?
+    let wire_status = trailers.status_or_fallback(200)
+    assert wire_status.code is .InvalidArgument
+    let .Some(decoded) = from_status(wire_status) else { assert false; return }
+    assert decoded.truncated
+    assert decoded.issues.len() == 0
+
+    let ist = to_internal_status(err)
+    assert ist.code is .Internal
+    let .Some(idec) = from_status(ist) else { assert false; return }
+    assert idec.truncated
 }

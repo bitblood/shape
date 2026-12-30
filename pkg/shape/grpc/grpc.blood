@@ -7,7 +7,7 @@ namespace shape.grpc
 pub const SHAPE_ERROR_TYPE_URL: str = "type.blood.dev/shape.Error"
 
 /// Standard `google.protobuf.Any.type_url` for `google.rpc.BadRequest`.
-pub const BAD_REQUEST_TYPE_URL: str = "type.googleapis.com/google.rpc.BadRequest"
+pub const BAD_REQUEST_TYPE_URL: str = grpc.BAD_REQUEST_TYPE_URL
 
 /// Convert a validation error into `grpc.Code.InvalidArgument` with structured details
 /// in `grpc-status-details-bin` (`google.rpc.Status` carrying both `google.rpc.BadRequest`
@@ -22,12 +22,11 @@ pub fn to_internal_status(err: shape.Error) -> grpc.Status {
 }
 
 /// Convert `err` into a `grpc.Status` with `code`, a concise summary message, and a
-/// wire-valid `google.rpc.Status` payload in `details_bin`.
+/// wire-valid `google.rpc.Status` payload fitting within `grpc.MAX_STATUS_DETAILS_BYTES`.
 pub fn to_status_with_code(err: shape.Error, code: grpc.Code) -> grpc.Status {
-    let message = summary_message(err)
-    let wire = encode_status_details(code, message, err)
+    let (message, details) = fit_status_details(code, err)
     let base = grpc.Status.new(code, message)
-    grpc.Status.with_details_bin(move base, wire.view_of()) catch {
+    grpc.Status.with_details(move base, details) catch {
         grpc.Status { .. } => grpc.Status.new(code, message),
     }
 }
@@ -55,12 +54,12 @@ priv fn proto_error_at(err: proto.Error, move path: str) -> grpc.Status {
     to_status(shape_err)
 }
 
-/// Extract a structured `shape.Error` from `status.details_wire()` when present.
+/// Extract a structured `shape.Error` from `status.details()` when present.
 /// Prefers the lossless `SHAPE_ERROR_TYPE_URL` detail and falls back to decoding
 /// `google.rpc.BadRequest` field violations for interoperability with non-Shape servers.
 pub fn from_status(status: grpc.Status) -> Option<shape.Error> {
-    let .Some(raw) = status.details_wire() else { return .None }
-    decode_status_details(raw.view_of())
+    let .Some(details) = status.details() else { return .None }
+    decode_status_details(details)
 }
 
 /// Extract the `shape.Issue` list from `status`, or an empty list if none are attached.
@@ -125,29 +124,78 @@ priv fn proto_fault_message(fault: proto.Fault) -> str {
     }
 }
 
-// --- google.rpc.Status / google.rpc.BadRequest wire encoding ---
+// --- google.rpc.Status / google.rpc.BadRequest encoding ---
 
-priv fn encode_status_details(code: grpc.Code, message: str, err: shape.Error) -> Vec<u8> {
-    let w = proto.Writer.new()
-    w.int32(1, code.to_u8().to_i32())
-    w.string(2, message)
+priv fn fit_status_details(code: grpc.Code, err: shape.Error) -> (str, grpc.Status.Details) {
+    let message = summary_message(err)
+    let initial = build_status_details(code, message, err)
+    if initial.encode().len() <= grpc.MAX_STATUS_DETAILS_BYTES {
+        return (message, initial)
+    }
+    let empty_err = shape.Error { issues: [], truncated: true }
+    let empty_details = build_status_details(code, message, empty_err)
+    if empty_details.encode().len() > grpc.MAX_STATUS_DETAILS_BYTES {
+        let safe_msg = truncate_message_to_fit(code, message, empty_err)
+        return (safe_msg, build_status_details(code, safe_msg, empty_err))
+    }
+    if err.issues.len() == 0 {
+        return (message, empty_details)
+    }
+    let lo: u64 = 0
+    let hi: u64 = err.issues.len() - 1
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        let candidate = truncated_prefix(err, mid)
+        if build_status_details(code, message, candidate).encode().len() <= grpc.MAX_STATUS_DETAILS_BYTES {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    (message, build_status_details(code, message, truncated_prefix(err, lo)))
+}
+
+priv fn truncated_prefix(err: shape.Error, count: u64) -> shape.Error {
+    shape.Error {
+        issues: err.issues.slice(0, count),
+        truncated: true,
+    }
+}
+
+priv fn truncate_message_to_fit(code: grpc.Code, message: str, empty_err: shape.Error) -> str {
+    let overhead = build_status_details(code, "", empty_err).encode().len() + 4
+    if overhead >= grpc.MAX_STATUS_DETAILS_BYTES {
+        return ""
+    }
+    let budget = std.num.min(message.len(), grpc.MAX_STATUS_DETAILS_BYTES - overhead)
+    let cut = message.floor_char_boundary(budget)
+    let candidate = message[0..cut].clone()
+    if build_status_details(code, candidate, empty_err).encode().len() <= grpc.MAX_STATUS_DETAILS_BYTES {
+        return candidate
+    }
+    ""
+}
+
+priv fn build_status_details(code: grpc.Code, message: str, err: shape.Error) -> grpc.Status.Details {
+    let entries: Vec<grpc.Status.Detail> = []
     let bad_req = encode_bad_request(err)
     if bad_req.len() > 0 {
-        let any_bad = encode_any(BAD_REQUEST_TYPE_URL, bad_req.view_of())
-        w.message(3, any_bad.view_of())
+        entries.push(grpc.Status.Detail {
+            type_url: grpc.BAD_REQUEST_TYPE_URL,
+            value: move bad_req,
+        })
     }
     let detail = proto.Writer.new()
     detail.string(1, std.json.encode(err))
-    let any_shape = encode_any(SHAPE_ERROR_TYPE_URL, detail.finish().view_of())
-    w.message(3, any_shape.view_of())
-    w.finish()
-}
-
-priv fn encode_any(type_url: str, value: [u8]) -> Vec<u8> {
-    let w = proto.Writer.new()
-    w.string(1, type_url)
-    w.bytes(2, value)
-    w.finish()
+    entries.push(grpc.Status.Detail {
+        type_url: SHAPE_ERROR_TYPE_URL,
+        value: detail.finish(),
+    })
+    grpc.Status.Details {
+        code: code.to_u8().to_i32(),
+        message: message.clone(),
+        details: move entries,
+    }
 }
 
 priv fn encode_bad_request(err: shape.Error) -> Vec<u8> {
@@ -182,56 +230,22 @@ priv fn reason_to_issue_code(reason: str) -> shape.IssueCode {
     }
 }
 
-// --- google.rpc.Status / google.rpc.BadRequest wire decoding ---
+// --- google.rpc.Status / google.rpc.BadRequest decoding ---
 
-priv fn decode_status_details(raw: [u8]) -> Option<shape.Error> {
-    let opts = proto.Options {
-        max_message_bytes: raw.len,
-        max_depth: 16,
-        max_fields: 4096,
-        discard_unknown: true,
-    }
+priv fn decode_status_details(details: grpc.Status.Details) -> Option<shape.Error> {
     let fallback: Option<shape.Error> = .None
-    let found: Option<shape.Error> = try {
-        let r = proto.Reader.new(raw, opts)?
-        let exact: Option<shape.Error> = .None
-        while r.next(raw)? is .Some(f) {
-            if f.number() == 3u32 && f.wire() is .LengthDelimited {
-                let any_reader = r.child(raw, f)?
-                let (type_url, value_bytes) = decode_any(mut any_reader, raw)?
-                if type_url == SHAPE_ERROR_TYPE_URL {
-                    if decode_shape_json(value_bytes) is .Some(err) {
-                        exact = .Some(err)
-                        break
-                    }
-                } else if type_url == BAD_REQUEST_TYPE_URL && fallback is .None {
-                    if decode_bad_request(value_bytes) is .Some(err) {
-                        fallback = .Some(err)
-                    }
-                }
+    for detail in details.details {
+        if detail.type_url == SHAPE_ERROR_TYPE_URL {
+            if decode_shape_json(detail.value) is .Some(err) {
+                return .Some(err)
+            }
+        } else if detail.type_url == grpc.BAD_REQUEST_TYPE_URL && fallback is .None {
+            if decode_bad_request(detail.value) is .Some(err) {
+                fallback = .Some(err)
             }
         }
-        exact
-    } catch {
-        proto.Error { .. } => .None,
     }
-    match found {
-        .Some(err) => .Some(err),
-        .None => fallback,
-    }
-}
-
-priv fn decode_any(mut r: proto.Reader, data: [u8]) -> (str, Vec<u8>) fails { proto.Error } {
-    let type_url: str = ""
-    let value: Vec<u8> = []
-    while r.next(data)? is .Some(f) {
-        match f.number() {
-            1 if f.wire() is .LengthDelimited => type_url = r.string(data, f)?,
-            2 if f.wire() is .LengthDelimited => value = r.bytes(data, f)?,
-            _ => {}
-        }
-    }
-    (type_url, value)
+    fallback
 }
 
 priv fn decode_shape_json(bytes: Vec<u8>) -> Option<shape.Error> {
