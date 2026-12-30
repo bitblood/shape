@@ -1,0 +1,469 @@
+namespace shape
+
+// --- Internal runtime helpers called by generated `@derive(shape.Codec)` impls ---
+
+/// Context for building a framed struct or enum payload.
+pub struct shape.internal.WireStructOut {
+    pub body: WireWriter
+    pub count: u64 = 0
+}
+
+/// Resolved field spec used at runtime for struct/enum field encoding and decoding.
+pub struct shape.internal.WireFieldSpec {
+    pub wire_name: str
+    pub alias_name: str
+    pub declared_id: Option<u32>
+    pub omit_empty: bool
+}
+
+/// Begin encoding a struct: enters depth and returns a child field-body writer.
+pub fn shape.internal.wire_begin_struct_out(mut w: WireWriter) -> shape.internal.WireStructOut fails { WireError } {
+    w.enter()?
+    let body = w.child()
+    shape.internal.WireStructOut { body, count: 0 }
+}
+
+/// Finish encoding a struct: writes `field_count` + body bytes into a `WT_STRUCT` frame.
+pub fn shape.internal.wire_end_struct_out(
+    mut w: WireWriter,
+    out: shape.internal.WireStructOut,
+) fails { WireError } {
+    w.items = out.body.items
+    let framed = w.child()
+    framed.write_uvarint(out.count)?
+    framed.write_raw(out.body.buf.view_of())?
+    w.leave()
+    w.finish_child_framed(WT_STRUCT, framed)?
+}
+
+/// Finish encoding an enum variant: writes `discriminant | variant_name | field_count | body` into `WT_ENUM`.
+pub fn shape.internal.wire_end_enum_out(
+    mut w: WireWriter,
+    discriminant: u64,
+    variant_name: str,
+    out: shape.internal.WireStructOut,
+) fails { WireError } {
+    w.items = out.body.items
+    let framed = w.child()
+    framed.write_uvarint(discriminant)?
+    framed.write_len_str(variant_name)?
+    framed.write_uvarint(out.count)?
+    framed.write_raw(out.body.buf.view_of())?
+    w.leave()
+    w.finish_child_framed(WT_ENUM, framed)?
+}
+
+/// Resolve and validate all field tags for a struct/variant, applying `numeric_only` if set on the type.
+pub fn shape.internal.wire_resolve_tags(
+    specs: Vec<shape.internal.WireFieldSpec>,
+    type_numeric_only: bool,
+    options: WireOptions,
+    path: str,
+) -> Vec<WireTag> fails { WireError } {
+    let eff_options = if type_numeric_only && !options.numeric_only {
+        WireOptions {
+            limits: options.limits,
+            numeric_only: true,
+            field_ids: options.field_ids.clone(),
+            required_features: options.required_features,
+            supported_features: options.supported_features,
+            deny_unknown_fields: options.deny_unknown_fields,
+        }
+    } else {
+        options
+    }
+    let tags: Vec<WireTag> = []
+    for sp in specs {
+        let fpath = if path.is_empty() { sp.wire_name.clone() } else { "$path.${sp.wire_name}" }
+        let bounded = bound_wire_path(fpath, options.limits.max_path_bytes)
+        tags.push(resolve_field_tag(sp.wire_name, sp.declared_id, eff_options, bounded)?)
+    }
+    verify_unique_field_tags(tags, path)?
+    tags
+}
+
+/// Build a `WireFieldSpec` from `shape.field` metadata + default wire name.
+pub fn shape.internal.wire_field_spec<T: shape.field>(
+    slot: u64,
+    default_wire_name: str,
+) -> shape.internal.WireFieldSpec {
+    let meta = shape.field.field_meta<T>(slot)
+    let wire_name = match meta.name {
+        .Some(n) => n,
+        .None => default_wire_name.clone(),
+    }
+    let alias_name = match meta.alias {
+        .Some(a) => a,
+        .None => "",
+    }
+    shape.internal.WireFieldSpec {
+        wire_name,
+        alias_name,
+        declared_id: meta.id,
+        omit_empty: meta.omit_empty,
+    }
+}
+
+/// Write one plain field (`tag | framed value`).
+pub fn shape.internal.wire_put_field<V: WireCodec>(
+    mut out: shape.internal.WireStructOut,
+    tag: WireTag,
+    field_name: str,
+    val: V,
+) fails { WireError } {
+    out.body.count_items(1)?
+    out.body.write_tag(tag)?
+    out.body.push_path(field_name)
+    WireCodec.wire_encode_value(val, mut out.body)?
+    out.body.pop_path()
+    out.count += 1
+}
+
+priv fn is_untouched_absent<V: WireCodec>(
+    val: V,
+    key: str,
+    p: PreservedStruct,
+    options: WireOptions,
+) -> bool fails { WireError } {
+    if !p.has_presence_info || p.was_present(key) {
+        return false
+    }
+    if p.absent_hashes.lookup(key) is .Some(orig_hash) {
+        let hw = WireWriter.new(options)?
+        WireCodec.wire_encode_value(val, mut hw)?
+        return fnv1a_64(hw.buf.view_of()) == orig_hash
+    }
+    false
+}
+
+/// Write one field in preserving mode (passes nested `PreservedStruct` if present).
+/// If the field was absent on decode and its encoded bytes match its original absent-default hash,
+/// it remains absent on the wire.
+pub fn shape.internal.wire_put_field_preserving<V: WireCodec>(
+    mut out: shape.internal.WireStructOut,
+    tag: WireTag,
+    field_name: str,
+    val: V,
+    p: PreservedStruct,
+) fails { WireError } {
+    let key = tag.storage_key()
+    if is_untouched_absent(val, key, p, out.body.options)? {
+        return
+    }
+    let child_p = p.nested.lookup(key) ?? PreservedStruct.empty()
+    out.body.count_items(1)?
+    out.body.write_tag(tag)?
+    out.body.push_path(field_name)
+    WireCodec.wire_encode_preserving(val, child_p, mut out.body)?
+    out.body.pop_path()
+    out.count += 1
+}
+
+/// Write one `Vec<V>` field in preserving mode (passes `PreservedList` if present).
+/// Keeps untouched absent defaulted lists absent on the wire.
+pub fn shape.internal.wire_put_vec_field_preserving<V: WireCodec>(
+    mut out: shape.internal.WireStructOut,
+    tag: WireTag,
+    field_name: str,
+    val: Vec<V>,
+    p: PreservedStruct,
+) fails { WireError } {
+    let key = tag.storage_key()
+    if is_untouched_absent(val, key, p, out.body.options)? {
+        return
+    }
+    let pl = p.lists.lookup(key) ?? PreservedList.empty()
+    out.body.count_items(1)?
+    out.body.write_tag(tag)?
+    out.body.push_path(field_name)
+    encode_vec_preserving(val, pl, mut out.body)?
+    out.body.pop_path()
+    out.count += 1
+}
+
+/// Record the hash of an absent defaulted field on `p` during `decode_record`.
+pub fn shape.internal.wire_record_absent_default<V: WireCodec>(
+    val: V,
+    tag: WireTag,
+    mut p: PreservedStruct,
+    options: WireOptions,
+) fails { WireError } {
+    let key = tag.storage_key()
+    if !p.was_present(key) {
+        let hw = WireWriter.new(options)?
+        WireCodec.wire_encode_value(val, mut hw)?
+        p.absent_hashes.insert(move key, fnv1a_64(hw.buf.view_of()))
+    }
+}
+
+/// Assign `dst = v` if `src` is `.Some(v)`.
+pub fn shape.internal.wire_set_if_sent<V>(mut dst: V, move src: Option<V>) {
+    if src is .Some(v) {
+        dst = v
+    }
+}
+
+/// Append all retained unknown fields to `out`.
+pub fn shape.internal.wire_put_unknowns(
+    mut out: shape.internal.WireStructOut,
+    p: PreservedStruct,
+) fails { WireError } {
+    if p.unknown_fields.is_empty() {
+        return
+    }
+    out.body.count_items(p.unknown_fields.len())?
+    write_unknown_fields(p, mut out.body)?
+    out.count += p.unknown_fields.len()
+}
+
+/// Begin decoding a `WT_STRUCT` frame: enters depth, verifies frame header, returns `(field_count, frame_end)`.
+pub fn shape.internal.wire_begin_struct_in(
+    mut r: WireReader,
+    type_deny_unknown: bool,
+) -> (u64, u64) fails { WireError } {
+    r.enter()?
+    if type_deny_unknown { r.strict_frames.push(r.depth) }
+    let end_pos = expect_wire_type(mut r, WT_STRUCT)?
+    let count = r.read_uvarint()?
+    r.count_items(count)?
+    (count, end_pos)
+}
+
+/// Finish decoding a `WT_STRUCT` frame.
+pub fn shape.internal.wire_end_struct_in(mut r: WireReader, end_pos: u64) fails { WireError } {
+    r.expect_frame_end(end_pos)?
+    if r.strict_frames.contains(r.depth) {
+        r.strict_frames.truncate(r.strict_frames.len() - 1)
+    }
+    r.leave()
+}
+
+/// Begin decoding a `WT_ENUM` frame: returns `(discriminant, variant_name, field_count, frame_end)`.
+pub fn shape.internal.wire_begin_enum_in(
+    mut r: WireReader,
+    type_deny_unknown: bool,
+) -> (u64, str, u64, u64) fails { WireError } {
+    r.enter()?
+    if type_deny_unknown { r.strict_frames.push(r.depth) }
+    let end_pos = expect_wire_type(mut r, WT_ENUM)?
+    let disc = r.read_uvarint()?
+    let vname = r.read_len_str()?
+    let count = r.read_uvarint()?
+    r.count_items(count)?
+    (disc, vname, count, end_pos)
+}
+
+/// Verify that a decoded enum variant name matches (if non-empty).
+pub fn shape.internal.wire_check_variant_name(
+    r: WireReader,
+    actual: str,
+    expected: str,
+) fails { WireError } {
+    if !actual.is_empty() && actual != expected {
+        fail WireError.incompatible_schema(
+            r.path(),
+            .Some(r.pos),
+            "enum variant name mismatch: expected '$expected'",
+        )
+    }
+}
+
+/// Fail with `Malformed` for an unsupported enum discriminant.
+pub fn shape.internal.wire_bad_discriminant<T>(r: WireReader, disc: u64) -> T fails { WireError } {
+    fail WireError.malformed(r.path(), .Some(r.pos), "unsupported enum discriminant $disc")
+}
+
+/// Match a wire tag against resolved field tags and aliases. Returns `Option<u64>` slot index.
+pub fn shape.internal.wire_match_tag(
+    tag: WireTag,
+    tags: Vec<WireTag>,
+    specs: Vec<shape.internal.WireFieldSpec>,
+) -> Option<u64> {
+    for i in 0..tags.len() {
+        if tags[i] == tag {
+            return .Some(i)
+        }
+        if tag is .Name(n) {
+            if !specs[i].alias_name.is_empty() && specs[i].alias_name == n {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+/// Record a seen tag key into `seen` set; fail with `DuplicateTag` if already seen.
+pub fn shape.internal.wire_check_dup_tag(
+    mut seen: Set<str>,
+    tag: WireTag,
+    r: WireReader,
+    tag_pos: u64,
+) fails { WireError } {
+    let key = tag.storage_key()
+    if !seen.insert(move key) {
+        fail WireError.duplicate_tag(r.path(), .Some(tag_pos), "duplicate field tag")
+    }
+}
+
+/// Skip an unknown field during plain `decode`.
+pub fn shape.internal.wire_skip_unknown(mut r: WireReader) fails { WireError } {
+    let (_wt, end_pos) = r.read_frame_header()?
+    let len = end_pos - r.pos
+    skip_unknown_field(len, mut r)?
+}
+
+/// Capture an unknown field into `p` during `decode_record`.
+pub fn shape.internal.wire_capture_unknown(
+    tag: WireTag,
+    mut p: PreservedStruct,
+    mut r: WireReader,
+) fails { WireError } {
+    let (wt, end_pos) = r.read_frame_header()?
+    let len = end_pos - r.pos
+    let uf = capture_unknown_field(tag, wt, len, mut r)?
+    p.unknown_fields.push(move uf)
+}
+
+/// Decode a field value with path push/pop.
+pub fn shape.internal.wire_get_field<V: WireCodec>(
+    mut r: WireReader,
+    field_name: str,
+) -> V fails { WireError } {
+    r.push_path(field_name)
+    let v = WireCodec.wire_decode_value<V>(mut r)?
+    r.pop_path()
+    v
+}
+
+/// Decode a field value in preserving mode, storing any nested `PreservedStruct` in `p`.
+pub fn shape.internal.wire_get_field_preserving<V: WireCodec>(
+    mut r: WireReader,
+    field_name: str,
+    tag_key: str,
+    mut p: PreservedStruct,
+) -> V fails { WireError } {
+    r.push_path(field_name)
+    let (v, child_p) = WireCodec.wire_decode_preserving<V>(mut r)?
+    r.pop_path()
+    if child_p.has_presence_info || child_p.has_any_unknowns() {
+        p.nested.insert(tag_key.clone(), move child_p)
+    }
+    v
+}
+
+/// Decode a `Vec<V>` field in preserving mode, storing its `PreservedList` in `p`.
+pub fn shape.internal.wire_get_vec_field_preserving<V: WireCodec>(
+    mut r: WireReader,
+    field_name: str,
+    tag_key: str,
+    mut p: PreservedStruct,
+) -> Vec<V> fails { WireError } {
+    r.push_path(field_name)
+    let (v, pl) = decode_vec_preserving<V>(mut r)?
+    r.pop_path()
+    p.lists.insert(tag_key.clone(), move pl)
+    v
+}
+
+/// Unwrap an optional decoded field or fail with `IncompatibleSchema` for missing required field.
+pub fn shape.internal.wire_require_field<V>(
+    move val: Option<V>,
+    r: WireReader,
+    field_name: str,
+) -> V fails { WireError } {
+    match move val {
+        .Some(v) => v,
+        .None => {
+            let base = r.path()
+            let fpath = if base.is_empty() { field_name.clone() } else { "$base.$field_name" }
+            let bounded = bound_wire_path(fpath, r.options.limits.max_path_bytes)
+            fail WireError.incompatible_schema(bounded, .Some(r.pos), "missing required field '$field_name'")
+        }
+    }
+}
+
+/// Unwrap an optional decoded field or return `.None` for `Option<T>` fields.
+pub fn shape.internal.wire_unwrap_opt<V>(move val: Option<Option<V>>) -> Option<V> {
+    match move val {
+        .Some(inner) => inner,
+        .None => .None,
+    }
+}
+
+/// Build a `CompactFieldDesc` from a `WireFieldSpec` and field wire type code.
+pub fn shape.internal.wire_compact_field<V: WireCodec>(
+    spec: shape.internal.WireFieldSpec,
+    parents: Vec<str>,
+    owner: str,
+) -> CompactFieldDesc {
+    // A recursive type can reappear through Vec or Option. Stop after
+    // describing it once along this branch, without hiding sibling fields.
+    let layout: Vec<CompactDescriptor> = []
+    if !parents.contains(owner) {
+        let path = parents.clone()
+        path.push(owner.clone())
+        layout.push(WireCodec.wire_nested_descriptor<V>(path))
+    }
+    CompactFieldDesc {
+        layout,
+        name: spec.wire_name.clone(),
+        id: spec.declared_id,
+        wire_type: WireCodec.wire_type_code<V>(),
+    }
+}
+
+/// Create an empty `PreservedStruct` marked as having authoritative presence info.
+pub fn shape.internal.wire_new_preserved() -> PreservedStruct {
+    PreservedStruct { has_presence_info: true }
+}
+
+/// Format an element key value using `Show`.
+pub fn shape.internal.wire_key_show<K: Show>(k: K) -> Option<str> {
+    .Some(std.text.show(k))
+}
+
+/// Return a `str` element key directly without quotes.
+pub fn shape.internal.wire_key_str(s: str) -> Option<str> {
+    .Some(s.clone())
+}
+
+/// Return tag at index `i` from a resolved tag vector.
+pub fn shape.internal.wire_tag_at(tags: Vec<WireTag>, i: u64) -> WireTag {
+    tags[i].clone()
+}
+
+/// Resolve an enum variant's wire name from `@shape.variant` override or default.
+pub fn shape.internal.wire_variant_name<T: shape.variant>(index: u64, default_name: str) -> str {
+    let ovr = shape.variant.name_override<T>(index)
+    if ovr.is_empty() { default_name.clone() } else { ovr }
+}
+
+/// Return `true` iff `matched` is `.Some(slot)`.
+pub fn shape.internal.wire_is_slot(matched: Option<u64>, slot: u64) -> bool {
+    match matched {
+        .Some(s) => s == slot,
+        .None => false,
+    }
+}
+
+/// Use the same key for aliases and their canonical tag for duplicate detection
+/// and for looking up nested metadata when writing a Record.
+pub fn shape.internal.wire_next_tag(
+    mut r: WireReader,
+    mut seen: Set<str>,
+    tags: Vec<WireTag>,
+    specs: Vec<shape.internal.WireFieldSpec>,
+) -> WireTag fails { WireError } {
+    let tag_pos = r.pos
+    let tag = r.read_tag()?
+    if tag is .Name(name) {
+        for i in 0..specs.len() {
+            if specs[i].alias_name == name {
+                tag = tags[i].clone()
+                break
+            }
+        }
+    }
+    shape.internal.wire_check_dup_tag(mut seen, tag, r, tag_pos)?
+    tag
+}

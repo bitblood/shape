@@ -1,0 +1,337 @@
+namespace shape_wire_record_tests
+
+// =========================================================================
+// C5: Unknown-field-preserving Record<T>, nested edits, and list preservation
+// =========================================================================
+
+@derive(shape.Codec, Eq, Show)
+@shape.Codec(name: "app.address", version: 1)
+pub struct AddressV1 {
+    @shape.field(id: 1)
+    pub city: str
+}
+
+@derive(shape.Codec, Eq, Show)
+@shape.Codec(name: "app.address", version: 2)
+pub struct AddressV2 {
+    @shape.field(id: 1)
+    pub city: str
+
+    @shape.field(id: 2)
+    pub zip: str
+}
+
+@derive(shape.Codec, Eq, Show)
+@shape.Codec(name: "app.profile", version: 1)
+pub struct ProfileV1 {
+    @shape.field(id: 1)
+    pub name: str
+
+    @shape.field(id: 2)
+    pub address: AddressV1
+}
+
+@derive(shape.Codec, Eq, Show)
+@shape.Codec(name: "app.profile", version: 2)
+pub struct ProfileV2 {
+    @shape.field(id: 1)
+    pub name: str
+
+    @shape.field(id: 2)
+    pub address: AddressV2
+
+    @shape.field(id: 3)
+    pub nickname: str
+}
+
+test "C5: V2 -> V1 -> V2 nested edit preserves unknown fields and source version; plain value loses them" {
+    let orig_v2 = ProfileV2 {
+        name: "Augusta",
+        address: AddressV2 { city: "Bristol", zip: "SW1A" },
+        nickname: "The Enchantress",
+    }
+    let v2_bytes = shape.encode(orig_v2)?
+
+    // Record path: V1 edits name and nested city, preserving nickname, zip, and schema_version == 2
+    let rec = shape.decode_record<ProfileV1>(v2_bytes)?
+    assert rec.schema_name == "app.profile"
+    assert rec.schema_version == 2
+    assert rec.format_version == shape.WIRE_FORMAT_VERSION
+    rec.value.name = "Ada"
+    rec.value.address.city = "London"
+    let updated_bytes = shape.encode_record(rec)?
+
+    let reopened = shape.decode<ProfileV2>(updated_bytes)?
+    assert reopened == ProfileV2 {
+        name: "Ada",
+        address: AddressV2 { city: "London", zip: "SW1A" },
+        nickname: "The Enchantress",
+    }
+    let reopened_rec = shape.decode_record<ProfileV2>(updated_bytes)?
+    assert reopened_rec.schema_version == 2
+
+    // Negative control: plain-value rewrite drops unknown fields (nickname & zip lost)
+    let plain_v1 = shape.decode<ProfileV1>(v2_bytes)?
+    plain_v1.name = "Ada"
+    let plain_rewritten = shape.encode(plain_v1)?
+    let plain_reopen = try shape.decode<ProfileV2>(plain_rewritten)
+    assert plain_reopen is .Err(.IncompatibleSchema { .. })
+}
+
+// --- List preservation with stable element keys ---
+
+@derive(shape.Codec, Eq, Show)
+@shape.Codec(name: "app.member", version: 1, key: "id")
+pub struct KeyedMemberV1 {
+    @shape.field(id: 1)
+    pub id: str
+
+    @shape.field(id: 2)
+    pub name: str
+}
+
+@derive(shape.Codec, Eq, Show)
+@shape.Codec(name: "app.member", version: 2, key: "id")
+pub struct KeyedMemberV2 {
+    @shape.field(id: 1)
+    pub id: str
+
+    @shape.field(id: 2)
+    pub name: str
+
+    @shape.field(id: 3)
+    pub secret_note: Option<str> = .None
+}
+
+@derive(shape.Codec, Eq, Show)
+@shape.Codec(name: "app.team", version: 1)
+pub struct KeyedTeamV1 {
+    @shape.field(id: 1)
+    pub members: Vec<KeyedMemberV1>
+}
+
+@derive(shape.Codec, Eq, Show)
+@shape.Codec(name: "app.team", version: 2)
+pub struct KeyedTeamV2 {
+    @shape.field(id: 1)
+    pub members: Vec<KeyedMemberV2>
+}
+
+test "C5: keyed list preserves unknown fields across reorder, insert, and delete without leaking to replacement" {
+    let team_v2 = KeyedTeamV2 {
+        members: [
+            KeyedMemberV2 { id: "m1", name: "Ada", secret_note: .Some("ada-secret") },
+            KeyedMemberV2 { id: "m2", name: "Grace", secret_note: .Some("grace-secret") },
+        ],
+    }
+    let bytes = shape.encode(team_v2)?
+
+    let rec = shape.decode_record<KeyedTeamV1>(bytes)?
+    // Reorder m2 before m1, delete m2's slot? No: reorder [m2, m1], edit m1, insert m3
+    let reordered: Vec<KeyedMemberV1> = [
+        KeyedMemberV1 { id: "m2", name: "Grace Hopper" },
+        KeyedMemberV1 { id: "m3", name: "Alan" },
+        KeyedMemberV1 { id: "m1", name: "Ada Lovelace" },
+    ]
+    rec.value.members = reordered
+    let updated = shape.encode_record(rec)?
+
+    let back = shape.decode<KeyedTeamV2>(updated)?
+    assert back.members.len() == 3
+    assert back.members[0] == KeyedMemberV2 { id: "m2", name: "Grace Hopper", secret_note: .Some("grace-secret") }
+    assert back.members[1] == KeyedMemberV2 { id: "m3", name: "Alan", secret_note: .None }
+    assert back.members[2] == KeyedMemberV2 { id: "m1", name: "Ada Lovelace", secret_note: .Some("ada-secret") }
+
+    // Delete m1 and put replacement m99 in its place: m1's secret_note MUST NOT attach to m99
+    let rec2 = shape.decode_record<KeyedTeamV1>(bytes)?
+    rec2.value.members = [
+        KeyedMemberV1 { id: "m99", name: "Replacement" },
+        KeyedMemberV1 { id: "m2", name: "Grace" },
+    ]
+    let updated2 = shape.encode_record(rec2)?
+    let back2 = shape.decode<KeyedTeamV2>(updated2)?
+    assert back2.members[0] == KeyedMemberV2 { id: "m99", name: "Replacement", secret_note: .None }
+    assert back2.members[1] == KeyedMemberV2 { id: "m2", name: "Grace", secret_note: .Some("grace-secret") }
+}
+
+// --- Ambiguous index-only reorder without stable element key ---
+
+@derive(shape.Codec, Eq, Show)
+@shape.Codec(name: "app.unkeyed_member", version: 1)
+pub struct UnkeyedMemberV1 {
+    @shape.field(id: 1)
+    pub name: str
+}
+
+@derive(shape.Codec, Eq, Show)
+@shape.Codec(name: "app.unkeyed_member", version: 2)
+pub struct UnkeyedMemberV2 {
+    @shape.field(id: 1)
+    pub name: str
+
+    @shape.field(id: 2)
+    pub secret_note: str
+}
+
+@derive(shape.Codec, Eq, Show)
+@shape.Codec(name: "app.unkeyed_team", version: 1)
+pub struct UnkeyedTeamV1 {
+    @shape.field(id: 1)
+    pub members: Vec<UnkeyedMemberV1>
+}
+
+@derive(shape.Codec, Eq, Show)
+@shape.Codec(name: "app.unkeyed_team", version: 2)
+pub struct UnkeyedTeamV2 {
+    @shape.field(id: 1)
+    pub members: Vec<UnkeyedMemberV2>
+}
+
+test "C5: ambiguous index-only reorder without stable key is refused with RewriteRefused leaving original intact" {
+    let team_v2 = UnkeyedTeamV2 {
+        members: [
+            UnkeyedMemberV2 { name: "Ada", secret_note: "ada-private" },
+            UnkeyedMemberV2 { name: "Grace", secret_note: "grace-private" },
+        ],
+    }
+    let bytes = shape.encode(team_v2)?
+    let rec = shape.decode_record<UnkeyedTeamV1>(bytes)?
+
+    // Attempt to swap elements by index without a stable key
+    let swapped = rec.clone()
+    swapped.value.members = [
+        UnkeyedMemberV1 { name: "Grace" },
+        UnkeyedMemberV1 { name: "Ada" },
+    ]
+    let refused = try shape.encode_record(swapped)
+    assert refused is .Err(.RewriteRefused { .. })
+
+    // Original record remains intact and can still round-trip cleanly
+    let intact_bytes = shape.encode_record(rec)?
+    assert shape.decode<UnkeyedTeamV2>(intact_bytes)? == team_v2
+}
+
+test "C5: max_unknown_bytes limit enforced before allocating unknown field bytes" {
+    let orig_v2 = ProfileV2 {
+        name: "Ada",
+        address: AddressV2 { city: "London", zip: "SW1A" },
+        nickname: "The Enchantress",
+    }
+    let v2_bytes = shape.encode(orig_v2)?
+
+    // Tight unknown-bytes budget rejects retention
+    let tight = shape.WireLimits { max_unknown_bytes: 4 }
+    let res = try shape.decode_record_with<ProfileV1>(v2_bytes, tight)
+    assert res is .Err(.LimitExceeded { .. })
+}
+
+@derive(shape.Codec, Eq, Show)
+@shape.Codec(name: "app.prefs", version: 1)
+pub struct PrefsV1 {
+    @shape.field(id: 1)
+    pub user: str
+}
+
+@derive(shape.Codec, Eq, Show)
+@shape.Codec(name: "app.prefs", version: 2)
+pub struct PrefsV2 {
+    @shape.field(id: 1)
+    pub user: str
+
+    @shape.field(id: 2)
+    pub roles: Vec<str> = ["guest"]
+}
+
+test "C5: Record<T> preserves absent vs explicit default fields across edits" {
+    // V1 bytes omit field id 2 (`roles`)
+    let v1_bytes = shape.encode(PrefsV1 { user: "Ada" })?
+    let rec_absent = shape.decode_record<PrefsV2>(v1_bytes)?
+    assert rec_absent.value.roles == ["guest"]
+    assert !rec_absent.preserved.was_present("#2")
+    // Editing only `user` keeps untouched absent `roles` absent on the wire
+    rec_absent.value.user = "Ada L."
+    let rewritten_absent = shape.encode_record(rec_absent)?
+    let rechecked_absent = shape.decode_record<PrefsV2>(rewritten_absent)?
+    assert !rechecked_absent.preserved.was_present("#2")
+    assert rechecked_absent.value == PrefsV2 { user: "Ada L.", roles: ["guest"] }
+
+    // V2 bytes explicitly send `roles: []` -> stays present on rewrite
+    let v2_explicit = shape.encode(PrefsV2 { user: "Ada", roles: [] })?
+    let rec_present = shape.decode_record<PrefsV2>(v2_explicit)?
+    assert rec_present.preserved.was_present("#2")
+    rec_present.value.user = "Ada L."
+    let rewritten_present = shape.encode_record(rec_present)?
+    let rechecked_present = shape.decode_record<PrefsV2>(rewritten_present)?
+    assert rechecked_present.preserved.was_present("#2")
+    assert rechecked_present.value == PrefsV2 { user: "Ada L.", roles: [] }
+}
+
+
+test "record refuses one unkeyed replacement with unknown fields" {
+    let source = UnkeyedTeamV2 {
+        members: [UnkeyedMemberV2 { name: "Ada", secret_note: "private" }],
+    }
+    let rec = shape.decode_record<UnkeyedTeamV1>(shape.encode(source)?)?
+    assert shape.decode<UnkeyedTeamV2>(shape.encode_record(rec)?)? == source
+    rec.value.members = [UnkeyedMemberV1 { name: "Grace" }]
+    assert (try shape.encode_record(rec)) is .Err(.RewriteRefused { .. })
+}
+
+test "record refuses ambiguous original list keys even after deleting a duplicate" {
+    let source = KeyedTeamV2 {
+        members: [
+            KeyedMemberV2 { id: "shared", name: "Ada" },
+            KeyedMemberV2 { id: "shared", name: "Grace", secret_note: .Some("private") },
+        ],
+    }
+    let rec = shape.decode_record<KeyedTeamV1>(shape.encode(source)?)?
+    rec.value.members = [KeyedMemberV1 { id: "shared", name: "Ada" }]
+    assert (try shape.encode_record(rec)) is .Err(.RewriteRefused { .. })
+}
+
+test "record refuses to lose unknown fields inside map values" {
+    let source: Map<str, AddressV2> = Map.new()
+    source.insert("home", AddressV2 { city: "London", zip: "SW1A" })
+    let bytes = shape.encode(source)?
+    let plain = shape.decode<Map<str, AddressV1>>(bytes)?
+    assert plain.lookup("home") == .Some(AddressV1 { city: "London" })
+    assert (try shape.decode_record<Map<str, AddressV1>>(bytes)) is .Err(.RewriteRefused { .. })
+}
+
+@derive(shape.Codec)
+@shape.Codec(name: "app.users")
+priv struct UsersV1 {
+    pub users: Vec<PrefsV1>
+}
+
+@derive(shape.Codec)
+@shape.Codec(name: "app.users")
+priv struct UsersV2 {
+    pub users: Vec<PrefsV2>
+}
+
+test "record retains absent defaults inside an unchanged list" {
+    let source = UsersV1 { users: [PrefsV1 { user: "Ada" }] }
+    let bytes = shape.encode(source)?
+    let rec = shape.decode_record<UsersV2>(bytes)?
+    assert rec.value.users[0].roles == ["guest"]
+    assert shape.encode_record(rec)? == bytes
+}
+
+test "record charges list items before matching retained fields" {
+    let source = UnkeyedTeamV2 {
+        members: [UnkeyedMemberV2 { name: "Ada", secret_note: "private" }],
+    }
+    let bytes = shape.encode(source)?
+    let rec = shape.decode_record<UnkeyedTeamV1>(bytes)?
+    assert rec.preserved.lists.lookup("#1") is .Some(list) && list.has_any_unknowns()
+    let exact = shape.WireLimits { max_items: 4, max_output_bytes: bytes.len() }
+    assert shape.encode_record_with(rec, exact)? == bytes
+    rec.value.members = [UnkeyedMemberV1 { name: "Grace" }]
+    // The members field alone consumes one item. Refuse the list before
+    // allocating per-item metadata or comparing any member to its source.
+    let tight = shape.WireLimits { max_items: 1 }
+    let result = try shape.encode_record_with(rec, tight)
+    assert result is .Err(.LimitExceeded { path: "members", .. })
+    assert (try shape.encode_record_with(rec, exact)) is .Err(.RewriteRefused { .. })
+}

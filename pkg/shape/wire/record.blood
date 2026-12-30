@@ -1,0 +1,236 @@
+namespace shape
+
+// --- Unknown-field-preserving Record<T> (Stage C5) ---
+
+/// Raw bytes of a single unknown field retained verbatim during `Record<T>` decode.
+@derive(Eq, Show)
+pub struct UnknownField {
+    pub tag: WireTag
+    pub wire_type: u8
+    pub raw_value: Vec<u8>
+}
+
+/// Preserved wire metadata for one struct (or nested struct) node.
+@derive(Eq, Show)
+pub struct PreservedStruct {
+    /// True when this node came from `decode_record` (so `present_keys` is authoritative).
+    pub has_presence_info: bool = false
+    /// Storage keys of known fields that were explicitly present on the wire.
+    pub present_keys: Vec<str> = []
+    /// Known-value hashes of absent defaulted fields at decode time (to keep untouched defaults absent).
+    pub absent_hashes: Map<str, u64> = Map.new()
+    /// Unknown fields captured at this struct level in original wire order.
+    pub unknown_fields: Vec<UnknownField> = []
+    /// Nested preserved struct metadata keyed by field storage key.
+    pub nested: Map<str, PreservedStruct> = Map.new()
+    /// Nested preserved list metadata keyed by field storage key.
+    pub lists: Map<str, PreservedList> = Map.new()
+}
+
+/// Preserved wire metadata for a list of elements (`Vec<Elem>`).
+@derive(Eq, Show)
+pub struct PreservedList {
+    pub original_len: u64 = 0
+    pub has_stable_keys: bool = false
+    pub element_keys: Vec<str> = []
+    pub elements: Vec<PreservedStruct> = []
+    pub original_known_hashes: Vec<u64> = []
+}
+
+/// Unknown-field-preserving wrapper around a decoded value `T`.
+/// Retains envelope identity, format/schema versions, required features,
+/// original field presence, and unknown field bytes at every nesting level.
+@derive(Eq, Show)
+pub struct Record<T> {
+    pub value: T
+    pub format_version: u16
+    pub schema_name: str
+    pub schema_version: u32
+    pub required_features: u64
+    pub preserved: PreservedStruct
+}
+
+pub fn PreservedStruct.empty() -> PreservedStruct {
+    PreservedStruct {}
+}
+
+pub fn PreservedStruct.was_present(p: PreservedStruct, key: str) -> bool {
+    p.present_keys.contains(key)
+}
+
+pub fn PreservedStruct.mark_present(mut p: PreservedStruct, key: str) {
+    if !p.present_keys.contains(key) {
+        p.present_keys.push(key.clone())
+    }
+}
+
+pub fn PreservedStruct.has_any_unknowns(p: PreservedStruct) -> bool {
+    has_retained_fields(p, false)
+}
+
+priv fn has_retained_fields(p: PreservedStruct, include_absent: bool) -> bool {
+    if !p.unknown_fields.is_empty() || (include_absent && p.absent_hashes.len() > 0) {
+        return true
+    }
+    let nested_vals = p.nested.values_view()
+    for child in nested_vals {
+        if has_retained_fields(child, include_absent) {
+            return true
+        }
+    }
+    let list_vals = p.lists.values_view()
+    for list in list_vals {
+        if has_retained_elements(list, include_absent) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn PreservedList.empty() -> PreservedList {
+    PreservedList {}
+}
+
+pub fn PreservedList.has_any_unknowns(l: PreservedList) -> bool {
+    has_retained_elements(l, false)
+}
+
+priv fn has_retained_elements(l: PreservedList, include_absent: bool) -> bool {
+    for elem in l.elements {
+        if has_retained_fields(elem, include_absent) {
+            return true
+        }
+    }
+    false
+}
+
+/// Deterministic 64-bit FNV-1a hash of encoded known bytes, used to detect
+/// ambiguous index-only list reorders when elements lack stable identity keys.
+@overflow(wrap)
+pub fn fnv1a_64(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for b in bytes {
+        h ^= b.to_u64()
+        h *= 1099511628211
+    }
+    h
+}
+
+/// Write all unknown fields retained on `p` verbatim in their original wire order.
+pub fn write_unknown_fields(p: PreservedStruct, mut w: WireWriter) fails { WireError } {
+    for uf in p.unknown_fields {
+        w.write_tag(uf.tag)?
+        w.write_framed(uf.wire_type, uf.raw_value.view_of())?
+    }
+}
+
+/// Capture an unknown field from `r` while charging `max_unknown_bytes` BEFORE allocation.
+pub fn capture_unknown_field(
+    tag: WireTag,
+    wire_type: u8,
+    value_len: u64,
+    mut r: WireReader,
+) -> UnknownField fails { WireError } {
+    if r.options.deny_unknown_fields || r.strict_frames.contains(r.depth) {
+        fail WireError.incompatible_schema(r.path(), .Some(r.pos), "unknown field rejected by deny_unknown_fields")
+    }
+    if value_len > r.remaining() {
+        fail WireError.malformed(r.path(), .Some(r.pos), "unknown field length exceeds remaining input")
+    }
+    r.charge_unknown_bytes(value_len)?
+    let raw_value = r.read_bytes_slice(value_len)?
+    UnknownField { tag: tag.clone(), wire_type, raw_value }
+}
+
+/// Skip an unknown field without allocating, verifying bounds.
+pub fn skip_unknown_field(value_len: u64, mut r: WireReader) fails { WireError } {
+    if r.options.deny_unknown_fields || r.strict_frames.contains(r.depth) {
+        fail WireError.incompatible_schema(r.path(), .Some(r.pos), "unknown field rejected by deny_unknown_fields")
+    }
+    // Codecs using the plain decoder as a fallback (e.g. enum payloads or
+    // map values) have nowhere to retain this field for a later rewrite.
+    if r.preserving {
+        fail WireError.rewrite_refused(r.path(), .Some(r.pos), "cannot preserve unknown fields in this container")
+    }
+    r.skip_bytes(value_len)?
+}
+
+/// Resolve the per-element `PreservedStruct` list when re-encoding a `Vec<T>` inside a `Record`.
+/// - With stable keys (`has_stable_keys == true`): matches each current element to its original
+///   preserved metadata by key. Newly inserted or replacement elements get `PreservedStruct.empty()`,
+///   and deleted elements' unknown fields are dropped (never reattached). Duplicate keys are refused.
+/// - Without stable keys (`has_stable_keys == false`): if any element had unknowns or absent defaults,
+///   refuses any change with `WireError.RewriteRefused`.
+pub fn match_preserved_list_elements<T: WireCodec>(
+    items: Vec<T>,
+    pl: PreservedList,
+    path: str,
+    options: WireOptions,
+) -> Vec<PreservedStruct> fails { WireError } {
+    if !has_retained_elements(pl, true) {
+        return Vec.filled(items.len(), PreservedStruct.empty())
+    }
+    if pl.has_stable_keys {
+        return match_by_stable_key(items, pl, path)?
+    }
+    match_by_index_checked(items, pl, path, options)?
+}
+
+priv fn match_by_stable_key<T: WireCodec>(
+    items: Vec<T>,
+    pl: PreservedList,
+    path: str,
+) -> Vec<PreservedStruct> fails { WireError } {
+    let orig_by_key: Map<str, u64> = Map.new()
+    for i in 0..pl.element_keys.len() {
+        let key = pl.element_keys[i]
+        if key.is_empty() || orig_by_key.contains(key) {
+            fail WireError.rewrite_refused(path, .None, "duplicate or empty source list element key")
+        }
+        orig_by_key.insert(key.clone(), i)
+    }
+    let seen_new: Set<str> = Set.new()
+    let out: Vec<PreservedStruct> = []
+    for item in items {
+        let .Some(key) = WireCodec.wire_element_key(item) else {
+            fail WireError.rewrite_refused(path, .None, "list element missing required stable key")
+        }
+        if key.is_empty() || !seen_new.insert(key.clone()) {
+            fail WireError.rewrite_refused(path, .None, "duplicate or empty stable list element key")
+        }
+        match orig_by_key.lookup(key) {
+            .Some(idx) => out.push(pl.elements[idx].clone()),
+            .None => out.push(PreservedStruct.empty()),
+        }
+    }
+    out
+}
+
+priv fn match_by_index_checked<T: WireCodec>(
+    items: Vec<T>,
+    pl: PreservedList,
+    path: str,
+    options: WireOptions,
+) -> Vec<PreservedStruct> fails { WireError } {
+    if items.len() != pl.original_len {
+        fail WireError.rewrite_refused(
+            path,
+            .None,
+            "cannot resize a list with retained fields without a stable element key",
+        )
+    }
+    // A single changed item may be a replacement. Identity cannot be
+    // inferred from a matching position, even in a one-element list.
+    for i in 0..items.len() {
+        let w = WireWriter.new(options)?
+        WireCodec.wire_encode_value(items[i], mut w)?
+        if fnv1a_64(w.buf.view_of()) != pl.original_known_hashes[i] {
+            fail WireError.rewrite_refused(
+                path,
+                .None,
+                "cannot modify list elements with retained fields without a stable element key",
+            )
+        }
+    }
+    pl.elements.clone()
+}

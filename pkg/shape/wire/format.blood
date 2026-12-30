@@ -1,0 +1,600 @@
+namespace shape
+
+// --- Shape Wire v1 Tagged Binary Format Specification (Stage C2) ---
+//
+// Byte order: Little-endian for all fixed-width values (`u16`, `f32`, `f64`).
+// Variable-length unsigned integers (`uvarint`): unsigned LEB128, 1..10 bytes (10th byte <= 0x01).
+// Signed integers (`svarint`): ZigZag-encoded `(v << 1) ^ (v >> 63)` written as `uvarint`.
+//
+// 1. Message Envelope Header:
+//    - magic:             4 bytes  [0x53, 0x48, 0x57, 0x31] ("SHW1")
+//    - format_version:    u16 LE   (0x01, 0x00 for v1)
+//    - schema_name:       uvarint byte_len + UTF-8 bytes (0x00 if unnamed)
+//    - schema_version:    uvarint (u32; 0 if unversioned)
+//    - required_features: uvarint (u64 bitmask; unknown bits fail with UnknownRequiredFeature)
+//    - root_value:        framed value: wire_type (1B) | value_len (uvarint) | value_bytes
+//
+// 2. Wire Type Bytes:
+//    - 0x00 = Null     (value_len = 0; explicit Option.None)
+//    - 0x01 = Bool     (value_len = 1; 0x00 = false, 0x01 = true)
+//    - 0x02 = Varint   (uvarint; u8, u16, u32, u64)
+//    - 0x03 = SVarint  (ZigZag uvarint; i8, i16, i32, i64)
+//    - 0x04 = Fixed32  (value_len = 4; IEEE 754 f32 LE)
+//    - 0x05 = Fixed64  (value_len = 8; IEEE 754 f64 LE)
+//    - 0x06 = Str      (UTF-8 validated bytes)
+//    - 0x07 = Bytes    (raw binary bytes for Vec<u8>)
+//    - 0x08 = List     (count: uvarint | count framed values)
+//    - 0x09 = Map      (count: uvarint | count entries sorted by UTF-8 key bytes:
+//                       key_len: uvarint | key_utf8 | framed value)
+//    - 0x0A = Struct   (field_count: uvarint | field_count framed fields)
+//    - 0x0B = Enum     (discriminant: uvarint | variant_name_len: uvarint | variant_name_utf8 |
+//                       field_count: uvarint | field_count framed fields)
+//
+// 3. Struct Field Framing:
+//    - tag_kind:   1 byte (0x01 = numeric ID, 0x02 = canonical UTF-8 wire name)
+//    - tag:        if 0x01 -> id: uvarint (u32); if 0x02 -> name_len: uvarint | name_utf8
+//    - wire_type:  1 byte
+//    - value_len:  uvarint
+//    - value_bytes: exact value_len bytes
+
+pub const WIRE_FORMAT_VERSION: u16 = 1
+
+pub const WT_NULL: u8 = 0
+pub const WT_BOOL: u8 = 1
+pub const WT_VARINT: u8 = 2
+pub const WT_SVARINT: u8 = 3
+pub const WT_FIXED32: u8 = 4
+pub const WT_FIXED64: u8 = 5
+pub const WT_STR: u8 = 6
+pub const WT_BYTES: u8 = 7
+pub const WT_LIST: u8 = 8
+pub const WT_MAP: u8 = 9
+pub const WT_STRUCT: u8 = 10
+pub const WT_ENUM: u8 = 11
+
+pub const TAG_ID: u8 = 1
+pub const TAG_NAME: u8 = 2
+
+/// Decoded message envelope header.
+@derive(Eq, Show)
+pub struct WireHeader {
+    pub format_version: u16
+    pub schema_name: str
+    pub schema_version: u32
+    pub required_features: u64
+}
+
+/// Bounded binary writer enforcing `WireLimits` cumulatively before allocation.
+pub struct WireWriter {
+    pub buf: std.bytes.Bytes
+    pub options: WireOptions
+    pub depth: u64 = 0
+    pub items: u64 = 0
+    pub path_segments: Vec<str> = []
+}
+
+/// Bounded binary reader enforcing `WireLimits` cumulatively before allocation.
+pub struct WireReader {
+    pub data: Vec<u8>
+    pub pos: u64 = 0
+    pub end: u64
+    pub options: WireOptions
+    pub depth: u64 = 0
+    pub items: u64 = 0
+    pub unknown_bytes: u64 = 0
+    pub preserving: bool = false
+    pub strict_frames: Vec<u64> = []
+    pub path_segments: Vec<str> = []
+}
+
+// --- Path helpers ---
+
+priv fn format_path(segments: Vec<str>, max_bytes: u64) -> str {
+    if segments.is_empty() {
+        return ""
+    }
+    let out = ""
+    for i in 0..segments.len() {
+        let seg = segments[i]
+        let sep = if i == 0 || seg.starts_with("[") { "" } else { "." }
+        if out.len() + sep.len() + seg.len() > max_bytes {
+            let rem = if max_bytes > out.len() { max_bytes - out.len() } else { 0 }
+            if rem > 0 {
+                let piece = "$sep$seg"
+                let cut = piece.floor_char_boundary(rem)
+                out.push(piece[0..cut])
+            }
+            return out
+        }
+        out.push(sep)
+        out.push(seg)
+    }
+    out
+}
+
+// --- ZigZag helpers ---
+
+@overflow(wrap)
+pub fn zigzag_encode(v: i64) -> u64 {
+    ((v << 1) ^ (v >> 63)).to_u64()
+}
+
+@overflow(wrap)
+pub fn zigzag_decode(n: u64) -> i64 {
+    let half = (n >> 1).to_i64()
+    let sign = -((n & 1).to_i64())
+    half ^ sign
+}
+
+pub fn varint_len(v: u64) -> u64 {
+    let n = v
+    let count: u64 = 1
+    while n >= 0x80 {
+        n >>= 7
+        count += 1
+    }
+    count
+}
+
+// --- WireWriter ---
+
+pub fn WireWriter.new(options: WireOptions) -> WireWriter fails { WireError } {
+    options.limits.validate()?
+    WireWriter {
+        buf: std.bytes.Bytes.new(),
+        options: options.clone(),
+    }
+}
+
+pub fn WireWriter.path(w: WireWriter) -> str {
+    format_path(w.path_segments, w.options.limits.max_path_bytes)
+}
+
+pub fn WireWriter.push_path(mut w: WireWriter, seg: str) {
+    w.path_segments.push(seg.clone())
+}
+
+pub fn WireWriter.pop_path(mut w: WireWriter) {
+    if !w.path_segments.is_empty() {
+        w.path_segments = w.path_segments.slice(0, w.path_segments.len() - 1)
+    }
+}
+
+pub fn WireWriter.check_output_space(w: WireWriter, add: u64) fails { WireError } {
+    let max = w.options.limits.max_output_bytes
+    if add > max || w.buf.len() > max - add {
+        fail WireError.limit_exceeded(w.path(), .Some(w.buf.len()), "output size exceeds max_output_bytes")
+    }
+}
+
+pub fn WireWriter.enter(mut w: WireWriter) fails { WireError } {
+    if w.depth >= w.options.limits.max_depth {
+        fail WireError.limit_exceeded(w.path(), .Some(w.buf.len()), "nesting depth exceeds max_depth")
+    }
+    w.depth += 1
+}
+
+pub fn WireWriter.leave(mut w: WireWriter) {
+    if w.depth > 0 {
+        w.depth -= 1
+    }
+}
+
+pub fn WireWriter.count_items(mut w: WireWriter, add: u64) fails { WireError } {
+    let max = w.options.limits.max_items
+    if add > max || w.items > max - add {
+        fail WireError.limit_exceeded(w.path(), .Some(w.buf.len()), "item count exceeds max_items")
+    }
+    w.items += add
+}
+
+pub fn WireWriter.write_u8(mut w: WireWriter, v: u8) fails { WireError } {
+    w.check_output_space(1)?
+    w.buf.push_byte(v)
+}
+
+pub fn WireWriter.write_u16_le(mut w: WireWriter, v: u16) fails { WireError } {
+    w.check_output_space(2)?
+    w.buf.push_u16_le(v)
+}
+
+pub fn WireWriter.write_u32_le(mut w: WireWriter, v: u32) fails { WireError } {
+    w.check_output_space(4)?
+    w.buf.push_u32_le(v)
+}
+
+pub fn WireWriter.write_u64_le(mut w: WireWriter, v: u64) fails { WireError } {
+    w.check_output_space(8)?
+    w.buf.push_u64_le(v)
+}
+
+pub fn WireWriter.write_raw(mut w: WireWriter, xs: [u8]) fails { WireError } {
+    w.check_output_space(xs.len())?
+    w.buf.push_bytes(xs)
+}
+
+pub fn WireWriter.write_uvarint(mut w: WireWriter, v: u64) fails { WireError } {
+    let need = varint_len(v)
+    w.check_output_space(need)?
+    let n = v
+    while n >= 0x80 {
+        w.buf.push_byte(((n & 0x7F) | 0x80).to_u8())
+        n >>= 7
+    }
+    w.buf.push_byte(n.to_u8())
+}
+
+pub fn WireWriter.write_svarint(mut w: WireWriter, v: i64) fails { WireError } {
+    w.write_uvarint(zigzag_encode(v))?
+}
+
+pub fn WireWriter.write_len_str(mut w: WireWriter, s: str) fails { WireError } {
+    let raw = std.bytes.of_str(s)
+    w.write_uvarint(raw.len())?
+    w.write_raw(raw.view_of())?
+}
+
+pub fn WireWriter.write_header(mut w: WireWriter, hdr: WireHeader) fails { WireError } {
+    w.check_output_space(6)?
+    w.buf.push_byte(0x53) // 'S'
+    w.buf.push_byte(0x48) // 'H'
+    w.buf.push_byte(0x57) // 'W'
+    w.buf.push_byte(0x31) // '1'
+    w.buf.push_u16_le(hdr.format_version)
+    w.write_len_str(hdr.schema_name)?
+    w.write_uvarint(hdr.schema_version.to_u64())?
+    w.write_uvarint(hdr.required_features)?
+}
+
+pub fn WireWriter.write_tag(mut w: WireWriter, tag: WireTag) fails { WireError } {
+    match tag {
+        .Id(id) => {
+            w.write_u8(TAG_ID)?
+            w.write_uvarint(id.to_u64())?
+        }
+        .Name(name) => {
+            w.write_u8(TAG_NAME)?
+            w.write_len_str(name)?
+        }
+    }
+}
+
+/// Write a framed value (`wire_type | value_len | value_bytes`).
+pub fn WireWriter.write_framed(mut w: WireWriter, wire_type: u8, payload: [u8]) fails { WireError } {
+    w.write_u8(wire_type)?
+    w.write_uvarint(payload.len())?
+    w.write_raw(payload)?
+}
+
+/// Create a child scratch writer sharing the remaining cumulative output, depth, and item budgets.
+pub fn WireWriter.child(w: WireWriter) -> WireWriter {
+    let rem_out = if w.options.limits.max_output_bytes > w.buf.len() {
+        w.options.limits.max_output_bytes - w.buf.len()
+    } else {
+        0
+    }
+    let child_limits = WireLimits {
+        max_input_bytes: w.options.limits.max_input_bytes,
+        max_output_bytes: rem_out,
+        max_depth: w.options.limits.max_depth,
+        max_items: w.options.limits.max_items,
+        max_unknown_bytes: w.options.limits.max_unknown_bytes,
+        max_path_bytes: w.options.limits.max_path_bytes,
+    }
+    let child_options = WireOptions {
+        limits: child_limits,
+        numeric_only: w.options.numeric_only,
+        field_ids: w.options.field_ids.clone(),
+        required_features: w.options.required_features,
+        supported_features: w.options.supported_features,
+        deny_unknown_fields: w.options.deny_unknown_fields,
+    }
+    WireWriter {
+        buf: std.bytes.Bytes.new(),
+        options: child_options,
+        depth: w.depth,
+        items: w.items,
+        path_segments: w.path_segments.clone(),
+    }
+}
+
+/// Absorb cumulative item counts from a child writer and emit its bytes as a framed value.
+pub fn WireWriter.finish_child_framed(mut w: WireWriter, wire_type: u8, child: WireWriter) fails { WireError } {
+    w.items = child.items
+    w.write_framed(wire_type, child.buf.view_of())?
+}
+
+pub fn WireWriter.into_bytes(move w: WireWriter) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+// --- WireReader ---
+
+pub fn WireReader.new(bytes: [u8], options: WireOptions) -> WireReader fails { WireError } {
+    options.limits.validate()?
+    if bytes.len() > options.limits.max_input_bytes {
+        fail WireError.limit_exceeded("", .Some(0), "input size exceeds max_input_bytes")
+    }
+    let owned = bytes.to_vec()
+    let end = owned.len()
+    WireReader {
+        data: owned,
+        pos: 0,
+        end,
+        options: options.clone(),
+    }
+}
+
+pub fn WireReader.path(r: WireReader) -> str {
+    format_path(r.path_segments, r.options.limits.max_path_bytes)
+}
+
+pub fn WireReader.push_path(mut r: WireReader, seg: str) {
+    r.path_segments.push(seg.clone())
+}
+
+pub fn WireReader.pop_path(mut r: WireReader) {
+    if !r.path_segments.is_empty() {
+        r.path_segments = r.path_segments.slice(0, r.path_segments.len() - 1)
+    }
+}
+
+pub fn WireReader.remaining(r: WireReader) -> u64 {
+    if r.end > r.pos { r.end - r.pos } else { 0 }
+}
+
+pub fn WireReader.enter(mut r: WireReader) fails { WireError } {
+    if r.depth >= r.options.limits.max_depth {
+        fail WireError.limit_exceeded(r.path(), .Some(r.pos), "nesting depth exceeds max_depth")
+    }
+    r.depth += 1
+}
+
+pub fn WireReader.leave(mut r: WireReader) {
+    if r.depth > 0 {
+        r.depth -= 1
+    }
+}
+
+pub fn WireReader.count_items(mut r: WireReader, add: u64) fails { WireError } {
+    let max = r.options.limits.max_items
+    if add > max || r.items > max - add {
+        fail WireError.limit_exceeded(r.path(), .Some(r.pos), "item count exceeds max_items")
+    }
+    r.items += add
+}
+
+pub fn WireReader.charge_unknown_bytes(mut r: WireReader, add: u64) fails { WireError } {
+    let max = r.options.limits.max_unknown_bytes
+    if add > max || r.unknown_bytes > max - add {
+        fail WireError.limit_exceeded(r.path(), .Some(r.pos), "unknown field bytes exceed max_unknown_bytes")
+    }
+    r.unknown_bytes += add
+}
+
+pub fn WireReader.read_u8(mut r: WireReader) -> u8 fails { WireError } {
+    if r.remaining() < 1 {
+        fail WireError.malformed(r.path(), .Some(r.pos), "unexpected end of input")
+    }
+    let b = r.data[r.pos]
+    r.pos += 1
+    b
+}
+
+pub fn WireReader.read_u16_le(mut r: WireReader) -> u16 fails { WireError } {
+    if r.remaining() < 2 {
+        fail WireError.malformed(r.path(), .Some(r.pos), "unexpected end of input reading u16")
+    }
+    let lo = r.data[r.pos].to_u16()
+    let hi = r.data[r.pos + 1].to_u16()
+    r.pos += 2
+    lo | (hi << 8)
+}
+
+pub fn WireReader.read_u32_le(mut r: WireReader) -> u32 fails { WireError } {
+    if r.remaining() < 4 {
+        fail WireError.malformed(r.path(), .Some(r.pos), "unexpected end of input reading u32")
+    }
+    let b0 = r.data[r.pos].to_u32()
+    let b1 = r.data[r.pos + 1].to_u32()
+    let b2 = r.data[r.pos + 2].to_u32()
+    let b3 = r.data[r.pos + 3].to_u32()
+    r.pos += 4
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+pub fn WireReader.read_u64_le(mut r: WireReader) -> u64 fails { WireError } {
+    let lo = r.read_u32_le()?.to_u64()
+    let hi = r.read_u32_le()?.to_u64()
+    lo | (hi << 32)
+}
+
+pub fn WireReader.read_uvarint(mut r: WireReader) -> u64 fails { WireError } {
+    let start = r.pos
+    let result: u64 = 0
+    let shift: u64 = 0
+    for i in 0..10 {
+        let byte = r.read_u8()?
+        if i == 9 && byte > 1 {
+            fail WireError.malformed(r.path(), .Some(start), "varint overflow")
+        }
+        result |= (byte & 0x7F).to_u64() << shift
+        if (byte & 0x80) == 0 {
+            return result
+        }
+        shift += 7
+    }
+    fail WireError.malformed(r.path(), .Some(start), "varint exceeds 10 bytes")
+}
+
+pub fn WireReader.read_svarint(mut r: WireReader) -> i64 fails { WireError } {
+    let raw = r.read_uvarint()?
+    zigzag_decode(raw)
+}
+
+pub fn WireReader.read_bytes_slice(mut r: WireReader, len: u64) -> Vec<u8> fails { WireError } {
+    if len > r.remaining() {
+        fail WireError.malformed(r.path(), .Some(r.pos), "declared length exceeds remaining input")
+    }
+    let out = r.data.slice(r.pos, r.pos + len)
+    r.pos += len
+    out
+}
+
+pub fn WireReader.skip_bytes(mut r: WireReader, len: u64) fails { WireError } {
+    if len > r.remaining() {
+        fail WireError.malformed(r.path(), .Some(r.pos), "declared length exceeds remaining input")
+    }
+    r.pos += len
+}
+
+pub fn WireReader.read_utf8_str(mut r: WireReader, len: u64) -> str fails { WireError } {
+    let start = r.pos
+    if len > r.remaining() {
+        fail WireError.malformed(r.path(), .Some(start), "declared string length exceeds remaining input")
+    }
+    let raw = r.data.slice(r.pos, r.pos + len)
+    r.pos += len
+    std.text.from_utf8(raw) catch {
+        std.Malformed { at } => fail WireError.malformed(r.path(), .Some(start + at), "invalid UTF-8 string")
+    }
+}
+
+pub fn WireReader.read_len_str(mut r: WireReader) -> str fails { WireError } {
+    let len = r.read_uvarint()?
+    r.read_utf8_str(len)?
+}
+
+pub fn WireReader.read_header(mut r: WireReader) -> WireHeader fails { WireError } {
+    let start = r.pos
+    if r.remaining() < 6 {
+        fail WireError.malformed(r.path(), .Some(start), "truncated wire header")
+    }
+    let m0 = r.read_u8()?
+    let m1 = r.read_u8()?
+    let m2 = r.read_u8()?
+    let m3 = r.read_u8()?
+    if m0 != 0x53 || m1 != 0x48 || m2 != 0x57 || m3 != 0x31 {
+        fail WireError.malformed(r.path(), .Some(start), "invalid wire magic bytes")
+    }
+    let ver_pos = r.pos
+    let format_version = r.read_u16_le()?
+    if format_version != WIRE_FORMAT_VERSION {
+        fail WireError.unsupported_version(r.path(), .Some(ver_pos), "unsupported wire format version $format_version")
+    }
+    let schema_name = r.read_len_str()?
+    let sv_pos = r.pos
+    let sv_u64 = r.read_uvarint()?
+    if sv_u64 > std.u32.MAX.to_u64() {
+        fail WireError.malformed(r.path(), .Some(sv_pos), "schema version exceeds u32")
+    }
+    let feat_pos = r.pos
+    let required_features = r.read_uvarint()?
+    let unknown_mask = required_features & ~r.options.supported_features
+    if unknown_mask != 0 {
+        fail WireError.unknown_required_feature(
+            r.path(),
+            .Some(feat_pos),
+            "unsupported required feature bits: $unknown_mask",
+        )
+    }
+    WireHeader {
+        format_version,
+        schema_name,
+        schema_version: sv_u64.to_u32(),
+        required_features,
+    }
+}
+
+pub fn WireReader.read_tag(mut r: WireReader) -> WireTag fails { WireError } {
+    let kind_pos = r.pos
+    let kind = r.read_u8()?
+    if kind == TAG_ID {
+        let id_pos = r.pos
+        let id_u64 = r.read_uvarint()?
+        if id_u64 > std.u32.MAX.to_u64() {
+            fail WireError.malformed(r.path(), .Some(id_pos), "field tag ID exceeds u32")
+        }
+        return .Id(id_u64.to_u32())
+    }
+    if kind == TAG_NAME {
+        let name = r.read_len_str()?
+        if name.is_empty() {
+            fail WireError.malformed(r.path(), .Some(kind_pos), "empty field tag name")
+        }
+        return .Name(name)
+    }
+    fail WireError.malformed(r.path(), .Some(kind_pos), "invalid field tag kind $kind")
+}
+
+/// Read `(wire_type, payload_end)` for a framed value and verify bounds before returning.
+pub fn WireReader.read_frame_header(mut r: WireReader) -> (u8, u64) fails { WireError } {
+    let wt = r.read_u8()?
+    let len_pos = r.pos
+    let len = r.read_uvarint()?
+    if len > r.remaining() {
+        fail WireError.malformed(r.path(), .Some(len_pos), "framed value length exceeds remaining input")
+    }
+    (wt, r.pos + len)
+}
+
+/// Check that the reader has consumed its current frame completely.
+pub fn WireReader.expect_end(r: WireReader) fails { WireError } {
+    if r.pos != r.end {
+        fail WireError.trailing_bytes(r.path(), .Some(r.pos), "trailing bytes after value")
+    }
+}
+
+/// Check that a sub-frame was consumed completely.
+pub fn WireReader.expect_frame_end(r: WireReader, expected_end: u64) fails { WireError } {
+    if r.pos != expected_end {
+        fail WireError.trailing_bytes(r.path(), .Some(r.pos), "trailing bytes inside framed value")
+    }
+}
+
+// --- Field tag resolution & validation ---
+
+/// Resolve a struct field's wire tag given its declared `@shape.field(id: ...)` and `WireOptions`.
+pub fn resolve_field_tag(
+    wire_name: str,
+    declared_id: Option<u32>,
+    options: WireOptions,
+    path: str,
+) -> WireTag fails { WireError } {
+    let mapped = options.field_ids.lookup(wire_name)
+    match (declared_id, mapped) {
+        (.Some(d_id), .Some(m_id)) => {
+            if d_id != m_id {
+                fail WireError.incompatible_schema(
+                    path,
+                    .None,
+                    "conflicting tag for field '$wire_name': declared id $d_id vs mapped id $m_id",
+                )
+            }
+            .Id(d_id)
+        }
+        (.Some(d_id), .None) => .Id(d_id),
+        (.None, .Some(m_id)) => .Id(m_id),
+        (.None, .None) => {
+            if options.numeric_only {
+                fail WireError.missing_tag(
+                    path,
+                    .None,
+                    "numeric tag required for field '$wire_name'",
+                )
+            }
+            .Name(wire_name.clone())
+        }
+    }
+}
+
+/// Verify that a list of resolved field tags contains no duplicates.
+pub fn verify_unique_field_tags(tags: Vec<WireTag>, path: str) fails { WireError } {
+    let seen: Set<str> = Set.new()
+    for t in tags {
+        let key = t.storage_key()
+        if !seen.insert(move key) {
+            fail WireError.duplicate_tag(path, .None, "duplicate field tag in schema")
+        }
+    }
+}

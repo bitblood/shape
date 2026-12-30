@@ -1,0 +1,32 @@
+namespace shape_wire_tests
+
+test "compact peers can compare descriptors before accepting a payload" {
+    let source = shape.compact_descriptor<Scan>()
+    let reader = shape.compact_descriptor<Scan>()
+    reader.verify(source)?
+
+    // Keep the field list fixed while varying identity, then the reverse.
+    let other = source.clone()
+    other.schema_name = "lake.other"
+    assert (try reader.verify(other)) is .Err(.IncompatibleSchema { .. })
+    other.schema_name = source.schema_name.clone()
+    other.schema_version += 1
+    assert (try reader.verify(other)) is .Err(.IncompatibleSchema { .. })
+    other.schema_version = source.schema_version
+    other.fields.truncate(1)
+    assert (try reader.verify(other)) is .Err(.IncompatibleSchema { .. })
+
+    let swapped = shape.compact_descriptor<SwappedScan>()
+    assert (try reader.verify(swapped)) is .Err(.IncompatibleSchema { path: "partition", .. })
+}
+
+test "compact checking distinguishes byte widths and optional elements" {
+    // All three element types share WT_VARINT in tagged mode. The compact
+    // representations differ in width, framing, or the Option presence byte.
+    let bytes = shape.compact_descriptor<Vec<u8>>()
+    let words = shape.compact_descriptor<Vec<u32>>()
+    let optional = shape.compact_descriptor<Vec<Option<u32>>>()
+    assert (try words.verify(bytes)) is .Err(.IncompatibleSchema { .. })
+    assert (try words.verify(optional)) is .Err(.IncompatibleSchema { .. })
+    assert (try shape.compact_descriptor<u8>().verify(shape.compact_descriptor<u32>())) is .Err(.IncompatibleSchema { .. })
+}

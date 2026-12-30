@@ -1,0 +1,172 @@
+namespace shape
+
+// --- Wire errors, limits, tags, and options (Stage C4) ---
+
+/// Typed error returned by binary wire encoding, decoding, and record rewriting.
+/// Every variant carries a bounded `path` and optional byte offset `at`, and never embeds raw payloads.
+@derive(Eq, Show)
+pub enum WireError {
+    Malformed { path: str, at: Option<u64>, message: str },
+    UnsupportedVersion { path: str, at: Option<u64>, message: str },
+    LimitExceeded { path: str, at: Option<u64>, message: str },
+    IncompatibleSchema { path: str, at: Option<u64>, message: str },
+    UnknownRequiredFeature { path: str, at: Option<u64>, message: str },
+    MissingTag { path: str, at: Option<u64>, message: str },
+    DuplicateTag { path: str, at: Option<u64>, message: str },
+    TrailingBytes { path: str, at: Option<u64>, message: str },
+    RewriteRefused { path: str, at: Option<u64>, message: str },
+}
+
+/// Cumulative resource budgets enforced before allocation and during encode, decode, and retention.
+@derive(Copy, Eq, Show)
+pub struct WireLimits {
+    pub max_input_bytes: u64 = 8_388_608
+    pub max_output_bytes: u64 = 8_388_608
+    pub max_depth: u64 = 64
+    pub max_items: u64 = 65_536
+    pub max_unknown_bytes: u64 = 1_048_576
+    pub max_path_bytes: u64 = 512
+}
+
+/// Field tag identity on the wire: either a numeric field ID or a canonical wire name.
+@derive(Eq, Hash, Show)
+pub enum WireTag {
+    Id(u32),
+    Name(str),
+}
+
+/// Options controlling wire encoding and decoding behavior.
+@derive(Eq, Show)
+pub struct WireOptions {
+    pub limits: WireLimits = WireLimits.default()
+    /// Require numeric tags for all struct fields; refuse untagged fields with `MissingTag`.
+    pub numeric_only: bool = false
+    /// Format-provided mapping from canonical wire field name to numeric field ID.
+    pub field_ids: Map<str, u32> = Map.new()
+    /// Required features bitmask emitted in the message header.
+    pub required_features: u64 = 0
+    /// Bitmask of required features supported by the decoder.
+    pub supported_features: u64 = 0
+    /// Reject unknown fields on decode instead of skipping or retaining them.
+    pub deny_unknown_fields: bool = false
+}
+
+pub fn WireLimits.default() -> WireLimits {
+    WireLimits {}
+}
+
+pub fn WireLimits.validate(l: WireLimits) fails { WireError } {
+    if l.max_input_bytes == 0 {
+        fail WireError.limit_exceeded("", .None, "max_input_bytes must be greater than zero")
+    }
+    if l.max_output_bytes == 0 {
+        fail WireError.limit_exceeded("", .None, "max_output_bytes must be greater than zero")
+    }
+    if l.max_depth == 0 {
+        fail WireError.limit_exceeded("", .None, "max_depth must be greater than zero")
+    }
+    if l.max_items == 0 {
+        fail WireError.limit_exceeded("", .None, "max_items must be greater than zero")
+    }
+    if l.max_path_bytes == 0 {
+        fail WireError.limit_exceeded("", .None, "max_path_bytes must be greater than zero")
+    }
+}
+
+pub fn WireOptions.default() -> WireOptions {
+    WireOptions {}
+}
+
+pub fn WireTag.storage_key(tag: WireTag) -> str {
+    match tag {
+        .Id(id) => "#$id",
+        .Name(name) => "@$name",
+    }
+}
+
+priv fn bound_wire_path(path: str, max_bytes: u64) -> str {
+    let limit = if max_bytes == 0 { 512 } else { max_bytes }
+    if path.len() <= limit {
+        return path.clone()
+    }
+    let cut = path.floor_char_boundary(limit)
+    path[0..cut].clone()
+}
+
+pub fn WireError.malformed(path: str, at: Option<u64>, message: str) -> WireError {
+    .Malformed { path: bound_wire_path(path, 512), at, message: message.clone() }
+}
+
+pub fn WireError.unsupported_version(path: str, at: Option<u64>, message: str) -> WireError {
+    .UnsupportedVersion { path: bound_wire_path(path, 512), at, message: message.clone() }
+}
+
+pub fn WireError.limit_exceeded(path: str, at: Option<u64>, message: str) -> WireError {
+    .LimitExceeded { path: bound_wire_path(path, 512), at, message: message.clone() }
+}
+
+pub fn WireError.incompatible_schema(path: str, at: Option<u64>, message: str) -> WireError {
+    .IncompatibleSchema { path: bound_wire_path(path, 512), at, message: message.clone() }
+}
+
+pub fn WireError.unknown_required_feature(path: str, at: Option<u64>, message: str) -> WireError {
+    .UnknownRequiredFeature { path: bound_wire_path(path, 512), at, message: message.clone() }
+}
+
+pub fn WireError.missing_tag(path: str, at: Option<u64>, message: str) -> WireError {
+    .MissingTag { path: bound_wire_path(path, 512), at, message: message.clone() }
+}
+
+pub fn WireError.duplicate_tag(path: str, at: Option<u64>, message: str) -> WireError {
+    .DuplicateTag { path: bound_wire_path(path, 512), at, message: message.clone() }
+}
+
+pub fn WireError.trailing_bytes(path: str, at: Option<u64>, message: str) -> WireError {
+    .TrailingBytes { path: bound_wire_path(path, 512), at, message: message.clone() }
+}
+
+pub fn WireError.rewrite_refused(path: str, at: Option<u64>, message: str) -> WireError {
+    .RewriteRefused { path: bound_wire_path(path, 512), at, message: message.clone() }
+}
+
+pub fn WireError.path(e: WireError) -> str {
+    match e {
+        .Malformed { path, .. } => path.clone(),
+        .UnsupportedVersion { path, .. } => path.clone(),
+        .LimitExceeded { path, .. } => path.clone(),
+        .IncompatibleSchema { path, .. } => path.clone(),
+        .UnknownRequiredFeature { path, .. } => path.clone(),
+        .MissingTag { path, .. } => path.clone(),
+        .DuplicateTag { path, .. } => path.clone(),
+        .TrailingBytes { path, .. } => path.clone(),
+        .RewriteRefused { path, .. } => path.clone(),
+    }
+}
+
+pub fn WireError.at(e: WireError) -> Option<u64> {
+    match e {
+        .Malformed { at, .. } => at,
+        .UnsupportedVersion { at, .. } => at,
+        .LimitExceeded { at, .. } => at,
+        .IncompatibleSchema { at, .. } => at,
+        .UnknownRequiredFeature { at, .. } => at,
+        .MissingTag { at, .. } => at,
+        .DuplicateTag { at, .. } => at,
+        .TrailingBytes { at, .. } => at,
+        .RewriteRefused { at, .. } => at,
+    }
+}
+
+pub fn WireError.message(e: WireError) -> str {
+    match e {
+        .Malformed { message, .. } => message.clone(),
+        .UnsupportedVersion { message, .. } => message.clone(),
+        .LimitExceeded { message, .. } => message.clone(),
+        .IncompatibleSchema { message, .. } => message.clone(),
+        .UnknownRequiredFeature { message, .. } => message.clone(),
+        .MissingTag { message, .. } => message.clone(),
+        .DuplicateTag { message, .. } => message.clone(),
+        .TrailingBytes { message, .. } => message.clone(),
+        .RewriteRefused { message, .. } => message.clone(),
+    }
+}

@@ -1,0 +1,135 @@
+namespace shape
+
+// --- Compact positional codec & descriptor verification (Stage C1) ---
+
+/// Positional field descriptor used to verify compact layout compatibility before decoding.
+@derive(Eq, Show)
+pub struct CompactFieldDesc {
+    pub name: str
+    pub id: Option<u32>
+    pub wire_type: u8
+    /// Positional layout of the field value, including any container wrappers.
+    pub layout: Vec<CompactDescriptor> = []
+}
+
+/// Exact positional schema descriptor for compact binary encoding/decoding.
+@derive(Eq, Show)
+pub struct CompactDescriptor {
+    pub kind: str = "struct"
+    pub schema_name: str
+    pub schema_version: u32
+    pub fields: Vec<CompactFieldDesc>
+}
+
+pub fn CompactDescriptor.verify(actual: CompactDescriptor, expected: CompactDescriptor) fails { WireError } {
+    verify_compact(actual, expected, WireLimits.default().max_path_bytes)?
+}
+
+priv fn verify_compact(actual: CompactDescriptor, expected: CompactDescriptor, path_limit: u64) fails { WireError } {
+    if actual.kind != expected.kind {
+        fail WireError.incompatible_schema("", .None, "compact type mismatch")
+    }
+    if actual.schema_name != expected.schema_name {
+        fail WireError.incompatible_schema(
+            "",
+            .None,
+            "compact schema name mismatch",
+        )
+    }
+    if actual.schema_version != expected.schema_version {
+        fail WireError.incompatible_schema(
+            "",
+            .None,
+            "compact schema version mismatch: expected ${expected.schema_version}, got ${actual.schema_version}",
+        )
+    }
+    if actual.fields.len() != expected.fields.len() {
+        fail WireError.incompatible_schema(
+            "",
+            .None,
+            "compact field count mismatch: expected ${expected.fields.len()}, got ${actual.fields.len()}",
+        )
+    }
+    for i in 0..expected.fields.len() {
+        let a = actual.fields[i]
+        let e = expected.fields[i]
+        if a != e {
+            fail WireError.incompatible_schema(
+                bound_wire_path(a.name, path_limit),
+                .None,
+                "compact field $i name, ID, or layout mismatch",
+            )
+        }
+    }
+}
+
+priv fn compact_scalar(kind: str) -> CompactDescriptor {
+    CompactDescriptor { kind: kind.clone(), schema_name: "", schema_version: 0, fields: [] }
+}
+
+priv fn compact_container<T: WireCodec>(kind: str, parents: Vec<str>) -> CompactDescriptor {
+    CompactDescriptor {
+        kind: kind.clone(),
+        schema_name: "",
+        schema_version: 0,
+        fields: [CompactFieldDesc {
+            name: "value",
+            id: .None,
+            wire_type: WireCodec.wire_type_code<T>(),
+            layout: [WireCodec.wire_nested_descriptor<T>(parents)],
+        }],
+    }
+}
+
+/// Return the exact positional `CompactDescriptor` for `T`.
+pub fn compact_descriptor<T: WireCodec>() -> CompactDescriptor {
+    WireCodec.wire_compact_descriptor<T>()
+}
+
+/// Encode `value` in compact positional binary form under default limits.
+pub fn encode_compact<T: WireCodec>(value: T) -> Vec<u8> fails { WireError } {
+    encode_compact_with(value, WireLimits.default())?
+}
+
+/// Encode `value` in compact positional binary form under explicit limits.
+pub fn encode_compact_with<T: WireCodec>(value: T, limits: WireLimits) -> Vec<u8> fails { WireError } {
+    let opts = WireOptions { limits }
+    let w = WireWriter.new(opts)?
+    WireCodec.wire_encode_compact(value, mut w)?
+    w.into_bytes()
+}
+
+/// Decode `T` from compact positional bytes after verifying `T`'s descriptor matches `expected`.
+/// Accepts `Vec<u8>`, `std.bytes.Bytes`, fixed arrays `[u8; N]`, or `[u8]` slices directly via auto-borrow.
+/// Rejects swapped or altered layouts with `WireError.IncompatibleSchema` before reading bytes
+/// or constructing a value.
+pub fn decode_compact<T: WireCodec>(bytes: [u8], expected: CompactDescriptor) -> T fails { WireError } {
+    decode_compact_with<T>(bytes, expected, WireLimits.default())?
+}
+
+/// Decode `T` from compact positional bytes with descriptor verification and explicit limits.
+/// Accepts `Vec<u8>`, `std.bytes.Bytes`, fixed arrays `[u8; N]`, or `[u8]` slices directly via auto-borrow.
+pub fn decode_compact_with<T: WireCodec>(
+    bytes: [u8],
+    expected: CompactDescriptor,
+    limits: WireLimits,
+) -> T fails { WireError } {
+    let actual = WireCodec.wire_compact_descriptor<T>()
+    verify_compact(actual, expected, limits.max_path_bytes)?
+    let opts = WireOptions { limits }
+    let r = WireReader.new(bytes, opts)?
+    let value = WireCodec.wire_decode_compact<T>(mut r)?
+    r.expect_end()?
+    value
+}
+
+/// Decode `T` positionally WITHOUT descriptor verification.
+/// Accepts `Vec<u8>`, `std.bytes.Bytes`, fixed arrays `[u8; N]`, or `[u8]` slices directly via auto-borrow.
+/// Provided as the explicit C1 negative control demonstrating that unverified positional decoding
+/// silently swaps same-typed fields.
+pub fn decode_compact_unchecked<T: WireCodec>(bytes: [u8]) -> T fails { WireError } {
+    let r = WireReader.new(bytes, WireOptions.default())?
+    let value = WireCodec.wire_decode_compact<T>(mut r)?
+    r.expect_end()?
+    value
+}

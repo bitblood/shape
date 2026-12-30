@@ -1,0 +1,773 @@
+namespace shape
+
+// --- WireCodec trait, primitive & container impls, and top-level API (Stages C1-C6) ---
+
+/// Core binary wire codec trait. Derive with `@derive(shape.Codec)` or implement by hand.
+pub trait WireCodec {
+    fn wire_schema_name() -> str { "" }
+    fn wire_schema_version() -> u32 { 0 }
+    fn wire_type_code() -> u8;
+    fn wire_is_byte() -> bool { false }
+    fn wire_is_option() -> bool { false }
+    fn wire_element_key(_x: Self) -> Option<str> { .None }
+
+    fn wire_encode_value(x: Self, mut w: WireWriter) fails { WireError };
+    fn wire_decode_value(mut r: WireReader) -> Self fails { WireError };
+
+    fn wire_encode_preserving(x: Self, _p: PreservedStruct, mut w: WireWriter) fails { WireError } {
+        WireCodec.wire_encode_value(x, mut w)?
+    }
+    fn wire_decode_preserving(mut r: WireReader) -> (Self, PreservedStruct) fails { WireError } {
+        let v = WireCodec.wire_decode_value<Self>(mut r)?
+        (v, PreservedStruct.empty())
+    }
+
+    fn wire_encode_byte_slice(_xs: [Self], mut w: WireWriter) fails { WireError } {
+        fail WireError.malformed(w.path(), .Some(w.buf.len()), "type is not raw byte")
+    }
+    fn wire_decode_byte_vec(mut r: WireReader) -> Vec<Self> fails { WireError } {
+        fail WireError.malformed(r.path(), .Some(r.pos), "type is not raw byte")
+    }
+
+    fn wire_compact_descriptor() -> CompactDescriptor {
+        WireCodec.wire_nested_descriptor<Self>([])
+    }
+    fn wire_nested_descriptor(_parents: Vec<str>) -> CompactDescriptor {
+        CompactDescriptor {
+            kind: "wire-${WireCodec.wire_type_code<Self>()}",
+            schema_name: WireCodec.wire_schema_name<Self>(),
+            schema_version: WireCodec.wire_schema_version<Self>(),
+            fields: [],
+        }
+    }
+    fn wire_encode_compact(x: Self, mut w: WireWriter) fails { WireError } {
+        WireCodec.wire_encode_value(x, mut w)?
+    }
+    fn wire_decode_compact(mut r: WireReader) -> Self fails { WireError } {
+        WireCodec.wire_decode_value<Self>(mut r)?
+    }
+}
+
+// --- Top-level public API ---
+
+/// Encode `value` into deterministic Shape Wire v1 tagged binary bytes under default limits.
+pub fn encode<T: WireCodec>(value: T) -> Vec<u8> fails { WireError } {
+    encode_options(value, WireOptions.default())?
+}
+
+/// Encode `value` into deterministic Shape Wire v1 tagged binary bytes under explicit limits.
+pub fn encode_with<T: WireCodec>(value: T, limits: WireLimits) -> Vec<u8> fails { WireError } {
+    encode_options(value, WireOptions { limits })?
+}
+
+/// Encode `value` into deterministic Shape Wire v1 tagged binary bytes with full `WireOptions`.
+pub fn encode_options<T: WireCodec>(value: T, options: WireOptions) -> Vec<u8> fails { WireError } {
+    let w = WireWriter.new(options)?
+    let hdr = WireHeader {
+        format_version: WIRE_FORMAT_VERSION,
+        schema_name: WireCodec.wire_schema_name<T>(),
+        schema_version: WireCodec.wire_schema_version<T>(),
+        required_features: w.options.required_features,
+    }
+    w.write_header(hdr)?
+    WireCodec.wire_encode_value(value, mut w)?
+    w.into_bytes()
+}
+
+priv fn check_header_schema<T: WireCodec>(hdr: WireHeader, r: WireReader) fails { WireError } {
+    let expected = WireCodec.wire_schema_name<T>()
+    if !expected.is_empty() && !hdr.schema_name.is_empty() && hdr.schema_name != expected {
+        fail WireError.incompatible_schema(
+            r.path(),
+            .Some(0),
+            "schema name mismatch: expected '$expected'",
+        )
+    }
+}
+
+/// Decode one complete `T` from Shape Wire v1 tagged binary bytes under default limits.
+/// Accepts `Vec<u8>`, `std.bytes.Bytes`, fixed arrays `[u8; N]`, or `[u8]` slices directly via auto-borrow.
+pub fn decode<T: WireCodec>(bytes: [u8]) -> T fails { WireError } {
+    decode_options<T>(bytes, WireOptions.default())?
+}
+
+/// Decode one complete `T` from Shape Wire v1 tagged binary bytes under explicit limits.
+/// Accepts `Vec<u8>`, `std.bytes.Bytes`, fixed arrays `[u8; N]`, or `[u8]` slices directly via auto-borrow.
+pub fn decode_with<T: WireCodec>(bytes: [u8], limits: WireLimits) -> T fails { WireError } {
+    decode_options<T>(bytes, WireOptions { limits })?
+}
+
+/// Decode one complete `T` from Shape Wire v1 tagged binary bytes with full `WireOptions`.
+/// Accepts `Vec<u8>`, `std.bytes.Bytes`, fixed arrays `[u8; N]`, or `[u8]` slices directly via auto-borrow.
+pub fn decode_options<T: WireCodec>(bytes: [u8], options: WireOptions) -> T fails { WireError } {
+    let r = WireReader.new(bytes, options)?
+    let hdr = r.read_header()?
+    check_header_schema<T>(hdr, r)?
+    let value = WireCodec.wire_decode_value<T>(mut r)?
+    r.expect_end()?
+    value
+}
+
+/// Decode `T` wrapped in `Record<T>`, retaining header identity, presence, and unknown fields.
+/// Accepts `Vec<u8>`, `std.bytes.Bytes`, fixed arrays `[u8; N]`, or `[u8]` slices directly via auto-borrow.
+pub fn decode_record<T: WireCodec>(bytes: [u8]) -> Record<T> fails { WireError } {
+    decode_record_options<T>(bytes, WireOptions.default())?
+}
+
+/// Decode `Record<T>` under explicit `WireLimits`.
+/// Accepts `Vec<u8>`, `std.bytes.Bytes`, fixed arrays `[u8; N]`, or `[u8]` slices directly via auto-borrow.
+pub fn decode_record_with<T: WireCodec>(bytes: [u8], limits: WireLimits) -> Record<T> fails { WireError } {
+    decode_record_options<T>(bytes, WireOptions { limits })?
+}
+
+/// Decode `Record<T>` with full `WireOptions`.
+/// Accepts `Vec<u8>`, `std.bytes.Bytes`, fixed arrays `[u8; N]`, or `[u8]` slices directly via auto-borrow.
+pub fn decode_record_options<T: WireCodec>(bytes: [u8], options: WireOptions) -> Record<T> fails { WireError } {
+    let r = WireReader.new(bytes, options)?
+    let hdr = r.read_header()?
+    check_header_schema<T>(hdr, r)?
+    r.preserving = true
+    let (value, preserved) = WireCodec.wire_decode_preserving<T>(mut r)?
+    r.expect_end()?
+    Record {
+        value,
+        format_version: hdr.format_version,
+        schema_name: hdr.schema_name,
+        schema_version: hdr.schema_version,
+        required_features: hdr.required_features,
+        preserved,
+    }
+}
+
+/// Re-encode a `Record<T>`, preserving source versions, presence, and unknown fields.
+pub fn encode_record<T: WireCodec>(record: Record<T>) -> Vec<u8> fails { WireError } {
+    encode_record_options(record, WireOptions.default())?
+}
+
+/// Re-encode a `Record<T>` under explicit `WireLimits`.
+pub fn encode_record_with<T: WireCodec>(record: Record<T>, limits: WireLimits) -> Vec<u8> fails { WireError } {
+    encode_record_options(record, WireOptions { limits })?
+}
+
+/// Re-encode a `Record<T>` with full `WireOptions`.
+pub fn encode_record_options<T: WireCodec>(record: Record<T>, options: WireOptions) -> Vec<u8> fails { WireError } {
+    let w = WireWriter.new(options)?
+    let hdr = WireHeader {
+        format_version: record.format_version,
+        schema_name: record.schema_name.clone(),
+        schema_version: record.schema_version,
+        required_features: record.required_features,
+    }
+    w.write_header(hdr)?
+    WireCodec.wire_encode_preserving(record.value, record.preserved, mut w)?
+    w.into_bytes()
+}
+
+// --- Helper for checking frame wire type ---
+
+priv fn expect_wire_type(mut r: WireReader, expected: u8) -> u64 fails { WireError } {
+    let start = r.pos
+    let (wt, end_pos) = r.read_frame_header()?
+    if wt != expected {
+        fail WireError.malformed(r.path(), .Some(start), "expected wire type $expected, got $wt")
+    }
+    end_pos
+}
+
+priv fn decode_uvarint_bounded(mut r: WireReader, max_val: u64) -> u64 fails { WireError } {
+    let start = r.pos
+    let end_pos = expect_wire_type(mut r, WT_VARINT)?
+    let v = r.read_uvarint()?
+    r.expect_frame_end(end_pos)?
+    if v > max_val {
+        fail WireError.malformed(r.path(), .Some(start), "unsigned integer overflow")
+    }
+    v
+}
+
+priv fn decode_svarint_bounded(mut r: WireReader, min_val: i64, max_val: i64) -> i64 fails { WireError } {
+    let start = r.pos
+    let end_pos = expect_wire_type(mut r, WT_SVARINT)?
+    let v = r.read_svarint()?
+    r.expect_frame_end(end_pos)?
+    if v < min_val || v > max_val {
+        fail WireError.malformed(r.path(), .Some(start), "signed integer overflow")
+    }
+    v
+}
+
+// --- Primitive WireCodec impls ---
+
+impl WireCodec for bool {
+    fn wire_type_code() -> u8 { WT_BOOL }
+    fn wire_encode_value(x: bool, mut w: WireWriter) fails { WireError } {
+        w.write_u8(WT_BOOL)?
+        w.write_uvarint(1)?
+        w.write_u8(if x { 1 } else { 0 })?
+    }
+    fn wire_decode_value(mut r: WireReader) -> bool fails { WireError } {
+        let end_pos = expect_wire_type(mut r, WT_BOOL)?
+        let b_pos = r.pos
+        let b = r.read_u8()?
+        r.expect_frame_end(end_pos)?
+        if b == 0 { return false }
+        if b == 1 { return true }
+        fail WireError.malformed(r.path(), .Some(b_pos), "invalid bool byte $b")
+    }
+    fn wire_encode_compact(x: bool, mut w: WireWriter) fails { WireError } {
+        w.write_u8(if x { 1 } else { 0 })?
+    }
+    fn wire_decode_compact(mut r: WireReader) -> bool fails { WireError } {
+        let b_pos = r.pos
+        let b = r.read_u8()?
+        if b == 0 { return false }
+        if b == 1 { return true }
+        fail WireError.malformed(r.path(), .Some(b_pos), "invalid bool byte $b")
+    }
+}
+
+impl WireCodec for u8 {
+    fn wire_nested_descriptor(_parents: Vec<str>) -> CompactDescriptor { compact_scalar("u8") }
+    fn wire_type_code() -> u8 { WT_VARINT }
+    fn wire_is_byte() -> bool { true }
+    fn wire_encode_value(x: u8, mut w: WireWriter) fails { WireError } {
+        let v = x.to_u64()
+        w.write_u8(WT_VARINT)?
+        w.write_uvarint(varint_len(v))?
+        w.write_uvarint(v)?
+    }
+    fn wire_decode_value(mut r: WireReader) -> u8 fails { WireError } {
+        decode_uvarint_bounded(mut r, 255)?.to_u8()
+    }
+    fn wire_encode_byte_slice(xs: [u8], mut w: WireWriter) fails { WireError } {
+        w.write_framed(WT_BYTES, xs)?
+    }
+    fn wire_decode_byte_vec(mut r: WireReader) -> Vec<u8> fails { WireError } {
+        let end_pos = expect_wire_type(mut r, WT_BYTES)?
+        let len = end_pos - r.pos
+        r.read_bytes_slice(len)?
+    }
+    fn wire_encode_compact(x: u8, mut w: WireWriter) fails { WireError } {
+        w.write_u8(x)?
+    }
+    fn wire_decode_compact(mut r: WireReader) -> u8 fails { WireError } {
+        r.read_u8()?
+    }
+}
+
+impl WireCodec for u16 {
+    fn wire_nested_descriptor(_parents: Vec<str>) -> CompactDescriptor { compact_scalar("u16") }
+    fn wire_type_code() -> u8 { WT_VARINT }
+    fn wire_encode_value(x: u16, mut w: WireWriter) fails { WireError } {
+        let v = x.to_u64()
+        w.write_u8(WT_VARINT)?
+        w.write_uvarint(varint_len(v))?
+        w.write_uvarint(v)?
+    }
+    fn wire_decode_value(mut r: WireReader) -> u16 fails { WireError } {
+        decode_uvarint_bounded(mut r, 65_535)?.to_u16()
+    }
+    fn wire_encode_compact(x: u16, mut w: WireWriter) fails { WireError } {
+        w.write_uvarint(x.to_u64())?
+    }
+    fn wire_decode_compact(mut r: WireReader) -> u16 fails { WireError } {
+        let start = r.pos
+        let v = r.read_uvarint()?
+        if v > 65_535 { fail WireError.malformed(r.path(), .Some(start), "u16 overflow") }
+        v.to_u16()
+    }
+}
+
+impl WireCodec for u32 {
+    fn wire_nested_descriptor(_parents: Vec<str>) -> CompactDescriptor { compact_scalar("u32") }
+    fn wire_type_code() -> u8 { WT_VARINT }
+    fn wire_encode_value(x: u32, mut w: WireWriter) fails { WireError } {
+        let v = x.to_u64()
+        w.write_u8(WT_VARINT)?
+        w.write_uvarint(varint_len(v))?
+        w.write_uvarint(v)?
+    }
+    fn wire_decode_value(mut r: WireReader) -> u32 fails { WireError } {
+        decode_uvarint_bounded(mut r, std.u32.MAX.to_u64())?.to_u32()
+    }
+    fn wire_encode_compact(x: u32, mut w: WireWriter) fails { WireError } {
+        w.write_uvarint(x.to_u64())?
+    }
+    fn wire_decode_compact(mut r: WireReader) -> u32 fails { WireError } {
+        let start = r.pos
+        let v = r.read_uvarint()?
+        if v > std.u32.MAX.to_u64() { fail WireError.malformed(r.path(), .Some(start), "u32 overflow") }
+        v.to_u32()
+    }
+}
+
+impl WireCodec for u64 {
+    fn wire_nested_descriptor(_parents: Vec<str>) -> CompactDescriptor { compact_scalar("u64") }
+    fn wire_type_code() -> u8 { WT_VARINT }
+    fn wire_encode_value(x: u64, mut w: WireWriter) fails { WireError } {
+        w.write_u8(WT_VARINT)?
+        w.write_uvarint(varint_len(x))?
+        w.write_uvarint(x)?
+    }
+    fn wire_decode_value(mut r: WireReader) -> u64 fails { WireError } {
+        let end_pos = expect_wire_type(mut r, WT_VARINT)?
+        let v = r.read_uvarint()?
+        r.expect_frame_end(end_pos)?
+        v
+    }
+    fn wire_encode_compact(x: u64, mut w: WireWriter) fails { WireError } {
+        w.write_uvarint(x)?
+    }
+    fn wire_decode_compact(mut r: WireReader) -> u64 fails { WireError } {
+        r.read_uvarint()?
+    }
+}
+
+impl WireCodec for i8 {
+    fn wire_nested_descriptor(_parents: Vec<str>) -> CompactDescriptor { compact_scalar("i8") }
+    fn wire_type_code() -> u8 { WT_SVARINT }
+    fn wire_encode_value(x: i8, mut w: WireWriter) fails { WireError } {
+        let zz = zigzag_encode(x.to_i64())
+        w.write_u8(WT_SVARINT)?
+        w.write_uvarint(varint_len(zz))?
+        w.write_uvarint(zz)?
+    }
+    fn wire_decode_value(mut r: WireReader) -> i8 fails { WireError } {
+        decode_svarint_bounded(mut r, -128, 127)?.to_i8()
+    }
+    fn wire_encode_compact(x: i8, mut w: WireWriter) fails { WireError } {
+        w.write_svarint(x.to_i64())?
+    }
+    fn wire_decode_compact(mut r: WireReader) -> i8 fails { WireError } {
+        let start = r.pos
+        let v = r.read_svarint()?
+        if v < -128 || v > 127 { fail WireError.malformed(r.path(), .Some(start), "i8 overflow") }
+        v.to_i8()
+    }
+}
+
+impl WireCodec for i16 {
+    fn wire_nested_descriptor(_parents: Vec<str>) -> CompactDescriptor { compact_scalar("i16") }
+    fn wire_type_code() -> u8 { WT_SVARINT }
+    fn wire_encode_value(x: i16, mut w: WireWriter) fails { WireError } {
+        let zz = zigzag_encode(x.to_i64())
+        w.write_u8(WT_SVARINT)?
+        w.write_uvarint(varint_len(zz))?
+        w.write_uvarint(zz)?
+    }
+    fn wire_decode_value(mut r: WireReader) -> i16 fails { WireError } {
+        decode_svarint_bounded(mut r, -32_768, 32_767)?.to_i16()
+    }
+    fn wire_encode_compact(x: i16, mut w: WireWriter) fails { WireError } {
+        w.write_svarint(x.to_i64())?
+    }
+    fn wire_decode_compact(mut r: WireReader) -> i16 fails { WireError } {
+        let start = r.pos
+        let v = r.read_svarint()?
+        if v < -32_768 || v > 32_767 { fail WireError.malformed(r.path(), .Some(start), "i16 overflow") }
+        v.to_i16()
+    }
+}
+
+impl WireCodec for i32 {
+    fn wire_nested_descriptor(_parents: Vec<str>) -> CompactDescriptor { compact_scalar("i32") }
+    fn wire_type_code() -> u8 { WT_SVARINT }
+    fn wire_encode_value(x: i32, mut w: WireWriter) fails { WireError } {
+        let zz = zigzag_encode(x.to_i64())
+        w.write_u8(WT_SVARINT)?
+        w.write_uvarint(varint_len(zz))?
+        w.write_uvarint(zz)?
+    }
+    fn wire_decode_value(mut r: WireReader) -> i32 fails { WireError } {
+        decode_svarint_bounded(mut r, -2_147_483_648, 2_147_483_647)?.to_i32()
+    }
+    fn wire_encode_compact(x: i32, mut w: WireWriter) fails { WireError } {
+        w.write_svarint(x.to_i64())?
+    }
+    fn wire_decode_compact(mut r: WireReader) -> i32 fails { WireError } {
+        let start = r.pos
+        let v = r.read_svarint()?
+        if v < -2_147_483_648 || v > 2_147_483_647 {
+            fail WireError.malformed(r.path(), .Some(start), "i32 overflow")
+        }
+        v.to_i32()
+    }
+}
+
+impl WireCodec for i64 {
+    fn wire_nested_descriptor(_parents: Vec<str>) -> CompactDescriptor { compact_scalar("i64") }
+    fn wire_type_code() -> u8 { WT_SVARINT }
+    fn wire_encode_value(x: i64, mut w: WireWriter) fails { WireError } {
+        let zz = zigzag_encode(x)
+        w.write_u8(WT_SVARINT)?
+        w.write_uvarint(varint_len(zz))?
+        w.write_uvarint(zz)?
+    }
+    fn wire_decode_value(mut r: WireReader) -> i64 fails { WireError } {
+        let end_pos = expect_wire_type(mut r, WT_SVARINT)?
+        let v = r.read_svarint()?
+        r.expect_frame_end(end_pos)?
+        v
+    }
+    fn wire_encode_compact(x: i64, mut w: WireWriter) fails { WireError } {
+        w.write_svarint(x)?
+    }
+    fn wire_decode_compact(mut r: WireReader) -> i64 fails { WireError } {
+        r.read_svarint()?
+    }
+}
+
+impl WireCodec for f32 {
+    fn wire_type_code() -> u8 { WT_FIXED32 }
+    fn wire_encode_value(x: f32, mut w: WireWriter) fails { WireError } {
+        w.write_u8(WT_FIXED32)?
+        w.write_uvarint(4)?
+        w.write_u32_le(std.f32.to_bits(x))?
+    }
+    fn wire_decode_value(mut r: WireReader) -> f32 fails { WireError } {
+        let end_pos = expect_wire_type(mut r, WT_FIXED32)?
+        let bits = r.read_u32_le()?
+        r.expect_frame_end(end_pos)?
+        std.f32.from_bits(bits)
+    }
+    fn wire_encode_compact(x: f32, mut w: WireWriter) fails { WireError } {
+        w.write_u32_le(std.f32.to_bits(x))?
+    }
+    fn wire_decode_compact(mut r: WireReader) -> f32 fails { WireError } {
+        std.f32.from_bits(r.read_u32_le()?)
+    }
+}
+
+impl WireCodec for f64 {
+    fn wire_type_code() -> u8 { WT_FIXED64 }
+    fn wire_encode_value(x: f64, mut w: WireWriter) fails { WireError } {
+        w.write_u8(WT_FIXED64)?
+        w.write_uvarint(8)?
+        w.write_u64_le(std.f64.to_bits(x))?
+    }
+    fn wire_decode_value(mut r: WireReader) -> f64 fails { WireError } {
+        let end_pos = expect_wire_type(mut r, WT_FIXED64)?
+        let bits = r.read_u64_le()?
+        r.expect_frame_end(end_pos)?
+        std.f64.from_bits(bits)
+    }
+    fn wire_encode_compact(x: f64, mut w: WireWriter) fails { WireError } {
+        w.write_u64_le(std.f64.to_bits(x))?
+    }
+    fn wire_decode_compact(mut r: WireReader) -> f64 fails { WireError } {
+        std.f64.from_bits(r.read_u64_le()?)
+    }
+}
+
+impl WireCodec for str {
+    fn wire_type_code() -> u8 { WT_STR }
+    fn wire_encode_value(x: str, mut w: WireWriter) fails { WireError } {
+        let raw = std.bytes.of_str(x)
+        w.write_framed(WT_STR, raw.view_of())?
+    }
+    fn wire_decode_value(mut r: WireReader) -> str fails { WireError } {
+        let end_pos = expect_wire_type(mut r, WT_STR)?
+        let len = end_pos - r.pos
+        r.read_utf8_str(len)?
+    }
+    fn wire_encode_compact(x: str, mut w: WireWriter) fails { WireError } {
+        w.write_len_str(x)?
+    }
+    fn wire_decode_compact(mut r: WireReader) -> str fails { WireError } {
+        r.read_len_str()?
+    }
+}
+
+// --- Container WireCodec impls ---
+
+impl<T: WireCodec> WireCodec for Option<T> {
+    fn wire_nested_descriptor(parents: Vec<str>) -> CompactDescriptor {
+        compact_container<T>("option", parents)
+    }
+    fn wire_type_code() -> u8 { WireCodec.wire_type_code<T>() }
+    fn wire_is_option() -> bool { true }
+    fn wire_encode_value(x: Option<T>, mut w: WireWriter) fails { WireError } {
+        match x {
+            .None => {
+                w.write_u8(WT_NULL)?
+                w.write_uvarint(0)?
+            }
+            .Some(v) => WireCodec.wire_encode_value(v, mut w)?,
+        }
+    }
+    fn wire_decode_value(mut r: WireReader) -> Option<T> fails { WireError } {
+        if r.remaining() < 1 {
+            fail WireError.malformed(r.path(), .Some(r.pos), "unexpected end of input reading Option")
+        }
+        if r.data[r.pos] == WT_NULL {
+            let end_pos = expect_wire_type(mut r, WT_NULL)?
+            r.expect_frame_end(end_pos)?
+            return .None
+        }
+        .Some(WireCodec.wire_decode_value<T>(mut r)?)
+    }
+    fn wire_encode_preserving(x: Option<T>, p: PreservedStruct, mut w: WireWriter) fails { WireError } {
+        match x {
+            .None => {
+                w.write_u8(WT_NULL)?
+                w.write_uvarint(0)?
+            }
+            .Some(v) => WireCodec.wire_encode_preserving(v, p, mut w)?,
+        }
+    }
+    fn wire_decode_preserving(mut r: WireReader) -> (Option<T>, PreservedStruct) fails { WireError } {
+        if r.remaining() < 1 {
+            fail WireError.malformed(r.path(), .Some(r.pos), "unexpected end of input reading Option")
+        }
+        if r.data[r.pos] == WT_NULL {
+            let end_pos = expect_wire_type(mut r, WT_NULL)?
+            r.expect_frame_end(end_pos)?
+            return (.None, PreservedStruct.empty())
+        }
+        let (v, p) = WireCodec.wire_decode_preserving<T>(mut r)?
+        (.Some(v), p)
+    }
+    fn wire_encode_compact(x: Option<T>, mut w: WireWriter) fails { WireError } {
+        match x {
+            .None => w.write_u8(0)?,
+            .Some(v) => {
+                w.write_u8(1)?
+                WireCodec.wire_encode_compact(v, mut w)?
+            }
+        }
+    }
+    fn wire_decode_compact(mut r: WireReader) -> Option<T> fails { WireError } {
+        let pos = r.pos
+        let flag = r.read_u8()?
+        if flag == 0 { return .None }
+        if flag == 1 { return .Some(WireCodec.wire_decode_compact<T>(mut r)?) }
+        fail WireError.malformed(r.path(), .Some(pos), "invalid Option tag $flag")
+    }
+}
+
+priv fn begin_vec_decode(mut r: WireReader) -> (u64, u64) fails { WireError } {
+    r.enter()?
+    let end_pos = expect_wire_type(mut r, WT_LIST)?
+    let count = r.read_uvarint()?
+    r.count_items(count)?
+    if count > r.remaining() {
+        fail WireError.malformed(r.path(), .Some(r.pos), "list count exceeds remaining bytes")
+    }
+    (count, end_pos)
+}
+
+impl<T: WireCodec> WireCodec for Vec<T> {
+    fn wire_nested_descriptor(parents: Vec<str>) -> CompactDescriptor {
+        compact_container<T>("list", parents)
+    }
+    fn wire_type_code() -> u8 {
+        if WireCodec.wire_is_byte<T>() { WT_BYTES } else { WT_LIST }
+    }
+    fn wire_encode_value(x: Vec<T>, mut w: WireWriter) fails { WireError } {
+        if WireCodec.wire_is_byte<T>() {
+            WireCodec.wire_encode_byte_slice(x.view_of(), mut w)?
+            return
+        }
+        w.enter()?
+        w.count_items(x.len())?
+        let child = w.child()
+        child.write_uvarint(x.len())?
+        for i in 0..x.len() {
+            child.push_path("[$i]")
+            WireCodec.wire_encode_value(x[i], mut child)?
+            child.pop_path()
+        }
+        w.leave()
+        w.finish_child_framed(WT_LIST, child)?
+    }
+    fn wire_decode_value(mut r: WireReader) -> Vec<T> fails { WireError } {
+        if WireCodec.wire_is_byte<T>() {
+            return WireCodec.wire_decode_byte_vec<T>(mut r)?
+        }
+        let (count, end_pos) = begin_vec_decode(mut r)?
+        let out: Vec<T> = Vec.with_capacity(count)
+        for i in 0..count {
+            r.push_path("[$i]")
+            let item = WireCodec.wire_decode_value<T>(mut r)?
+            r.pop_path()
+            out.push(move item)
+        }
+        r.expect_frame_end(end_pos)?
+        r.leave()
+        out
+    }
+    fn wire_encode_compact(x: Vec<T>, mut w: WireWriter) fails { WireError } {
+        w.enter()?
+        w.count_items(x.len())?
+        w.write_uvarint(x.len())?
+        for item in x {
+            WireCodec.wire_encode_compact(item, mut w)?
+        }
+        w.leave()
+    }
+    fn wire_decode_compact(mut r: WireReader) -> Vec<T> fails { WireError } {
+        r.enter()?
+        let count = r.read_uvarint()?
+        r.count_items(count)?
+        if count > r.remaining() {
+            fail WireError.malformed(r.path(), .Some(r.pos), "compact list count exceeds remaining bytes")
+        }
+        let out: Vec<T> = Vec.with_capacity(count)
+        for _ in 0..count {
+            out.push(WireCodec.wire_decode_compact<T>(mut r)?)
+        }
+        r.leave()
+        out
+    }
+}
+
+/// Encode a `Vec<T>` while preserving per-element unknown fields via `PreservedList`.
+pub fn encode_vec_preserving<T: WireCodec>(
+    items: Vec<T>,
+    pl: PreservedList,
+    mut w: WireWriter,
+) fails { WireError } {
+    if WireCodec.wire_is_byte<T>() {
+        WireCodec.wire_encode_byte_slice(items.view_of(), mut w)?
+        return
+    }
+    w.enter()?
+    w.count_items(items.len())?
+    let child = w.child()
+    child.write_uvarint(items.len())?
+    let matched = match_preserved_list_elements(items, pl, w.path(), w.options)?
+    for i in 0..items.len() {
+        child.push_path("[$i]")
+        WireCodec.wire_encode_preserving(items[i], matched[i], mut child)?
+        child.pop_path()
+    }
+    w.leave()
+    w.finish_child_framed(WT_LIST, child)?
+}
+
+/// Decode a `Vec<T>` while capturing per-element `PreservedStruct` metadata into `PreservedList`.
+pub fn decode_vec_preserving<T: WireCodec>(mut r: WireReader) -> (Vec<T>, PreservedList) fails { WireError } {
+    if WireCodec.wire_is_byte<T>() {
+        let bytes = WireCodec.wire_decode_byte_vec<T>(mut r)?
+        return (bytes, PreservedList.empty())
+    }
+    let (count, end_pos) = begin_vec_decode(mut r)?
+    let out: Vec<T> = Vec.with_capacity(count)
+    let elements: Vec<PreservedStruct> = Vec.with_capacity(count)
+    let element_keys: Vec<str> = []
+    let hashes: Vec<u64> = []
+    let has_keys = count > 0
+    for i in 0..count {
+        r.push_path("[$i]")
+        let (item, pres) = WireCodec.wire_decode_preserving<T>(mut r)?
+        r.pop_path()
+        match WireCodec.wire_element_key(item) {
+            .Some(k) => element_keys.push(k),
+            .None => { has_keys = false }
+        }
+        let hw = WireWriter.new(r.options)?
+        WireCodec.wire_encode_value(item, mut hw)?
+        hashes.push(fnv1a_64(hw.buf.view_of()))
+        out.push(move item)
+        elements.push(move pres)
+    }
+    r.expect_frame_end(end_pos)?
+    r.leave()
+    let pl = PreservedList {
+        original_len: count,
+        has_stable_keys: has_keys,
+        element_keys: if has_keys { element_keys } else { [] },
+        elements,
+        original_known_hashes: hashes,
+    }
+    (out, pl)
+}
+
+priv fn decode_map_entries<V: WireCodec>(
+    mut r: WireReader,
+    count: u64,
+    compact: bool,
+) -> Map<str, V> fails { WireError } {
+    let out: Map<str, V> = Map.new()
+    for _ in 0..count {
+        let key_pos = r.pos
+        let key = r.read_len_str()?
+        if out.contains(key) {
+            fail WireError.duplicate_tag(r.path(), .Some(key_pos), "duplicate map key")
+        }
+        r.push_path(key)
+        let val = if compact {
+            WireCodec.wire_decode_compact<V>(mut r)?
+        } else {
+            WireCodec.wire_decode_value<V>(mut r)?
+        }
+        r.pop_path()
+        out.insert(move key, move val)
+    }
+    out
+}
+
+impl<V: WireCodec> WireCodec for Map<str, V> {
+    fn wire_nested_descriptor(parents: Vec<str>) -> CompactDescriptor {
+        compact_container<V>("map", parents)
+    }
+    fn wire_type_code() -> u8 { WT_MAP }
+    fn wire_encode_value(x: Map<str, V>, mut w: WireWriter) fails { WireError } {
+        w.enter()?
+        w.count_items(x.len())?
+        let keys: Vec<str> = [k.clone() for k in x.keys_view()]
+        keys.sort()
+        let child = w.child()
+        child.write_uvarint(keys.len())?
+        for k in keys {
+            child.write_len_str(k)?
+            child.push_path(k)
+            let .Some(v) = x.get_view(k) else {
+                fail WireError.malformed(child.path(), .None, "missing map key")
+            }
+            WireCodec.wire_encode_value<V>(v, mut child)?
+            child.pop_path()
+        }
+        w.leave()
+        w.finish_child_framed(WT_MAP, child)?
+    }
+    fn wire_decode_value(mut r: WireReader) -> Map<str, V> fails { WireError } {
+        r.enter()?
+        let end_pos = expect_wire_type(mut r, WT_MAP)?
+        let count = r.read_uvarint()?
+        r.count_items(count)?
+        if count > r.remaining() {
+            fail WireError.malformed(r.path(), .Some(r.pos), "map count exceeds remaining bytes")
+        }
+        let out = decode_map_entries<V>(mut r, count, false)?
+        r.expect_frame_end(end_pos)?
+        r.leave()
+        out
+    }
+    fn wire_encode_compact(x: Map<str, V>, mut w: WireWriter) fails { WireError } {
+        w.enter()?
+        w.count_items(x.len())?
+        let keys: Vec<str> = [k.clone() for k in x.keys_view()]
+        keys.sort()
+        w.write_uvarint(keys.len())?
+        for k in keys {
+            w.write_len_str(k)?
+            let .Some(v) = x.get_view(k) else {
+                fail WireError.malformed(w.path(), .None, "missing map key")
+            }
+            WireCodec.wire_encode_compact<V>(v, mut w)?
+        }
+        w.leave()
+    }
+    fn wire_decode_compact(mut r: WireReader) -> Map<str, V> fails { WireError } {
+        r.enter()?
+        let count = r.read_uvarint()?
+        r.count_items(count)?
+        if count > r.remaining() {
+            fail WireError.malformed(r.path(), .Some(r.pos), "compact map count exceeds remaining bytes")
+        }
+        let out = decode_map_entries<V>(mut r, count, true)?
+        r.leave()
+        out
+    }
+}

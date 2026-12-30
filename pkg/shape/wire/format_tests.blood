@@ -1,0 +1,21 @@
+namespace shape_wire_tests
+
+test "wire u16 write is little endian and refuses a partial final word" {
+    let opts = shape.WireOptions { limits: shape.WireLimits { max_output_bytes: 3 } }
+    let writer = shape.WireWriter.new(opts)?
+    writer.write_u16_le(0x1234)?
+    let result = try writer.write_u16_le(0x5678)
+    assert result is .Err(.LimitExceeded { .. })
+    assert result is .Err(err) && err.at() == .Some(2)
+    writer.write_u8(0x9a)?
+    let bytes = writer.into_bytes()
+    assert bytes == [0x34, 0x12, 0x9a]
+
+    let reader = shape.WireReader.new(bytes, opts)?
+    assert reader.read_u16_le()? == 0x1234
+    let short = try reader.read_u16_le()
+    assert short is .Err(.Malformed { .. })
+    assert short is .Err(err) && err.at() == .Some(2)
+    assert reader.read_u8()? == 0x9a
+    reader.expect_end()?
+}

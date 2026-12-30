@@ -1,0 +1,513 @@
+namespace shape_wire_tests
+
+// =========================================================================
+// C1: Scan round-trip, compact swapped-field negative control, field tags
+// =========================================================================
+
+@derive(shape.Codec, Copy, Eq, Show)
+@shape.Codec(name: "lake.scan", version: 1)
+pub struct Scan {
+    @shape.field(id: 1)
+    pub partition: u32
+
+    @shape.field(id: 2)
+    pub limit: u32
+}
+
+@derive(shape.Codec, Copy, Eq, Show)
+@shape.Codec(name: "lake.scan", version: 1)
+pub struct SwappedScan {
+    @shape.field(id: 2)
+    pub limit: u32
+
+    @shape.field(id: 1)
+    pub partition: u32
+}
+
+@derive(shape.Codec, Eq, Show)
+@shape.Codec(name: "app.named_note", version: 1, field_case: .CamelCase)
+pub struct NamedNote {
+    pub author_name: str
+    pub body_text: str
+}
+
+@derive(shape.Schema, shape.Codec, Eq, Show)
+@shape.Schema(name: "app.dual")
+pub struct DualModel {
+    @shape.field(id: 1)
+    @shape.str(min_len: 1)
+    pub label: str
+
+    @shape.field(id: 2)
+    pub count: u32
+}
+
+@derive(shape.Codec, Eq, Show)
+pub struct BareCodecModel {
+    @shape.field(id: 1)
+    pub label: str
+}
+
+test "C1: Scan round-trips via shape.encode and shape.decode" {
+    let req = Scan { partition: 7, limit: 1000 }
+    let bytes = shape.encode(req)?
+    let decoded = shape.decode<Scan>(bytes)?
+    assert decoded == req
+}
+
+test "C1: compact swapped-field negative control vs descriptor verification" {
+    let req = Scan { partition: 7, limit: 1000 }
+    let compact_bytes = shape.encode_compact(req)?
+    // Exact 3 positional bytes from plans/wire.md: 7 = 0x07, 1000 = 0xE8 0x07
+    assert compact_bytes == [0x07, 0xE8, 0x07]
+
+    // Negative control: unverified positional decode silently swaps partition and limit
+    let swapped = shape.decode_compact_unchecked<SwappedScan>(compact_bytes)?
+    assert swapped.limit == 7
+    assert swapped.partition == 1000
+
+    // Verified compact decode rejects the swapped layout before constructing a value
+    let expected = shape.compact_descriptor<Scan>()
+    let ok = shape.decode_compact<Scan>(compact_bytes, expected)?
+    assert ok == req
+
+    let rejected = try shape.decode_compact<SwappedScan>(compact_bytes, expected)
+    assert rejected is .Err(.IncompatibleSchema { .. })
+}
+
+test "C1: named model without IDs, format-provided mapping, conflicts, and missing numeric tag" {
+    let note = NamedNote { author_name: "Ada", body_text: "hello" }
+    let named_bytes = shape.encode(note)?
+    let decoded_named = shape.decode<NamedNote>(named_bytes)?
+    assert decoded_named == note
+
+    // Format-provided numeric mapping on untagged model
+    let mapping: Map<str, u32> = Map.new()
+    mapping.insert("authorName", 10)
+    mapping.insert("bodyText", 20)
+    let opts = shape.WireOptions { numeric_only: true, field_ids: mapping }
+    let mapped_bytes = shape.encode_options(note, opts)?
+    let decoded_mapped = shape.decode_options<NamedNote>(mapped_bytes, opts)?
+    assert decoded_mapped == note
+
+    // Missing required numeric tag when numeric_only is set without mapping
+    let missing_res = try shape.encode_options(note, shape.WireOptions { numeric_only: true })
+    assert missing_res is .Err(.MissingTag { .. })
+
+    // Duplicate mapping IDs rejected
+    let dup_map: Map<str, u32> = Map.new()
+    dup_map.insert("authorName", 10)
+    dup_map.insert("bodyText", 10)
+    let dup_res = try shape.encode_options(note, shape.WireOptions { numeric_only: true, field_ids: dup_map })
+    assert dup_res is .Err(.DuplicateTag { .. })
+
+    // Conflicting explicit tag vs format-provided mapping rejected
+    let scan = Scan { partition: 7, limit: 1000 }
+    let conflict_map: Map<str, u32> = Map.new()
+    conflict_map.insert("partition", 99)
+    let conflict_res = try shape.encode_options(scan, shape.WireOptions { field_ids: conflict_map })
+    assert conflict_res is .Err(.IncompatibleSchema { .. })
+
+    // Dual @derive(shape.Schema, shape.Codec) and standalone @derive(shape.Codec) work without @shape.Codec(...)
+    let dual = DualModel { label: "ok", count: 42 }
+    let dual_bytes = shape.encode(dual)?
+    assert shape.decode<DualModel>(dual_bytes)? == dual
+    assert shape.compact_descriptor<DualModel>().schema_name == "shape_wire_tests.DualModel"
+
+    let bare = BareCodecModel { label: "minimal" }
+    let bare_bytes = shape.encode(bare)?
+    assert shape.decode<BareCodecModel>(bare_bytes)? == bare
+    assert shape.compact_descriptor<BareCodecModel>().schema_name == "shape_wire_tests.BareCodecModel"
+}
+
+// =========================================================================
+// C2: Hand-assembled fixture, all wire types, enums, ID 5 rename/reorder
+// =========================================================================
+
+test "C2: hand-assembled byte-array fixture matches exact Shape Wire v1 layout" {
+    // Hand-assembled bytes for Scan { partition: 7, limit: 1000 }:
+    // Header:
+    //   Magic:             "SHW1" = [0x53, 0x48, 0x57, 0x31]
+    //   Format version:    1u16 LE = [0x01, 0x00]
+    //   Schema name:       len=9, "lake.scan" = [0x09, 0x6C, 0x61, 0x6B, 0x65, 0x2E, 0x73, 0x63, 0x61, 0x6E]
+    //   Schema version:    1 = [0x01]
+    //   Required features: 0 = [0x00]
+    // Root value (WT_STRUCT = 0x0A):
+    //   Struct body len:   12 bytes = [0x0C]
+    //   Field count:       2 = [0x02]
+    //   Field 0: TAG_ID(1), id=1, WT_VARINT(2), len=1, val=7       => [0x01, 0x01, 0x02, 0x01, 0x07] (5B)
+    //   Field 1: TAG_ID(1), id=2, WT_VARINT(2), len=2, val=1000    => [0x01, 0x02, 0x02, 0x02, 0xE8, 0x07] (6B)
+    //   Total struct body = 1 + 5 + 6 = 12 bytes
+    let fixture: Vec<u8> = [
+        0x53, 0x48, 0x57, 0x31,
+        0x01, 0x00,
+        0x09, 0x6C, 0x61, 0x6B, 0x65, 0x2E, 0x73, 0x63, 0x61, 0x6E,
+        0x01,
+        0x00,
+        0x0A, 0x0C,
+        0x02,
+        0x01, 0x01, 0x02, 0x01, 0x07,
+        0x01, 0x02, 0x02, 0x02, 0xE8, 0x07,
+    ]
+    let encoded = shape.encode(Scan { partition: 7, limit: 1000 })?
+    assert encoded == fixture
+    let decoded = shape.decode<Scan>(fixture)?
+    assert decoded == Scan { partition: 7, limit: 1000 }
+}
+
+@derive(shape.Codec, Eq, Show)
+@shape.Codec(name: "app.id5", version: 1)
+pub struct IdFiveOriginal {
+    @shape.field(id: 1)
+    pub first: str
+
+    @shape.field(id: 5)
+    pub original_name: u32
+}
+
+@derive(shape.Codec, Eq, Show)
+@shape.Codec(name: "app.id5", version: 1)
+pub struct IdFiveRenamedReordered {
+    @shape.field(id: 5)
+    pub renamed_field: u32
+
+    @shape.field(id: 1)
+    pub first: str
+}
+
+test "C2: numeric ID 5 survives field rename and declaration reorder" {
+    let orig = IdFiveOriginal { first: "alpha", original_name: 555 }
+    let bytes = shape.encode(orig)?
+    let decoded = shape.decode<IdFiveRenamedReordered>(bytes)?
+    assert decoded.renamed_field == 555
+    assert decoded.first == "alpha"
+}
+
+@derive(shape.Codec, Eq, Show)
+@shape.Codec(name: "app.inner", version: 1)
+pub struct InnerBox {
+    @shape.field(id: 1)
+    pub tag: str
+}
+
+@derive(shape.Codec, Eq, Show)
+@shape.Codec(name: "app.event", version: 1)
+pub enum WireEvent {
+    Ping,
+    Count(u32),
+    Named { id: u64, label: str },
+}
+
+@derive(shape.Codec, Eq, Show)
+@shape.Codec(name: "app.kitchen_sink", version: 1)
+pub struct KitchenSink {
+    @shape.field(id: 1) pub b: bool
+    @shape.field(id: 2) pub i_8: i8
+    @shape.field(id: 3) pub i_16: i16
+    @shape.field(id: 4) pub i_32: i32
+    @shape.field(id: 5) pub i_64: i64
+    @shape.field(id: 6) pub u_8: u8
+    @shape.field(id: 7) pub u_16: u16
+    @shape.field(id: 8) pub u_32: u32
+    @shape.field(id: 9) pub u_64: u64
+    @shape.field(id: 10) pub f_32: f32
+    @shape.field(id: 11) pub f_64: f64
+    @shape.field(id: 12) pub text: str
+    @shape.field(id: 13) pub blob: Vec<u8>
+    @shape.field(id: 14) pub opt_some: Option<str>
+    @shape.field(id: 15) pub opt_none: Option<str>
+    @shape.field(id: 16) pub nums: Vec<i32>
+    @shape.field(id: 17) pub scores: Map<str, u32>
+    @shape.field(id: 18) pub nested: InnerBox
+    @shape.field(id: 19) pub ev: WireEvent
+}
+
+test "C2: all supported scalar, binary, option, list, map, nested struct, and enum types round-trip" {
+    let scores: Map<str, u32> = Map.new()
+    scores.insert("beta", 2)
+    scores.insert("alpha", 1)
+    let val = KitchenSink {
+        b: true,
+        i_8: -128,
+        i_16: -32_768,
+        i_32: -100_000,
+        i_64: -9_000_000_000,
+        u_8: 255,
+        u_16: 65_535,
+        u_32: 4_000_000_000,
+        u_64: 18_000_000_000_000,
+        f_32: 3.5,
+        f_64: -12345.625,
+        text: "Ada Lovelace — Ω",
+        blob: [0x00, 0xFF, 0x10, 0xAB],
+        opt_some: .Some("present"),
+        opt_none: .None,
+        nums: [-1, 0, 42, -999],
+        scores,
+        nested: InnerBox { tag: "core" },
+        ev: .Named { id: 77, label: "deployed" },
+    }
+    let bytes = shape.encode(val)?
+    let decoded = shape.decode<KitchenSink>(bytes)?
+    assert decoded == val
+
+    // Also test unit and tuple enum variants
+    let ev_ping = shape.encode(WireEvent.Ping)?
+    assert shape.decode<WireEvent>(ev_ping)? == .Ping
+    let ev_cnt = shape.encode(WireEvent.Count(99))?
+    assert shape.decode<WireEvent>(ev_cnt)? == .Count(99)
+}
+
+// =========================================================================
+// C3: Bidirectional evolution, absent vs explicit defaults, features, Vec<u8>
+// =========================================================================
+
+@derive(shape.Codec, Eq, Show)
+@shape.Codec(name: "app.account", version: 1)
+pub struct AccountV1 {
+    @shape.field(id: 1)
+    pub name: str
+}
+
+@derive(shape.Codec, Eq, Show)
+@shape.Codec(name: "app.account", version: 2)
+pub struct AccountV2 {
+    @shape.field(id: 1)
+    pub name: str
+
+    @shape.field(id: 2)
+    pub roles: Vec<str> = ["guest"]
+
+    @shape.field(id: 3)
+    pub bio: Option<str> = .None
+}
+
+@derive(shape.Codec, Eq, Show)
+@shape.Codec(name: "app.bin_packet", version: 1)
+pub struct BinPacket {
+    @shape.field(id: 1)
+    pub payload: Vec<u8>
+}
+
+test "C3: bidirectional V1/V2 evolution, absent vs explicit defaults, features, and raw Vec<u8>" {
+    // V1 -> V2: absent roles receives default ["guest"], absent bio receives .None
+    let v1_bytes = shape.encode(AccountV1 { name: "Ada" })?
+    let v2_from_v1 = shape.decode<AccountV2>(v1_bytes)?
+    assert v2_from_v1 == AccountV2 { name: "Ada", roles: ["guest"], bio: .None }
+
+    // V2 with explicit empty roles [] -> preserves empty list (distinct from absent default)
+    let v2_explicit = AccountV2 { name: "Ada", roles: [], bio: .Some("mathematician") }
+    let v2_bytes = shape.encode(v2_explicit)?
+    assert shape.decode<AccountV2>(v2_bytes)? == v2_explicit
+
+    // V2 -> V1: V1 skips unknown fields cleanly
+    assert shape.decode<AccountV1>(v2_bytes)? == AccountV1 { name: "Ada" }
+
+    // Unknown required feature rejected unless supported
+    let feat_opts = shape.WireOptions { required_features: 0b100 }
+    let feat_bytes = shape.encode_options(AccountV1 { name: "Ada" }, feat_opts)?
+    let rej = try shape.decode<AccountV1>(feat_bytes)
+    assert rej is .Err(.UnknownRequiredFeature { .. })
+    let ok = shape.decode_options<AccountV1>(feat_bytes, shape.WireOptions { supported_features: 0b100 })?
+    assert ok.name == "Ada"
+
+    // Verify Vec<u8> is encoded as raw binary WT_BYTES (0x07), not WT_LIST (0x08)
+    let raw_bytes = shape.encode(BinPacket { payload: [0xDE, 0xAD, 0xBE, 0xEF] })?
+    // Find field tag [TAG_ID=1, id=1, WT_BYTES=7, len=4, 0xDE, 0xAD, 0xBE, 0xEF]
+    let found_raw = false
+    for i in 0..(raw_bytes.len() - 7) {
+        if raw_bytes[i] == 1 && raw_bytes[i + 1] == 1 && raw_bytes[i + 2] == shape.WT_BYTES && raw_bytes[i + 3] == 4
+            && raw_bytes[i + 4] == 0xDE && raw_bytes[i + 5] == 0xAD
+            && raw_bytes[i + 6] == 0xBE && raw_bytes[i + 7] == 0xEF
+        {
+            found_raw = true
+        }
+    }
+    assert found_raw
+}
+
+// =========================================================================
+// C4: Resource limits & malformed input rejection
+// =========================================================================
+
+@derive(shape.Codec, Eq, Show)
+@shape.Codec(name: "app.list_box", version: 1)
+pub struct ListBox {
+    @shape.field(id: 1)
+    pub items: Vec<u32>
+}
+
+test "C4: cumulative resource limits enforced at/above bounds" {
+    let scan = Scan { partition: 7, limit: 1000 }
+    let bytes = shape.encode(scan)?
+
+    // max_output_bytes: exact fits, 1 less fails
+    let exact_out = shape.WireLimits { max_output_bytes: bytes.len() }
+    assert shape.encode_with(scan, exact_out)? == bytes
+    let tight_out = shape.WireLimits { max_output_bytes: bytes.len() - 1 }
+    assert (try shape.encode_with(scan, tight_out)) is .Err(.LimitExceeded { .. })
+
+    // max_input_bytes: exact fits, 1 less fails
+    let exact_in = shape.WireLimits { max_input_bytes: bytes.len() }
+    assert shape.decode_with<Scan>(bytes, exact_in)? == scan
+    let tight_in = shape.WireLimits { max_input_bytes: bytes.len() - 1 }
+    assert (try shape.decode_with<Scan>(bytes, tight_in)) is .Err(.LimitExceeded { .. })
+
+    // max_items: struct (1 field) + 3 list items = 4 items
+    let lb = ListBox { items: [1, 2, 3] }
+    let lb_bytes = shape.encode(lb)?
+    assert (try shape.decode_with<ListBox>(lb_bytes, shape.WireLimits { max_items: 3 })) is .Err(.LimitExceeded { .. })
+    assert shape.decode_with<ListBox>(lb_bytes, shape.WireLimits { max_items: 4 })? == lb
+
+    // max_depth: struct (depth 1) + list (depth 2)
+    assert (try shape.decode_with<ListBox>(lb_bytes, shape.WireLimits { max_depth: 1 })) is .Err(.LimitExceeded { .. })
+    assert shape.decode_with<ListBox>(lb_bytes, shape.WireLimits { max_depth: 2 })? == lb
+}
+
+test "C4: rejects trailing bytes, truncation, bad version, duplicate tags, invalid UTF-8, bad discriminant" {
+    let bytes = shape.encode(Scan { partition: 7, limit: 1000 })?
+
+    // Trailing bytes
+    let with_trailing = bytes.clone()
+    with_trailing.push(0x00)
+    assert (try shape.decode<Scan>(with_trailing)) is .Err(.TrailingBytes { .. })
+
+    // Truncated at every prefix
+    for cut in 0..bytes.len() {
+        let prefix = bytes.slice(0, cut)
+        let res = try shape.decode<Scan>(prefix)
+        assert res.is_err()
+    }
+
+    // Unsupported format version (change byte 4 from 0x01 to 0x02)
+    let bad_ver = bytes.clone()
+    bad_ver[4] = 0x02
+    assert (try shape.decode<Scan>(bad_ver)) is .Err(.UnsupportedVersion { .. })
+
+    // Duplicate tag on wire (change second field's ID from 2 to 1)
+    let dup_tag = bytes.clone()
+    dup_tag[dup_tag.len() - 5] = 0x01
+    assert (try shape.decode<Scan>(dup_tag)) is .Err(.DuplicateTag { .. })
+
+    // Invalid UTF-8 in string field
+    let bad_utf8: Vec<u8> = [
+        0x53, 0x48, 0x57, 0x31, 0x01, 0x00, 0x00, 0x00, 0x00,
+        shape.WT_STR, 0x02, 0xFF, 0xFE,
+    ]
+    assert (try shape.decode<str>(bad_utf8)) is .Err(.Malformed { .. })
+
+    // Unsupported enum discriminant (discriminant = 99)
+    let bad_enum: Vec<u8> = [
+        0x53, 0x48, 0x57, 0x31, 0x01, 0x00, 0x00, 0x00, 0x00,
+        shape.WT_ENUM, 0x03, 99, 0x00, 0x00,
+    ]
+    assert (try shape.decode<WireEvent>(bad_enum)) is .Err(.Malformed { .. })
+}
+
+// =========================================================================
+// C6: Canonical determinism across map insertion orders
+// =========================================================================
+
+@derive(shape.Codec, Eq, Show)
+@shape.Codec(name: "app.map_holder", version: 1)
+pub struct MapHolder {
+    @shape.field(id: 1)
+    pub entries: Map<str, u32>
+}
+
+test "C6: Map<str, V> encodes identically regardless of insertion order" {
+    let m1: Map<str, u32> = Map.new()
+    m1.insert("zebra", 3)
+    m1.insert("alpha", 1)
+    m1.insert("middle", 2)
+
+    let m2: Map<str, u32> = Map.new()
+    m2.insert("alpha", 1)
+    m2.insert("middle", 2)
+    m2.insert("zebra", 3)
+
+    let b1 = shape.encode(MapHolder { entries: m1 })?
+    let b2 = shape.encode(MapHolder { entries: m2 })?
+    assert b1 == b2
+}
+
+@derive(shape.Codec)
+@shape.Codec(name: "app.rename")
+priv struct NameReader {
+    @shape.field(alias: "previous")
+    pub current: str
+}
+
+@derive(shape.Codec)
+@shape.Codec(name: "app.rename")
+priv struct ConflictingNames {
+    pub previous: str
+    pub current: str
+}
+
+test "wire rejects alias and canonical tag for one field" {
+    let both = shape.encode(ConflictingNames { previous: "first", current: "second" })?
+    assert (try shape.decode<NameReader>(both)) is .Err(.DuplicateTag { .. })
+    assert (try shape.decode_record<NameReader>(both)) is .Err(.DuplicateTag { .. })
+}
+
+@derive(shape.Codec)
+@shape.Codec(deny_unknown_fields)
+priv struct StrictAccount {
+    @shape.field(id: 1)
+    pub name: str
+}
+
+@derive(shape.Codec)
+@shape.Codec(name: "app.pair")
+priv struct PairWriter {
+    pub first: AccountV1
+    pub second: AccountV2
+}
+
+@derive(shape.Codec)
+@shape.Codec(name: "app.pair")
+priv struct PairReader {
+    pub first: StrictAccount
+    pub second: AccountV1
+}
+
+test "wire nested strictness does not leak to a permissive sibling" {
+    let source = PairWriter { first: AccountV1 { name: "Ada" }, second: AccountV2 { name: "Grace" } }
+    let bytes = shape.encode(source)?
+    let strict = shape.WireOptions { deny_unknown_fields: true }
+    assert (try shape.decode_options<PairReader>(bytes, strict)) is .Err(.IncompatibleSchema { .. })
+    assert shape.decode<PairReader>(bytes)?.second.name == "Grace"
+    assert shape.encode_record(shape.decode_record<PairReader>(bytes)?)? == bytes
+}
+
+@derive(shape.Codec)
+@shape.Codec(name: "app.batch", version: 1)
+priv struct ScanBatch {
+    pub scans: Vec<Scan>
+}
+
+@derive(shape.Codec)
+@shape.Codec(name: "app.batch", version: 1)
+priv struct SwappedBatch {
+    pub scans: Vec<SwappedScan>
+}
+
+test "compact descriptors reject swapped fields inside a list" {
+    let source = ScanBatch { scans: [Scan { partition: 7, limit: 1000 }] }
+    let bytes = shape.encode_compact(source)?
+    let desc = shape.compact_descriptor<ScanBatch>()
+    assert shape.decode_compact<ScanBatch>(bytes, desc)?.scans == source.scans
+    assert (try shape.decode_compact<SwappedBatch>(bytes, desc)) is .Err(.IncompatibleSchema { .. })
+}
+
+test "wire diagnostics honor short path bounds and omit input names" {
+    let limits = shape.WireLimits { max_path_bytes: 3 }
+    let note = NamedNote { author_name: "Ada", body_text: "content" }
+    let opts = shape.WireOptions { numeric_only: true, limits }
+    let err = try shape.encode_options(note, opts)
+    assert err is .Err(.MissingTag { path: "aut", .. })
+    let bytes = shape.encode(note)?
+    let wrong = try shape.decode<Scan>(bytes)
+    assert wrong is .Err(.IncompatibleSchema { message, .. }) && !message.contains("app.named_note")
+}

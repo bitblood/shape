@@ -1,0 +1,1116 @@
+namespace shape
+
+// --- `@derive(shape.Codec)` and `@shape.Codec(...)` derive macro (Stages C1-C6) ---
+
+/// Type-level options of `@shape.Codec(...)`.
+pub struct CodecOptions {
+    pub name: str = ""
+    pub version: i64 = 0
+    pub field_case: FieldCase = .None
+    pub case: FieldCase = .None
+    pub deny_unknown_fields: bool = false
+    pub numeric_only: bool = false
+    /// Field name providing a stable element key for list unknown-field preservation in `Record<T>`.
+    pub key: str = ""
+}
+
+/// Binary wire codec derive bundle. Generates `shape.WireCodec`, `shape.field`, and `shape.variant`.
+@deriver(
+    expand_derives: [shape.CodecCore, shape.field, shape.variant],
+    attrs: shape.CodecOptions
+)
+pub trait Codec {}
+
+/// Internal generator trait behind `@derive(shape.Codec)`.
+@deriver(
+    derive_codec_core,
+    attr_owner: shape.Codec,
+    outputs: [
+        "default",
+        "impl shape.WireCodec for {T}",
+    ],
+    uses: [
+        // 0..10: traits & core types
+        shape.WireCodec,
+        shape.field,
+        shape.variant,
+        std.Option,
+        std.Set,
+        shape.CompactDescriptor,
+        shape.internal.WireStructOut,
+        shape.WireTag,
+        shape.PreservedStruct,
+        shape.internal.WireFieldSpec,
+        // 10..20: encode & tag helpers
+        shape.internal.wire_begin_struct_out,
+        shape.internal.wire_end_struct_out,
+        shape.internal.wire_end_enum_out,
+        shape.internal.wire_resolve_tags,
+        shape.internal.wire_field_spec,
+        shape.internal.wire_put_field,
+        shape.internal.wire_put_field_preserving,
+        shape.internal.wire_put_vec_field_preserving,
+        shape.internal.wire_put_unknowns,
+        shape.internal.wire_begin_struct_in,
+        // 20..30: decode & enum helpers
+        shape.internal.wire_end_struct_in,
+        shape.internal.wire_begin_enum_in,
+        shape.internal.wire_check_variant_name,
+        shape.internal.wire_bad_discriminant,
+        shape.internal.wire_match_tag,
+        shape.internal.wire_next_tag,
+        shape.internal.wire_skip_unknown,
+        shape.internal.wire_capture_unknown,
+        shape.internal.wire_get_field,
+        shape.internal.wire_get_field_preserving,
+        // 30..44: vec/unwrap/compact/key/misc helpers
+        shape.internal.wire_get_vec_field_preserving,
+        shape.internal.wire_require_field,
+        shape.internal.wire_unwrap_opt,
+        shape.internal.wire_set_if_sent,
+        shape.internal.wire_compact_field,
+        shape.internal.wire_new_preserved,
+        shape.internal.wire_record_absent_default,
+        shape.internal.wire_key_show,
+        shape.internal.wire_key_str,
+        shape.internal.wire_tag_at,
+        shape.internal.wire_variant_name,
+        shape.internal.wire_is_slot,
+        shape.WireWriter.path,
+        shape.WireReader.path,
+        shape.WireTag.storage_key,
+        shape.PreservedStruct.mark_present,
+        std.Set.new,
+        std.Vec,
+    ]
+)
+pub trait CodecCore {}
+
+priv struct CodecUses {
+    pub wire_codec: std.meta.Def
+    pub field_trait: std.meta.Def
+    pub variant_trait: std.meta.Def
+    pub option_enum: std.meta.Def
+    pub set_ty: std.meta.Def
+    pub compact_desc_ty: std.meta.Def
+    pub struct_out_ty: std.meta.Def
+    pub wire_tag_ty: std.meta.Def
+    pub preserved_ty: std.meta.Def
+    pub field_spec_ty: std.meta.Def
+    pub begin_struct_out: std.meta.Def
+    pub end_struct_out: std.meta.Def
+    pub end_enum_out: std.meta.Def
+    pub resolve_tags: std.meta.Def
+    pub field_spec: std.meta.Def
+    pub put_field: std.meta.Def
+    pub put_field_pres: std.meta.Def
+    pub put_vec_pres: std.meta.Def
+    pub put_unknowns: std.meta.Def
+    pub begin_struct_in: std.meta.Def
+    pub end_struct_in: std.meta.Def
+    pub begin_enum_in: std.meta.Def
+    pub check_vname: std.meta.Def
+    pub bad_disc: std.meta.Def
+    pub match_tag: std.meta.Def
+    pub next_tag: std.meta.Def
+    pub skip_unknown: std.meta.Def
+    pub capture_unknown: std.meta.Def
+    pub get_field: std.meta.Def
+    pub get_field_pres: std.meta.Def
+    pub get_vec_pres: std.meta.Def
+    pub require_field: std.meta.Def
+    pub unwrap_opt: std.meta.Def
+    pub set_if_sent: std.meta.Def
+    pub compact_field: std.meta.Def
+    pub new_preserved: std.meta.Def
+    pub record_absent: std.meta.Def
+    pub key_show: std.meta.Def
+    pub key_str: std.meta.Def
+    pub tag_at: std.meta.Def
+    pub variant_name: std.meta.Def
+    pub is_slot: std.meta.Def
+    pub writer_path: std.meta.Def
+    pub reader_path: std.meta.Def
+    pub tag_storage_key: std.meta.Def
+    pub mark_present: std.meta.Def
+    pub set_new: std.meta.Def
+    pub vec_ty: std.meta.Def
+}
+
+priv fn codec_uses_from(uses: Vec<std.meta.Def>) -> CodecUses {
+    CodecUses {
+        wire_codec: uses[0],
+        field_trait: uses[1],
+        variant_trait: uses[2],
+        option_enum: uses[3],
+        set_ty: uses[4],
+        compact_desc_ty: uses[5],
+        struct_out_ty: uses[6],
+        wire_tag_ty: uses[7],
+        preserved_ty: uses[8],
+        field_spec_ty: uses[9],
+        begin_struct_out: uses[10],
+        end_struct_out: uses[11],
+        end_enum_out: uses[12],
+        resolve_tags: uses[13],
+        field_spec: uses[14],
+        put_field: uses[15],
+        put_field_pres: uses[16],
+        put_vec_pres: uses[17],
+        put_unknowns: uses[18],
+        begin_struct_in: uses[19],
+        end_struct_in: uses[20],
+        begin_enum_in: uses[21],
+        check_vname: uses[22],
+        bad_disc: uses[23],
+        match_tag: uses[24],
+        next_tag: uses[25],
+        skip_unknown: uses[26],
+        capture_unknown: uses[27],
+        get_field: uses[28],
+        get_field_pres: uses[29],
+        get_vec_pres: uses[30],
+        require_field: uses[31],
+        unwrap_opt: uses[32],
+        set_if_sent: uses[33],
+        compact_field: uses[34],
+        new_preserved: uses[35],
+        record_absent: uses[36],
+        key_show: uses[37],
+        key_str: uses[38],
+        tag_at: uses[39],
+        variant_name: uses[40],
+        is_slot: uses[41],
+        writer_path: uses[42],
+        reader_path: uses[43],
+        tag_storage_key: uses[44],
+        mark_present: uses[45],
+        set_new: uses[46],
+        vec_ty: uses[47],
+    }
+}
+
+priv struct CodecFieldInfo {
+    pub slot: u64
+    pub name: str
+    pub default_wire_name: str
+    pub ty: std.meta.Ty
+    pub is_option: bool
+    pub is_vec: bool
+    pub is_str: bool
+    pub inner_ty: std.meta.Ty
+    pub has_default: bool
+}
+
+priv struct CodecVariantInfo {
+    pub index: u64
+    pub name: str
+    pub default_wire_name: str
+    pub positional: bool
+    pub fields: Vec<CodecFieldInfo>
+}
+
+priv struct ParsedCodecTarget {
+    pub schema_name: str
+    pub schema_version: u32
+    pub deny_unknown_fields: bool
+    pub numeric_only: bool
+    pub key_field_idx: Option<u64>
+    pub is_enum: bool
+    pub fields: Vec<CodecFieldInfo>
+    pub variants: Vec<CodecVariantInfo>
+}
+
+priv fn codec_is_option_ty(s: std.meta.Schema, ty: std.meta.Ty) -> Option<std.meta.Ty> {
+    match std.meta.ty_node(s, ty) {
+        .Named { def, args } => {
+            if s.defs[def.id].name == "Option" && args.len() == 1 {
+                .Some(args[0])
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn codec_is_vec_ty(s: std.meta.Schema, ty: std.meta.Ty) -> Option<std.meta.Ty> {
+    match std.meta.ty_node(s, ty) {
+        .Named { def, args } => {
+            if s.defs[def.id].name == "Vec" && args.len() == 1 {
+                .Some(args[0])
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn codec_is_str_ty(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    match std.meta.ty_node(s, ty) {
+        .Str => true,
+        _ => false,
+    }
+}
+
+priv fn codec_apply_case(name: str, case_name: str) -> str fails { std.meta.Refused } {
+    if case_name.is_empty() || case_name == "None" {
+        return name.clone()
+    }
+    apply_field_case(name, case_name)?
+}
+
+priv fn parse_codec_fields(
+    s: std.meta.Schema,
+    fields: Vec<std.meta.Field>,
+    first_slot: u64,
+    field_case: str,
+) -> Vec<CodecFieldInfo> fails { std.meta.Refused } {
+    let out: Vec<CodecFieldInfo> = []
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let (is_option, opt_inner) = match codec_is_option_ty(s, f.ty) {
+            .Some(inner) => (true, inner),
+            .None => (false, f.ty),
+        }
+        let (is_vec, vec_inner) = match codec_is_vec_ty(s, f.ty) {
+            .Some(inner) => (true, inner),
+            .None => (false, opt_inner),
+        }
+        out.push(CodecFieldInfo {
+            slot: first_slot + i,
+            name: f.name.clone(),
+            default_wire_name: codec_apply_case(f.name, field_case)?,
+            ty: f.ty,
+            is_option,
+            is_vec,
+            is_str: codec_is_str_ty(s, f.ty),
+            inner_ty: if is_vec { vec_inner } else { opt_inner },
+            has_default: !(f.default is .Required),
+        })
+    }
+    out
+}
+
+priv fn parse_codec_target(s: std.meta.Schema) -> ParsedCodecTarget fails { std.meta.Refused } {
+    std.meta.check_target_non_generic(s, "shape.Codec")?
+    let info = s.defs[s.target.id]
+    let attrs = std.meta.def_attrs(s, s.target)
+    let raw_name = std.meta.attr_str(attrs, "name", "")?
+    let schema_name = if raw_name.is_empty() { info.path.clone() } else { raw_name }
+    let ver_i64 = std.meta.attr_int(attrs, "version", 0)?
+    if ver_i64 < 0 || ver_i64 > MAX_U32_I64 {
+        fail std.meta.Refused { field: "version", reason: "`version` must be between 0 and 4294967295" }
+    }
+    let field_case = std.meta.attr_variant(attrs, "field_case")? ?? ""
+    let enum_case = std.meta.attr_variant(attrs, "case")? ?? ""
+    let deny_unknown_fields = std.meta.attr_bool(attrs, "deny_unknown_fields")?
+    let numeric_only = std.meta.attr_bool(attrs, "numeric_only")?
+    let key_name = std.meta.attr_str(attrs, "key", "")?
+
+    match s.defs[s.target.id].shape {
+        .Struct { fields, .. } => {
+            let parsed_fields = parse_codec_fields(s, fields, 0, field_case)?
+            let key_field_idx: Option<u64> = .None
+            if !key_name.is_empty() {
+                for i in 0..parsed_fields.len() {
+                    if parsed_fields[i].name == key_name {
+                        key_field_idx = .Some(i)
+                        break
+                    }
+                }
+                if key_field_idx.is_none() {
+                    fail std.meta.Refused { field: "key", reason: "key field '$key_name' not found on struct" }
+                }
+            }
+            ParsedCodecTarget {
+                schema_name,
+                schema_version: ver_i64.to_u32(),
+                deny_unknown_fields,
+                numeric_only,
+                key_field_idx,
+                is_enum: false,
+                fields: parsed_fields,
+                variants: [],
+            }
+        }
+        .Enum { variants, .. } => {
+            if !key_name.is_empty() {
+                fail std.meta.Refused { field: "key", reason: "`key` is only supported on structs" }
+            }
+            let parsed_variants: Vec<CodecVariantInfo> = []
+            let next_slot: u64 = 0
+            for i in 0..variants.len() {
+                let v = variants[i]
+                let vfields = parse_codec_fields(s, v.fields, next_slot, field_case)?
+                next_slot += v.fields.len()
+                parsed_variants.push(CodecVariantInfo {
+                    index: i,
+                    name: v.name.clone(),
+                    default_wire_name: codec_apply_case(v.name, enum_case)?,
+                    positional: std.meta.is_positional(v.fields),
+                    fields: vfields,
+                })
+            }
+            ParsedCodecTarget {
+                schema_name,
+                schema_version: ver_i64.to_u32(),
+                deny_unknown_fields,
+                numeric_only,
+                key_field_idx: .None,
+                is_enum: true,
+                fields: [],
+                variants: parsed_variants,
+            }
+        }
+        _ => fail std.meta.Refused { field: "", reason: "`@derive(shape.Codec)` requires a struct or enum" },
+    }
+}
+
+// --- AST helpers for Codec codegen ---
+
+priv fn mk_specs_list(
+    mut b: std.meta.Builder,
+    u: CodecUses,
+    self_ty: std.meta.Ty,
+    fields: Vec<CodecFieldInfo>,
+) -> std.meta.Expr {
+    let items: Vec<std.meta.ListItem> = []
+    for f in fields {
+        let call = mk_call_typed(mut b, u.field_spec, [self_ty], [
+            std.meta.read_arg(mk_u64_lit(mut b, f.slot)),
+            std.meta.read_arg(std.meta.str_lit(mut b, f.default_wire_name)),
+        ])
+        items.push(.Value { expr: call })
+    }
+    std.meta.push_expr(mut b, .List { items, clause: .None })
+}
+
+priv fn mk_resolve_tags_expr(
+    mut b: std.meta.Builder,
+    u: CodecUses,
+    specs_e: std.meta.Expr,
+    numeric_only: bool,
+    opts_e: std.meta.Expr,
+    path_e: std.meta.Expr,
+) -> std.meta.Expr {
+    mk_prop(mut b, std.meta.fn_call(mut b, u.resolve_tags, [
+        std.meta.read_arg(specs_e),
+        std.meta.read_arg(std.meta.bool_lit(mut b, numeric_only)),
+        std.meta.read_arg(opts_e),
+        std.meta.read_arg(path_e),
+    ]))
+}
+
+priv fn mk_tag_at(mut b: std.meta.Builder, u: CodecUses, tags_loc: std.meta.Expr, i: u64) -> std.meta.Expr {
+    std.meta.fn_call(mut b, u.tag_at, [
+        std.meta.read_arg(tags_loc),
+        std.meta.read_arg(mk_u64_lit(mut b, i)),
+    ])
+}
+
+priv fn build_encode_fields_stmts(
+    mut b: std.meta.Builder,
+    u: CodecUses,
+    fields: Vec<CodecFieldInfo>,
+    val_exprs: Vec<std.meta.Expr>,
+    out_loc: std.meta.Expr,
+    tags_loc: std.meta.Expr,
+    preserving: bool,
+    pres_p: std.meta.Expr,
+) -> Vec<std.meta.Expr> {
+    let stmts: Vec<std.meta.Expr> = []
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let tag_e = mk_tag_at(mut b, u, tags_loc, i)
+        let name_lit = std.meta.str_lit(mut b, f.default_wire_name)
+        let call = if !preserving {
+            mk_call_typed(mut b, u.put_field, [f.ty], [
+                std.meta.inout_arg(out_loc),
+                std.meta.read_arg(tag_e),
+                std.meta.read_arg(name_lit),
+                std.meta.read_arg(val_exprs[i]),
+            ])
+        } else if f.is_vec {
+            mk_call_typed(mut b, u.put_vec_pres, [f.inner_ty], [
+                std.meta.inout_arg(out_loc),
+                std.meta.read_arg(tag_e),
+                std.meta.read_arg(name_lit),
+                std.meta.read_arg(val_exprs[i]),
+                std.meta.read_arg(pres_p),
+            ])
+        } else {
+            mk_call_typed(mut b, u.put_field_pres, [f.ty], [
+                std.meta.inout_arg(out_loc),
+                std.meta.read_arg(tag_e),
+                std.meta.read_arg(name_lit),
+                std.meta.read_arg(val_exprs[i]),
+                std.meta.read_arg(pres_p),
+            ])
+        }
+        stmts.push(mk_prop(mut b, call))
+    }
+    if preserving {
+        stmts.push(mk_prop(mut b, std.meta.fn_call(mut b, u.put_unknowns, [
+            std.meta.inout_arg(out_loc),
+            std.meta.read_arg(pres_p),
+        ])))
+    }
+    stmts
+}
+
+priv fn mk_field_unwrap_expr(
+    mut b: std.meta.Builder,
+    u: CodecUses,
+    f: CodecFieldInfo,
+    index: u64,
+    r_p: std.meta.Expr,
+) -> std.meta.Expr {
+    let val_loc = std.meta.local(mut b, std.meta.numbered("_wc_v_", index))
+    let mv_val = std.meta.CallArg { convention: .Move, value: val_loc }
+    if f.is_option {
+        mk_call_typed(mut b, u.unwrap_opt, [f.inner_ty], [mv_val])
+    } else {
+        mk_prop(mut b, mk_call_typed(mut b, u.require_field, [f.ty], [
+            mv_val,
+            std.meta.read_arg(r_p),
+            std.meta.read_arg(std.meta.str_lit(mut b, f.default_wire_name)),
+        ]))
+    }
+}
+
+priv fn mk_specs_tags_tys(mut b: std.meta.Builder, u: CodecUses) -> (std.meta.Ty, std.meta.Ty) {
+    let specs_ty = std.meta.push_ty(mut b, .Named {
+        def: u.vec_ty,
+        args: [std.meta.push_ty(mut b, .Named { def: u.field_spec_ty, args: [] })],
+    })
+    let tags_ty = std.meta.push_ty(mut b, .Named {
+        def: u.vec_ty,
+        args: [std.meta.push_ty(mut b, .Named { def: u.wire_tag_ty, args: [] })],
+    })
+    (specs_ty, tags_ty)
+}
+
+priv fn wrap_encode_specs_tags_out(
+    mut b: std.meta.Builder,
+    u: CodecUses,
+    self_ty: std.meta.Ty,
+    fields: Vec<CodecFieldInfo>,
+    numeric_only: bool,
+    w_p: std.meta.Expr,
+    body: std.meta.Expr,
+) -> std.meta.Expr {
+    let (specs_ty, tags_ty) = mk_specs_tags_tys(mut b, u)
+    let out_ty = std.meta.push_ty(mut b, .Named { def: u.struct_out_ty, args: [] })
+    let specs_loc = std.meta.local(mut b, "_wc_specs")
+    let begin_call = mk_prop(mut b, std.meta.fn_call(mut b, u.begin_struct_out, [std.meta.inout_arg(w_p)]))
+    let w_opts = std.meta.field_expr(mut b, w_p, "options")
+    let w_path = std.meta.fn_call(mut b, u.writer_path, [std.meta.read_arg(w_p)])
+    let resolve_e = mk_resolve_tags_expr(mut b, u, specs_loc, numeric_only, w_opts, w_path)
+    let specs_e = mk_specs_list(mut b, u, self_ty, fields)
+    std.meta.let_expr(
+        mut b,
+        "_wc_specs",
+        specs_ty,
+        specs_e,
+        std.meta.let_expr(
+            mut b,
+            "_wc_tags",
+            tags_ty,
+            resolve_e,
+            std.meta.let_expr(mut b, "_wc_out", out_ty, begin_call, body),
+        ),
+    )
+}
+
+priv fn build_struct_encode(
+    parsed: ParsedCodecTarget,
+    mut b: std.meta.Builder,
+    u: CodecUses,
+    self_ty: std.meta.Ty,
+    preserving: bool,
+) -> std.meta.Expr {
+    let x_p = std.meta.param(mut b, 0)
+    let pres_p = if preserving { std.meta.param(mut b, 1) } else { std.meta.unit(mut b) }
+    let w_p = if preserving { std.meta.param(mut b, 2) } else { std.meta.param(mut b, 1) }
+
+    let tags_loc = std.meta.local(mut b, "_wc_tags")
+    let out_loc = std.meta.local(mut b, "_wc_out")
+
+    let val_exprs: Vec<std.meta.Expr> = [std.meta.field_expr(mut b, x_p, f.name) for f in parsed.fields]
+    let stmts = build_encode_fields_stmts(mut b, u, parsed.fields, val_exprs, out_loc, tags_loc, preserving, pres_p)
+    let end_call = mk_prop(mut b, std.meta.fn_call(mut b, u.end_struct_out, [
+        std.meta.inout_arg(w_p),
+        std.meta.read_arg(out_loc),
+    ]))
+    let inner = std.meta.block_tail(mut b, stmts, end_call)
+    wrap_encode_specs_tags_out(mut b, u, self_ty, parsed.fields, parsed.numeric_only, w_p, inner)
+}
+
+priv fn build_decode_dispatch(
+    mut b: std.meta.Builder,
+    u: CodecUses,
+    fields: Vec<CodecFieldInfo>,
+    r_p: std.meta.Expr,
+    tag_loc: std.meta.Expr,
+    matched_loc: std.meta.Expr,
+    pres_loc: std.meta.Expr,
+    preserving: bool,
+) -> std.meta.Expr {
+    let fallback = if preserving {
+        mk_prop(mut b, std.meta.fn_call(mut b, u.capture_unknown, [
+            std.meta.read_arg(tag_loc),
+            std.meta.inout_arg(pres_loc),
+            std.meta.inout_arg(r_p),
+        ]))
+    } else {
+        mk_prop(mut b, std.meta.fn_call(mut b, u.skip_unknown, [std.meta.inout_arg(r_p)]))
+    }
+    let acc = fallback
+    let idx = fields.len()
+    while idx > 0 {
+        idx -= 1
+        let f = fields[idx]
+        let val_name = std.meta.numbered("_wc_v_", idx)
+        let name_lit = std.meta.str_lit(mut b, f.default_wire_name)
+        let tag_key = std.meta.fn_call(mut b, u.tag_storage_key, [std.meta.read_arg(tag_loc)])
+        let decode_call = if !preserving {
+            mk_prop(mut b, mk_call_typed(mut b, u.get_field, [f.ty], [
+                std.meta.inout_arg(r_p),
+                std.meta.read_arg(name_lit),
+            ]))
+        } else if f.is_vec {
+            mk_prop(mut b, mk_call_typed(mut b, u.get_vec_pres, [f.inner_ty], [
+                std.meta.inout_arg(r_p),
+                std.meta.read_arg(name_lit),
+                std.meta.read_arg(tag_key),
+                std.meta.inout_arg(pres_loc),
+            ]))
+        } else {
+            mk_prop(mut b, mk_call_typed(mut b, u.get_field_pres, [f.ty], [
+                std.meta.inout_arg(r_p),
+                std.meta.read_arg(name_lit),
+                std.meta.read_arg(tag_key),
+                std.meta.inout_arg(pres_loc),
+            ]))
+        }
+        let some_val = std.meta.push_expr(mut b, .Call {
+            callee: u.option_enum,
+            type_args: [f.ty],
+            has_member: true,
+            member: "Some",
+            args: [std.meta.CallArg { convention: .Move, value: decode_call }],
+        })
+        let assign_v = mk_assign(mut b, val_name, some_val)
+        let arm_body = if preserving {
+            let mark = std.meta.fn_call(mut b, u.mark_present, [
+                std.meta.inout_arg(pres_loc),
+                std.meta.read_arg(tag_key),
+            ])
+            std.meta.block_stmts(mut b, [mark, assign_v])
+        } else {
+            assign_v
+        }
+        let cond = std.meta.fn_call(mut b, u.is_slot, [
+            std.meta.read_arg(matched_loc),
+            std.meta.read_arg(mk_u64_lit(mut b, idx)),
+        ])
+        acc = std.meta.if_expr(mut b, cond, arm_body, acc)
+    }
+    acc
+}
+
+priv fn build_field_decode_loop(
+    mut b: std.meta.Builder,
+    u: CodecUses,
+    fields: Vec<CodecFieldInfo>,
+    r_p: std.meta.Expr,
+    count_loc: std.meta.Expr,
+    tags_loc: std.meta.Expr,
+    specs_loc: std.meta.Expr,
+    seen_loc: std.meta.Expr,
+    pres_loc: std.meta.Expr,
+    preserving: bool,
+) -> std.meta.Expr {
+    let u64_ty = std.meta.u64_ty(mut b)
+    let i_loc = std.meta.local(mut b, "_wc_i")
+    let tag_loc = std.meta.local(mut b, "_wc_tag")
+    let matched_loc = std.meta.local(mut b, "_wc_slot")
+
+    let dispatch = build_decode_dispatch(mut b, u, fields, r_p, tag_loc, matched_loc, pres_loc, preserving)
+    let next_i = std.meta.bin(mut b, .Add, i_loc, mk_u64_lit(mut b, 1))
+    let recur_e = std.meta.push_expr(mut b, .Recur { args: [next_i] })
+
+    let match_call = std.meta.fn_call(mut b, u.match_tag, [
+        std.meta.read_arg(tag_loc),
+        std.meta.read_arg(tags_loc),
+        std.meta.read_arg(specs_loc),
+    ])
+    let next_tag_call = mk_prop(mut b, std.meta.fn_call(mut b, u.next_tag, [
+        std.meta.inout_arg(r_p),
+        std.meta.inout_arg(seen_loc),
+        std.meta.read_arg(tags_loc),
+        std.meta.read_arg(specs_loc),
+    ]))
+    let step_body = std.meta.let_expr(
+        mut b,
+        "_wc_tag",
+        std.meta.push_ty(mut b, .Named { def: u.wire_tag_ty, args: [] }),
+        next_tag_call,
+        std.meta.let_expr(
+            mut b,
+            "_wc_slot",
+            std.meta.push_ty(mut b, .Named { def: u.option_enum, args: [u64_ty] }),
+            match_call,
+            std.meta.block_stmts(mut b, [dispatch, recur_e]),
+        ),
+    )
+    let done = std.meta.push_expr(mut b, .Break { value: std.meta.unit(mut b) })
+    let cond = std.meta.bin(mut b, .Lt, i_loc, count_loc)
+    let loop_body = std.meta.if_expr(mut b, cond, step_body, done)
+    std.meta.push_expr(mut b, .TailLoop {
+        inits: [std.meta.LoopInit { name: "_wc_i", ty: u64_ty, value: mk_u64_lit(mut b, 0) }],
+        body: loop_body,
+    })
+}
+
+priv fn wrap_decode_field_locals(
+    mut b: std.meta.Builder,
+    u: CodecUses,
+    fields: Vec<CodecFieldInfo>,
+    body: std.meta.Expr,
+) -> std.meta.Expr {
+    let wrapped = body
+    let i = fields.len()
+    while i > 0 {
+        i -= 1
+        let f = fields[i]
+        let vname = std.meta.numbered("_wc_v_", i)
+        let opt_ty = std.meta.push_ty(mut b, .Named { def: u.option_enum, args: [f.ty] })
+        let none_e = std.meta.push_expr(mut b, .EnumInit {
+            ty: u.option_enum,
+            type_args: [f.ty],
+            variant: "None",
+            fields: [],
+        })
+        wrapped = std.meta.let_expr(mut b, vname, opt_ty, none_e, wrapped)
+    }
+    wrapped
+}
+
+priv fn build_struct_value_expr(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    u: CodecUses,
+    self_ty: std.meta.Ty,
+    fields: Vec<CodecFieldInfo>,
+    r_p: std.meta.Expr,
+    tags_loc: std.meta.Expr,
+    pres_loc: std.meta.Expr,
+    preserving: bool,
+) -> std.meta.Expr {
+    let model_loc = std.meta.local(mut b, "_wc_model")
+    let inits: Vec<std.meta.FieldInit> = []
+    let post_stmts: Vec<std.meta.Expr> = []
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let val_loc = std.meta.local(mut b, std.meta.numbered("_wc_v_", i))
+        let mv_val = std.meta.CallArg { convention: .Move, value: val_loc }
+        if f.has_default {
+            let place = std.meta.field_expr(mut b, model_loc, f.name)
+            post_stmts.push(mk_call_typed(mut b, u.set_if_sent, [f.ty], [
+                std.meta.inout_arg(place),
+                mv_val,
+            ]))
+            continue
+        }
+        let field_val = mk_field_unwrap_expr(mut b, u, f, i, r_p)
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: field_val })
+    }
+    if preserving {
+        let r_opts = std.meta.field_expr(mut b, r_p, "options")
+        for i in 0..fields.len() {
+            let f = fields[i]
+            if f.has_default || f.is_option {
+                let tag_e = mk_tag_at(mut b, u, tags_loc, i)
+                let place = std.meta.field_expr(mut b, model_loc, f.name)
+                post_stmts.push(mk_prop(mut b, mk_call_typed(mut b, u.record_absent, [f.ty], [
+                    std.meta.read_arg(place),
+                    std.meta.read_arg(tag_e),
+                    std.meta.inout_arg(pres_loc),
+                    std.meta.read_arg(r_opts),
+                ])))
+            }
+        }
+    }
+    let struct_e = std.meta.push_expr(mut b, .StructInit { ty: s.target, type_args: [], fields: inits })
+    let final_val = if preserving {
+        std.meta.push_expr(mut b, .Tuple { items: [model_loc, pres_loc] })
+    } else {
+        model_loc
+    }
+    if post_stmts.is_empty() && !preserving {
+        struct_e
+    } else {
+        std.meta.let_expr(mut b, "_wc_model", self_ty, struct_e, std.meta.block_tail(mut b, post_stmts, final_val))
+    }
+}
+
+priv fn build_struct_decode(
+    s: std.meta.Schema,
+    parsed: ParsedCodecTarget,
+    mut b: std.meta.Builder,
+    u: CodecUses,
+    self_ty: std.meta.Ty,
+    preserving: bool,
+) -> std.meta.Expr {
+    let r_p = std.meta.param(mut b, 0)
+    let specs_loc = std.meta.local(mut b, "_wc_specs")
+    let tags_loc = std.meta.local(mut b, "_wc_tags")
+    let seen_loc = std.meta.local(mut b, "_wc_seen")
+    let count_loc = std.meta.local(mut b, "_wc_count")
+    let end_loc = std.meta.local(mut b, "_wc_end")
+    let pres_loc = std.meta.local(mut b, "_wc_pres")
+
+    let loop_e = build_field_decode_loop(
+        mut b, u, parsed.fields, r_p, count_loc, tags_loc, specs_loc, seen_loc, pres_loc, preserving,
+    )
+    let end_in = mk_prop(mut b, std.meta.fn_call(mut b, u.end_struct_in, [
+        std.meta.inout_arg(r_p),
+        std.meta.read_arg(end_loc),
+    ]))
+    let build_res = build_struct_value_expr(s, mut b, u, self_ty, parsed.fields, r_p, tags_loc, pres_loc, preserving)
+    let inner = wrap_decode_field_locals(mut b, u, parsed.fields, std.meta.block_tail(mut b, [loop_e, end_in], build_res))
+
+    let (specs_ty, tags_ty) = mk_specs_tags_tys(mut b, u)
+    let str_ty = std.meta.push_ty(mut b, .Str)
+    let set_str_ty = std.meta.push_ty(mut b, .Named { def: u.set_ty, args: [str_ty] })
+    let set_new_e = mk_call_typed(mut b, u.set_new, [str_ty], [])
+    let pres_ty = std.meta.push_ty(mut b, .Named { def: u.preserved_ty, args: [] })
+    let new_pres_e = std.meta.fn_call(mut b, u.new_preserved, [])
+
+    let r_opts = std.meta.field_expr(mut b, r_p, "options")
+    let r_path = std.meta.fn_call(mut b, u.reader_path, [std.meta.read_arg(r_p)])
+    let resolve_e = mk_resolve_tags_expr(mut b, u, specs_loc, parsed.numeric_only, r_opts, r_path)
+    let specs_e = mk_specs_list(mut b, u, self_ty, parsed.fields)
+    let begin_in = mk_prop(mut b, std.meta.fn_call(mut b, u.begin_struct_in, [
+        std.meta.inout_arg(r_p),
+        std.meta.read_arg(std.meta.bool_lit(mut b, parsed.deny_unknown_fields)),
+    ]))
+
+    let body1 = if preserving {
+        std.meta.let_expr(mut b, "_wc_pres", pres_ty, new_pres_e, inner)
+    } else {
+        inner
+    }
+    let body2 = std.meta.let_expr(mut b, "_wc_seen", set_str_ty, set_new_e, body1)
+    let body3 = std.meta.tuple_bind(mut b, ["_wc_count", "_wc_end"], begin_in, body2)
+    let body4 = std.meta.let_expr(mut b, "_wc_tags", tags_ty, resolve_e, body3)
+    std.meta.let_expr(mut b, "_wc_specs", specs_ty, specs_e, body4)
+}
+
+// --- Enum encode & decode ---
+
+priv fn build_enum_encode(
+    s: std.meta.Schema,
+    parsed: ParsedCodecTarget,
+    mut b: std.meta.Builder,
+    u: CodecUses,
+    self_ty: std.meta.Ty,
+) -> std.meta.Expr {
+    let x_p = std.meta.param(mut b, 0)
+    let w_p = std.meta.param(mut b, 1)
+    let arms: Vec<std.meta.MatchArm> = []
+    for v in parsed.variants {
+        let pat_fields: Vec<std.meta.PatField> = []
+        let val_exprs: Vec<std.meta.Expr> = []
+        for fi in 0..v.fields.len() {
+            let f = v.fields[fi]
+            let bname = std.meta.numbered("_wc_ef_", fi)
+            pat_fields.push(std.meta.PatField { name: f.name.clone(), pat: std.meta.bind_pat(mut b, bname) })
+            val_exprs.push(std.meta.local(mut b, bname))
+        }
+        let pat = std.meta.push_pat(mut b, .Variant { ty: s.target, variant: v.name.clone(), fields: pat_fields })
+        let tags_loc = std.meta.local(mut b, "_wc_tags")
+        let out_loc = std.meta.local(mut b, "_wc_out")
+        let stmts = build_encode_fields_stmts(mut b, u, v.fields, val_exprs, out_loc, tags_loc, false, std.meta.unit(mut b))
+        let vname_e = mk_call_typed(mut b, u.variant_name, [self_ty], [
+            std.meta.read_arg(mk_u64_lit(mut b, v.index)),
+            std.meta.read_arg(std.meta.str_lit(mut b, v.default_wire_name)),
+        ])
+        let end_call = mk_prop(mut b, std.meta.fn_call(mut b, u.end_enum_out, [
+            std.meta.inout_arg(w_p),
+            std.meta.read_arg(mk_u64_lit(mut b, v.index)),
+            std.meta.read_arg(vname_e),
+            std.meta.read_arg(out_loc),
+        ]))
+        let arm_body = wrap_encode_specs_tags_out(
+            mut b,
+            u,
+            self_ty,
+            v.fields,
+            parsed.numeric_only,
+            w_p,
+            std.meta.block_tail(mut b, stmts, end_call),
+        )
+        arms.push(std.meta.arm(mut b, pat, arm_body))
+    }
+    std.meta.match_expr(mut b, x_p, arms)
+}
+
+priv fn build_enum_variant_decode(
+    s: std.meta.Schema,
+    parsed: ParsedCodecTarget,
+    v: CodecVariantInfo,
+    mut b: std.meta.Builder,
+    u: CodecUses,
+    self_ty: std.meta.Ty,
+    r_p: std.meta.Expr,
+    vname_loc: std.meta.Expr,
+    count_loc: std.meta.Expr,
+    end_loc: std.meta.Expr,
+) -> std.meta.Expr {
+    let specs_loc = std.meta.local(mut b, "_wc_specs")
+    let tags_loc = std.meta.local(mut b, "_wc_tags")
+    let seen_loc = std.meta.local(mut b, "_wc_seen")
+    let expected_vname = mk_call_typed(mut b, u.variant_name, [self_ty], [
+        std.meta.read_arg(mk_u64_lit(mut b, v.index)),
+        std.meta.read_arg(std.meta.str_lit(mut b, v.default_wire_name)),
+    ])
+    let check_vn = mk_prop(mut b, std.meta.fn_call(mut b, u.check_vname, [
+        std.meta.read_arg(r_p),
+        std.meta.read_arg(vname_loc),
+        std.meta.read_arg(expected_vname),
+    ]))
+    let loop_e = build_field_decode_loop(
+        mut b, u, v.fields, r_p, count_loc, tags_loc, specs_loc, seen_loc, std.meta.unit(mut b), false,
+    )
+    let end_in = mk_prop(mut b, std.meta.fn_call(mut b, u.end_struct_in, [
+        std.meta.inout_arg(r_p),
+        std.meta.read_arg(end_loc),
+    ]))
+    let inits: Vec<std.meta.FieldInit> = []
+    for i in 0..v.fields.len() {
+        let f = v.fields[i]
+        let fv = mk_field_unwrap_expr(mut b, u, f, i, r_p)
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: fv })
+    }
+    let enum_val = if v.positional {
+        std.meta.positional_variant(mut b, s.target, v.name, inits)
+    } else {
+        std.meta.push_expr(mut b, .EnumInit { ty: s.target, type_args: [], variant: v.name.clone(), fields: inits })
+    }
+    let inner = wrap_decode_field_locals(mut b, u, v.fields, std.meta.block_tail(mut b, [check_vn, loop_e, end_in], enum_val))
+    let str_ty = std.meta.push_ty(mut b, .Str)
+    let set_str_ty = std.meta.push_ty(mut b, .Named { def: u.set_ty, args: [str_ty] })
+    let (specs_ty, tags_ty) = mk_specs_tags_tys(mut b, u)
+    let set_new_e = mk_call_typed(mut b, u.set_new, [str_ty], [])
+    let r_opts = std.meta.field_expr(mut b, r_p, "options")
+    let r_path = std.meta.fn_call(mut b, u.reader_path, [std.meta.read_arg(r_p)])
+    let resolve_e = mk_resolve_tags_expr(mut b, u, specs_loc, parsed.numeric_only, r_opts, r_path)
+    let specs_e = mk_specs_list(mut b, u, self_ty, v.fields)
+    std.meta.let_expr(
+        mut b,
+        "_wc_specs",
+        specs_ty,
+        specs_e,
+        std.meta.let_expr(
+            mut b,
+            "_wc_tags",
+            tags_ty,
+            resolve_e,
+            std.meta.let_expr(mut b, "_wc_seen", set_str_ty, set_new_e, inner),
+        ),
+    )
+}
+
+priv fn build_enum_decode(
+    s: std.meta.Schema,
+    parsed: ParsedCodecTarget,
+    mut b: std.meta.Builder,
+    u: CodecUses,
+    self_ty: std.meta.Ty,
+) -> std.meta.Expr {
+    let r_p = std.meta.param(mut b, 0)
+    let disc_loc = std.meta.local(mut b, "_wc_disc")
+    let vname_loc = std.meta.local(mut b, "_wc_vname")
+    let count_loc = std.meta.local(mut b, "_wc_count")
+    let end_loc = std.meta.local(mut b, "_wc_end")
+
+    let arms: Vec<std.meta.MatchArm> = []
+    for v in parsed.variants {
+        let pat = std.meta.push_pat(mut b, .Lit { lit: .U64 { value: v.index } })
+        let arm_body = build_enum_variant_decode(s, parsed, v, mut b, u, self_ty, r_p, vname_loc, count_loc, end_loc)
+        arms.push(std.meta.arm(mut b, pat, arm_body))
+    }
+    let bad = mk_prop(mut b, mk_call_typed(mut b, u.bad_disc, [self_ty], [
+        std.meta.read_arg(r_p),
+        std.meta.read_arg(disc_loc),
+    ]))
+    arms.push(std.meta.arm(mut b, std.meta.wild_pat(mut b), bad))
+
+    let begin_in = mk_prop(mut b, std.meta.fn_call(mut b, u.begin_enum_in, [
+        std.meta.inout_arg(r_p),
+        std.meta.read_arg(std.meta.bool_lit(mut b, parsed.deny_unknown_fields)),
+    ]))
+    std.meta.tuple_bind(
+        mut b,
+        ["_wc_disc", "_wc_vname", "_wc_count", "_wc_end"],
+        begin_in,
+        std.meta.match_expr(mut b, disc_loc, arms),
+    )
+}
+
+// --- Compact descriptor & positional encode/decode ---
+
+priv fn build_compact_descriptor(
+    parsed: ParsedCodecTarget,
+    mut b: std.meta.Builder,
+    u: CodecUses,
+    self_ty: std.meta.Ty,
+) -> std.meta.Expr {
+    let field_items: Vec<std.meta.ListItem> = []
+    if !parsed.is_enum {
+        for f in parsed.fields {
+            let sp = mk_call_typed(mut b, u.field_spec, [self_ty], [
+                std.meta.read_arg(mk_u64_lit(mut b, f.slot)),
+                std.meta.read_arg(std.meta.str_lit(mut b, f.default_wire_name)),
+            ])
+            let desc = mk_call_typed(mut b, u.compact_field, [f.ty], [
+                std.meta.read_arg(sp),
+                std.meta.read_arg(std.meta.param(mut b, 0)),
+                std.meta.read_arg(std.meta.str_lit(mut b, parsed.schema_name)),
+            ])
+            field_items.push(.Value { expr: desc })
+        }
+    }
+    let list_e = std.meta.push_expr(mut b, .List { items: field_items, clause: .None })
+    std.meta.push_expr(mut b, .StructInit {
+        ty: u.compact_desc_ty,
+        type_args: [],
+        fields: [
+            std.meta.FieldInit { name: "kind", value: std.meta.str_lit(mut b, if parsed.is_enum { "tagged_enum" } else { "struct" }) },
+            std.meta.FieldInit { name: "schema_name", value: std.meta.str_lit(mut b, parsed.schema_name) },
+            std.meta.FieldInit {
+                name: "schema_version",
+                value: std.meta.push_expr(mut b, .Lit { lit: .U32 { value: parsed.schema_version } }),
+            },
+            std.meta.FieldInit { name: "fields", value: list_e },
+        ],
+    })
+}
+
+priv fn build_struct_compact_encode(
+    parsed: ParsedCodecTarget,
+    mut b: std.meta.Builder,
+    u: CodecUses,
+) -> std.meta.Expr {
+    let x_p = std.meta.param(mut b, 0)
+    let w_p = std.meta.param(mut b, 1)
+    let stmts: Vec<std.meta.Expr> = []
+    for f in parsed.fields {
+        let fv = std.meta.field_expr(mut b, x_p, f.name)
+        stmts.push(mk_prop(mut b, std.meta.trait_call_typed(mut b, u.wire_codec, "wire_encode_compact", [f.ty], [
+            std.meta.read_arg(fv),
+            std.meta.inout_arg(w_p),
+        ])))
+    }
+    std.meta.block_tail(mut b, stmts, std.meta.unit(mut b))
+}
+
+priv fn build_struct_compact_decode(
+    s: std.meta.Schema,
+    parsed: ParsedCodecTarget,
+    mut b: std.meta.Builder,
+    u: CodecUses,
+) -> std.meta.Expr {
+    let r_p = std.meta.param(mut b, 0)
+    let inits: Vec<std.meta.FieldInit> = []
+    for f in parsed.fields {
+        let dec = mk_prop(mut b, std.meta.trait_call_typed(mut b, u.wire_codec, "wire_decode_compact", [f.ty], [
+            std.meta.inout_arg(r_p),
+        ]))
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: dec })
+    }
+    std.meta.push_expr(mut b, .StructInit { ty: s.target, type_args: [], fields: inits })
+}
+
+priv fn build_element_key_body(
+    parsed: ParsedCodecTarget,
+    mut b: std.meta.Builder,
+    u: CodecUses,
+) -> std.meta.Expr {
+    let x_p = std.meta.param(mut b, 0)
+    match parsed.key_field_idx {
+        .None => std.meta.push_expr(mut b, .EnumInit {
+            ty: u.option_enum,
+            type_args: [std.meta.push_ty(mut b, .Str)],
+            variant: "None",
+            fields: [],
+        }),
+        .Some(idx) => {
+            let kf = parsed.fields[idx]
+            let fv = std.meta.field_expr(mut b, x_p, kf.name)
+            if kf.is_str {
+                std.meta.fn_call(mut b, u.key_str, [std.meta.read_arg(fv)])
+            } else {
+                mk_call_typed(mut b, u.key_show, [kf.ty], [std.meta.read_arg(fv)])
+            }
+        }
+    }
+}
+
+/// Generator behind `@derive(shape.Codec)`.
+@budget(max_steps: 4_000_000)
+priv fn derive_codec_core(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let parsed = parse_codec_target(s) catch {
+        std.meta.Refused { field, reason } => return .Refuse { field, reason }
+    }
+    let u = codec_uses_from(s.uses)
+    let b = std.meta.builder(s)
+    let self_ty = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+
+    let wt_lit: u8 = if parsed.is_enum { WT_ENUM } else { WT_STRUCT }
+    let wire_fns: Vec<std.meta.ImplFn> = [
+        std.meta.ImplFn { name: "wire_schema_name", overflow: .Default, body: std.meta.str_lit(mut b, parsed.schema_name) },
+        std.meta.ImplFn {
+            name: "wire_schema_version",
+            overflow: .Default,
+            body: std.meta.push_expr(mut b, .Lit { lit: .U32 { value: parsed.schema_version } }),
+        },
+        std.meta.ImplFn {
+            name: "wire_type_code",
+            overflow: .Default,
+            body: std.meta.push_expr(mut b, .Lit { lit: .U8 { value: wt_lit } }),
+        },
+        std.meta.ImplFn {
+            name: "wire_element_key",
+            overflow: .Default,
+            body: build_element_key_body(parsed, mut b, u),
+        },
+        std.meta.ImplFn {
+            name: "wire_nested_descriptor",
+            overflow: .Default,
+            body: build_compact_descriptor(parsed, mut b, u, self_ty),
+        },
+    ]
+
+    if parsed.is_enum {
+        wire_fns.push(std.meta.ImplFn { name: "wire_encode_value", overflow: .Default, body: build_enum_encode(s, parsed, mut b, u, self_ty) })
+        wire_fns.push(std.meta.ImplFn { name: "wire_decode_value", overflow: .Default, body: build_enum_decode(s, parsed, mut b, u, self_ty) })
+    } else {
+        wire_fns.push(std.meta.ImplFn { name: "wire_encode_value", overflow: .Default, body: build_struct_encode(parsed, mut b, u, self_ty, false) })
+        wire_fns.push(std.meta.ImplFn { name: "wire_decode_value", overflow: .Default, body: build_struct_decode(s, parsed, mut b, u, self_ty, false) })
+        wire_fns.push(std.meta.ImplFn { name: "wire_encode_preserving", overflow: .Default, body: build_struct_encode(parsed, mut b, u, self_ty, true) })
+        wire_fns.push(std.meta.ImplFn { name: "wire_decode_preserving", overflow: .Default, body: build_struct_decode(s, parsed, mut b, u, self_ty, true) })
+        wire_fns.push(std.meta.ImplFn { name: "wire_encode_compact", overflow: .Default, body: build_struct_compact_encode(parsed, mut b, u) })
+        wire_fns.push(std.meta.ImplFn { name: "wire_decode_compact", overflow: .Default, body: build_struct_compact_decode(s, parsed, mut b, u) })
+    }
+
+    let items: Vec<std.meta.Item> = [
+        .Impl { trait_def: s.trait_def, self_type: self_ty, fns: [] },
+        .Impl { trait_def: u.wire_codec, self_type: self_ty, fns: wire_fns },
+    ]
+    std.meta.items(b, items)
+}
