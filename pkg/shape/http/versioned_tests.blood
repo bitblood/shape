@@ -1,0 +1,324 @@
+namespace shape_http_versioned_tests
+
+// =========================================================================
+// Stage I5 (HTTP / OpenAPI): Versioned V1 / V2 User routes mounted in one app
+// =========================================================================
+
+@derive(shape.Versioned)
+@shape.Versioned(name: "accounts.user", version: 2)
+pub struct User {
+    @shape.Versioned(id: 1, min_len: 2)
+    pub name: str
+
+    @shape.Versioned(id: 3, min: 18)
+    pub age: u8
+
+    @shape.Versioned(name: "age", version: 2, min: 21)
+    pub age_new: u8
+
+    @shape.Versioned(id: 4, since: 2)
+    pub roles: Vec<str> = []
+}
+
+@derive(shape.http.Api)
+pub service UsersV1 {
+    /// Create a user under the V1 contract (min age 18).
+    @http.post(path: "/", status: 201)
+    fn create(body: User.V1) -> User.V1
+
+    /// Fetch a V1 user by ID.
+    @http.get(path: "/{id}")
+    fn show(id: u8) -> User.V1
+}
+
+@derive(shape.http.Api)
+pub service UsersV2 {
+    /// Create a user under the V2 contract (min age 21, roles).
+    @http.post(path: "/", status: 201)
+    fn create(body: User.V2) -> User.V2
+
+    /// Fetch a V2 user by ID.
+    @http.get(path: "/{id}")
+    fn show(id: u8) -> User.V2
+
+    /// Create a V2 user with custom header via http.With<User.V2>.
+    @http.post(path: "/wrapped")
+    fn create_wrapped(body: User.V2) -> http.With<User.V2>
+}
+
+@derive(shape.http.Api)
+pub service AccountsApi {
+    @http.mount(path: "/v1/users")
+    fn v1(mut at: http.At<UsersV1.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/v2/users")
+    fn v2(mut at: http.At<UsersV2.Http.Routes>) -> http.Response
+}
+
+priv service HandlerProbe {
+    fn record_v1()
+    fn record_v2()
+    fn v1_creates() -> u64
+    fn v2_creates() -> u64
+}
+
+priv layer ProbeLive: HandlerProbe {
+    let v1_hits: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let v2_hits: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn record_v1() { let _ = v1_hits.fetch_add(1, .AcqRel) }
+    fn record_v2() { let _ = v2_hits.fetch_add(1, .AcqRel) }
+    fn v1_creates() -> u64 { v1_hits.load(.Acquire) }
+    fn v2_creates() -> u64 { v2_hits.load(.Acquire) }
+}
+
+priv layer UsersV1Live: UsersV1 needs { HandlerProbe } {
+    fn create(body: User.V1) -> User.V1 {
+        HandlerProbe.record_v1()
+        body.clone()
+    }
+
+    fn show(id: u8) -> User.V1 {
+        if id == 1 {
+            User.V1 { name: "Ada", age: 19 }
+        } else {
+            // Violates V1 min: 18
+            User.V1 { name: "Ada", age: 17 }
+        }
+    }
+}
+
+priv layer UsersV2Live: UsersV2 needs { HandlerProbe } {
+    fn create(body: User.V2) -> User.V2 {
+        HandlerProbe.record_v2()
+        body.clone()
+    }
+
+    fn show(id: u8) -> User.V2 {
+        if id == 1 {
+            User.V2 { name: "Ada", age: 25, roles: ["editor"] }
+        } else {
+            // Valid in V1, invalid in V2 (min: 21)
+            User.V2 { name: "Ada", age: 19, roles: [] }
+        }
+    }
+
+    fn create_wrapped(body: User.V2) -> http.With<User.V2> {
+        let out = if body.name == "break" {
+            User.V2 { name: "Ada", age: 19, roles: [] }
+        } else {
+            body.clone()
+        }
+        http.With.created(move out).with_header("X-Contract", "v2")
+    }
+}
+
+priv layer AccountsApiLive: AccountsApi needs { HandlerProbe } {
+    fn v1(mut at: http.At<UsersV1.Http.Routes>) -> http.Response {
+        provide { UsersV1Live } { UsersV1.Http.handle(mut at) }
+    }
+
+    fn v2(mut at: http.At<UsersV2.Http.Routes>) -> http.Response {
+        provide { UsersV2Live } { UsersV2.Http.handle(mut at) }
+    }
+}
+
+priv fn ref_key(ref_str: str) -> str {
+    let prefix = "#/components/schemas/"
+    assert ref_str.starts_with(prefix)
+    ref_str[prefix.len()..ref_str.len()].clone()
+}
+
+priv fn assert_v1_component(schema: std.json.Value) fails { std.NotFound } {
+    let props = schema.get("properties")?
+    assert props.get("name")?.get("minLength")?.as_u64() == .Some(2)
+    assert props.get("age")?.get("minimum")?.as_u64() == .Some(18)
+    assert props.get_view("roles").is_none()
+    assert props.get_view("age_new").is_none()
+    assert !std.json.encode(schema).contains("age_new")
+}
+
+priv fn assert_v2_component(schema: std.json.Value) fails { std.NotFound } {
+    let props = schema.get("properties")?
+    assert props.get("name")?.get("minLength")?.as_u64() == .Some(2)
+    assert props.get("age")?.get("minimum")?.as_u64() == .Some(21)
+    assert props.get("roles")?.get("type")?.as_str() == .Some("array")
+    assert props.get_view("age_new").is_none()
+    assert !std.json.encode(schema).contains("age_new")
+}
+
+test "I5 HTTP: mounted V1 and V2 routes enforce age 19, V2-only roles, and reject invalid outputs with 500" {
+    provide { ProbeLive, AccountsApiLive, AccountsApi.Http.App } {
+        let age19 = r#"{"name":"Ada","age":19}"#
+
+        // Age 19 succeeds with 201 on /v1/users and omits roles / age_new.
+        let v1_ok = http.call_req(http.TestReq.post("/v1/users").body_json(age19))
+        assert v1_ok.status == 201
+        assert v1_ok.content_type() == .Some("application/json")
+        assert v1_ok.body_text()? == age19
+        assert HandlerProbe.v1_creates() == 1
+
+        // V1 actively enforces min: 18 by rejecting age 17 with 422 at `/age` without running handler.
+        let v1_rej = http.call_req(http.TestReq.post("/v1/users").body_json(r#"{"name":"Ada","age":17}"#))
+        assert v1_rej.status == 422
+        let v1_err = v1_rej.json<shape.http.ValidationError>()?
+        assert v1_err.issues.len() == 1 && v1_err.issues[0].path == "/age" && v1_err.issues[0].code == .Min
+        assert HandlerProbe.v1_creates() == 1
+
+        // Age 19 fails with 422 at `/age` on /v2/users without running V2 handler.
+        let v2_rej = http.call_req(http.TestReq.post("/v2/users").body_json(age19))
+        assert v2_rej.status == 422
+        let err = v2_rej.json<shape.http.ValidationError>()?
+        assert err.parameter == "body"
+        assert err.issues.len() == 1
+        assert err.issues[0].path == "/age"
+        assert err.issues[0].code == .Min
+        assert HandlerProbe.v2_creates() == 0
+
+        // V2 accepts explicit roles, defaults missing roles to [], and rejects roles: null.
+        let v2_roles = http.call_req(http.TestReq.post("/v2/users").body_json(r#"{"name":"Ada","age":25,"roles":["editor"]}"#))
+        assert v2_roles.status == 201
+        assert v2_roles.body_text()? == r#"{"name":"Ada","age":25,"roles":["editor"]}"#
+
+        let v2_def = http.call_req(http.TestReq.post("/v2/users").body_json(r#"{"name":"Ada","age":21}"#))
+        assert v2_def.status == 201
+        assert v2_def.body_text()? == r#"{"name":"Ada","age":21,"roles":[]}"#
+
+        let v2_null = http.call_req(http.TestReq.post("/v2/users").body_json(r#"{"name":"Ada","age":25,"roles":null}"#))
+        assert v2_null.status == 422
+
+        // V1 ignores extra roles field and does not echo it.
+        let v1_extra = http.call_req(http.TestReq.post("/v1/users").body_json(r#"{"name":"Ada","age":22,"roles":["admin"]}"#))
+        assert v1_extra.status == 201
+        assert v1_extra.body_text()? == r#"{"name":"Ada","age":22}"#
+
+        // Valid GET responses succeed; invalid handler outputs return 500 without leaking payload.
+        let g1_ok = http.call_req(http.TestReq.get("/v1/users/1"))
+        assert g1_ok.status == 200 && g1_ok.body_text()? == age19
+
+        let g1_bad = http.call_req(http.TestReq.get("/v1/users/2"))
+        assert g1_bad.status == 500
+        assert !g1_bad.body_text()?.contains(r#""age":17"#)
+
+        let g2_ok = http.call_req(http.TestReq.get("/v2/users/1"))
+        assert g2_ok.status == 200 && g2_ok.body_text()? == r#"{"name":"Ada","age":25,"roles":["editor"]}"#
+
+        let g2_bad = http.call_req(http.TestReq.get("/v2/users/2"))
+        assert g2_bad.status == 500
+        assert !g2_bad.body_text()?.contains(r#""age":19"#)
+
+        // http.With<User.V2> valid returns 201; invalid output returns 500 before committing.
+        let w_ok = http.call_req(http.TestReq.post("/v2/users/wrapped").body_json(r#"{"name":"Grace","age":25,"roles":["ops"]}"#))
+        assert w_ok.status == 201
+        assert w_ok.body_text()? == r#"{"name":"Grace","age":25,"roles":["ops"]}"#
+
+        let w_bad = http.call_req(http.TestReq.post("/v2/users/wrapped").body_json(r#"{"name":"break","age":25}"#))
+        assert w_bad.status == 500
+        assert !w_bad.body_text()?.contains(r#""age":19"#)
+    }
+}
+
+test "I5 HTTP: OpenAPI separates V1 and V2 schemas without component name collisions" {
+    let doc = AccountsApi.Http.openapi()?
+    let paths = doc.get("paths")?
+    let schemas = doc.get("components")?.get("schemas")?
+
+    let v1_post = paths.get("/v1/users")?.get("post")?
+    let v2_post = paths.get("/v2/users")?.get("post")?
+    let v1_get = paths.get("/v1/users/{id}")?.get("get")?
+    let v2_get = paths.get("/v2/users/{id}")?.get("get")?
+
+    // Per-version endpoint summaries reflect each version's own doc comments.
+    assert v1_post.get("summary")?.as_str() == .Some("Create a user under the V1 contract (min age 18).")
+    assert v2_post.get("summary")?.as_str() == .Some("Create a user under the V2 contract (min age 21, roles).")
+
+    // Collect every request and response component reference across V1 and V2.
+    let v1_in_ref = v1_post.get("requestBody")?.get("content")?.get("application/json")?.get("schema")?.get("$$ref")?.as_str() ?? ""
+    let v1_out_ref = v1_post.get("responses")?.get("201")?.get("content")?.get("application/json")?.get("schema")?.get("$$ref")?.as_str() ?? ""
+    let v1_get_ref = v1_get.get("responses")?.get("200")?.get("content")?.get("application/json")?.get("schema")?.get("$$ref")?.as_str() ?? ""
+
+    let v2_in_ref = v2_post.get("requestBody")?.get("content")?.get("application/json")?.get("schema")?.get("$$ref")?.as_str() ?? ""
+    let v2_out_ref = v2_post.get("responses")?.get("201")?.get("content")?.get("application/json")?.get("schema")?.get("$$ref")?.as_str() ?? ""
+    let v2_get_ref = v2_get.get("responses")?.get("200")?.get("content")?.get("application/json")?.get("schema")?.get("$$ref")?.as_str() ?? ""
+
+    let keys: Vec<str> = [
+        ref_key(v1_in_ref),
+        ref_key(v1_out_ref),
+        ref_key(v1_get_ref),
+        ref_key(v2_in_ref),
+        ref_key(v2_out_ref),
+        ref_key(v2_get_ref),
+    ]
+
+    // Every component key is unique — zero collisions even though V1 & V2 share `accounts.user`.
+    let unique: Set<str> = Set.new()
+    for k in keys {
+        assert unique.insert(k.clone())
+    }
+    assert unique.len() == 6
+
+    // V1 schemas have age min 18 and NO `roles`; V2 schemas have age min 21 and `roles`.
+    assert_v1_component(schemas.get(keys[0])?)?
+    assert_v1_component(schemas.get(keys[1])?)?
+    assert_v1_component(schemas.get(keys[2])?)?
+    assert_v2_component(schemas.get(keys[3])?)?
+    assert_v2_component(schemas.get(keys[4])?)?
+    assert_v2_component(schemas.get(keys[5])?)?
+}
+
+priv fn run_v1_task_round() -> bool {
+    provide { ProbeLive, AccountsApiLive, AccountsApi.Http.App } {
+        let ok19 = http.call_req(http.TestReq.post("/v1/users").body_json(r#"{"name":"Ada","age":19}"#))
+        let bad17 = http.call_req(http.TestReq.post("/v1/users").body_json(r#"{"name":"Ada","age":17}"#))
+        let body_ok = (try ok19.body_text()) == .Ok(r#"{"name":"Ada","age":19}"#)
+        ok19.status == 201 && body_ok && bad17.status == 422 && HandlerProbe.v1_creates() == 1
+    }
+}
+
+priv fn run_v2_task_round() -> bool {
+    provide { ProbeLive, AccountsApiLive, AccountsApi.Http.App } {
+        let rej19 = http.call_req(http.TestReq.post("/v2/users").body_json(r#"{"name":"Ada","age":19}"#))
+        let ok25 = http.call_req(http.TestReq.post("/v2/users").body_json(r#"{"name":"Grace","age":25,"roles":["ops"]}"#))
+        let body_ok = (try ok25.body_text()) == .Ok(r#"{"name":"Grace","age":25,"roles":["ops"]}"#)
+        rej19.status == 422 && ok25.status == 201 && body_ok && HandlerProbe.v2_creates() == 1
+    }
+}
+
+test "I5 HTTP: interleaved V1/V2 requests show zero cross-version leakage and compat asymmetry" {
+    provide { ProbeLive, AccountsApiLive, AccountsApi.Http.App } {
+        for _ in 0..4 {
+            let r1 = http.call_req(http.TestReq.post("/v1/users").body_json(r#"{"name":"Ada","age":19}"#))
+            let r2 = http.call_req(http.TestReq.post("/v2/users").body_json(r#"{"name":"Ada","age":19}"#))
+            let r3 = http.call_req(http.TestReq.post("/v2/users").body_json(r#"{"name":"Grace","age":25,"roles":["lead"]}"#))
+            let r4 = http.call_req(http.TestReq.post("/v1/users").body_json(r#"{"name":"Grace","age":25,"roles":["lead"]}"#))
+            assert r1.status == 201 && r1.body_text()? == r#"{"name":"Ada","age":19}"#
+            assert r2.status == 422 && r2.json<shape.http.ValidationError>()?.issues[0].path == "/age"
+            assert r3.status == 201 && r3.body_text()? == r#"{"name":"Grace","age":25,"roles":["lead"]}"#
+            assert r4.status == 201 && r4.body_text()? == r#"{"name":"Grace","age":25}"#
+        }
+        // V1 handled 8 valid creates; V2 rejected all 4 age-19 calls before handler and handled 4 valid creates.
+        assert HandlerProbe.v1_creates() == 8
+        assert HandlerProbe.v2_creates() == 4
+    }
+
+    // Compat report confirms input (backward) vs output (forward) contract asymmetry.
+    let fwd = shape.compat.check<User.V1, User.V2>()?
+    let rev = shape.compat.check<User.V2, User.V1>()?
+    assert !fwd.backward && fwd.forward && !fwd.rewrite_safe
+    assert rev.backward && !rev.forward && !rev.rewrite_safe
+}
+
+test "I5 HTTP: concurrent VM fiber tasks isolate V1 and V2 requests" {
+    provide { std.tasks.Tasks.Deterministic } {
+        scope {
+            let t1 = fork { run_v1_task_round() }
+            let t2 = fork { run_v2_task_round() }
+            let t3 = fork { run_v1_task_round() }
+            let t4 = fork { run_v2_task_round() }
+            assert std.tasks.Task.join_ok(move t1)
+            assert std.tasks.Task.join_ok(move t2)
+            assert std.tasks.Task.join_ok(move t3)
+            assert std.tasks.Task.join_ok(move t4)
+        }
+    }
+}

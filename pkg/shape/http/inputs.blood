@@ -14,7 +14,15 @@ pub struct Input {
     pub schema: std.json.Value
 }
 
-/// The validated inputs of one endpoint, in the order of `http.ApiContract.endpoints`.
+/// The typed success response of one endpoint.
+pub struct Output {
+    pub media_type: str
+    /// When true, `schema` is placed in `components/schemas` as `OutputN` and referenced.
+    pub component: bool = false
+    pub schema: std.json.Value
+}
+
+/// The validated inputs and typed output of one endpoint, in the order of `http.ApiContract.endpoints`.
 pub struct RouteInputs {
     pub operation: str
     /// Unique in the document: a mounted operation starts with the names of its mounts.
@@ -22,6 +30,7 @@ pub struct RouteInputs {
     /// Path parameters of the enclosing mounts. Blood's contract leaves them out.
     pub inherited: Vec<Input> = []
     pub inputs: Vec<Input> = []
+    pub output: Option<Output> = .None
 }
 
 /// Collects the inputs of a service and of the services mounted in it.
@@ -54,6 +63,43 @@ pub fn begin_route(mut out: Inputs, operation: str) {
 pub fn route_input<T: shape.Describe>(mut out: Inputs, name: str) fails { shape.Error } {
     let input = Input { name: name.clone(), schema: shape.json_schema<T>()? }
     out.routes[out.routes.len() - 1].inputs.push(move input)
+}
+
+/// A typed JSON success response.
+pub fn route_output<T: shape.Describe>(mut out: Inputs) fails { shape.Error } {
+    let output = Output { media_type: "application/json", component: true, schema: shape.json_schema<T>()? }
+    out.routes[out.routes.len() - 1].output = .Some(move output)
+}
+
+/// A plain text success response (`str` or `http.With<str>`).
+pub fn route_text_output(mut out: Inputs) {
+    let output = Output { media_type: "text/plain", component: false, schema: api_object("type", api_text("string")) }
+    out.routes[out.routes.len() - 1].output = .Some(move output)
+}
+
+/// A binary success response (`Vec<u8>` or `http.With<Vec<u8>>`).
+pub fn route_bytes_output(mut out: Inputs) {
+    let schema = std.json.object()
+    put(mut schema, "type", api_text("string"))
+    put(mut schema, "format", api_text("binary"))
+    let output = Output { media_type: "application/octet-stream", component: false, schema: schema.finish() }
+    out.routes[out.routes.len() - 1].output = .Some(move output)
+}
+
+/// Validate a typed JSON response read-only before committing it; return a safe 500 on violation.
+pub fn response_json<T: std.Json + shape.Validate>(status: u16, value: T) -> http.Response {
+    if (try shape.validate_with(value, shape.Limits.default())).is_err() {
+        return http.problem(500, "internal server error")
+    }
+    http.internal.response_json<T>(status, value)
+}
+
+/// Validate a typed `http.With<T>` JSON response read-only before committing it; return a safe 500 on violation.
+pub fn with_json<T: std.Json + shape.Validate>(move w: http.With<T>) -> http.Response {
+    if (try shape.validate_with(w.body, shape.Limits.default())).is_err() {
+        return http.problem(500, "internal server error")
+    }
+    http.internal.with_json<T>(move w)
 }
 
 /// A query struct or a form.
@@ -206,8 +252,14 @@ priv fn Kind.noun(kind: Kind) -> str {
 /// The JSON body, decoded once. Issues keep the field and the byte offset of `shape.parse`.
 pub fn body<T: std.Json>(req: http.Request, parameter: str) -> T fails { http.Answered } {
     require_body(req)?
-    std.json.decode_bytes<T>(req.body_bytes()) catch {
-        bad => fail invalid(parameter, shape.Error.from_json_bad(bad, shape.Limits.default().max_path_bytes)),
+    let bytes = req.body_bytes()
+    let limits = shape.Limits.default()
+    if bytes.len() > limits.max_input_bytes {
+        let err = shape.Error.single("", .LimitExceeded, "Input must contain at most ${limits.max_input_bytes} bytes")
+        fail invalid(parameter, move err)
+    }
+    std.json.decode_bytes<T>(bytes) catch {
+        bad => fail invalid(parameter, shape.Error.from_json_bad(bad, limits.max_path_bytes)),
     }
 }
 

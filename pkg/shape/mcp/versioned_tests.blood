@@ -1,0 +1,358 @@
+namespace shape_mcp_versioned_tests
+
+// =========================================================================
+// Stage I5 (MCP): Versioned V1 / V2 User contracts over MCP tools/list and tools/call
+// =========================================================================
+
+// Single versioned struct with V1 (age min: 18, no roles) and V2 (age min: 21, roles: Vec<str> = []).
+@derive(shape.Versioned)
+@shape.Versioned(name: "accounts.user", version: 2)
+pub struct User {
+    @shape.Versioned(id: 1, min_len: 2)
+    pub name: str
+
+    @shape.Versioned(id: 3, min: 18)
+    pub age: u8
+
+    @shape.Versioned(name: "age", version: 2, min: 21)
+    pub age_new: u8
+
+    @shape.Versioned(id: 4, since: 2)
+    pub roles: Vec<str> = []
+}
+
+@derive(shape.mcp.Tools)
+pub service Accounts {
+    /// Register a user under the V1 contract (age >= 18, no roles).
+    @shape.mcp.tool(title: "Register User V1", output_schema: true)
+    fn register_user_v1(user: User.V1) -> User.V1
+
+    /// Register a user under the V2 contract (age >= 21, optional roles).
+    @shape.mcp.tool(title: "Register User V2", output_schema: true)
+    fn register_user_v2(user: User.V2) -> User.V2
+
+    /// Fetch a V1 user by ID to verify V1 output validation.
+    @shape.mcp.tool(title: "Fetch User V1", read_only: true, output_schema: true)
+    fn fetch_user_v1(id: u64) -> User.V1
+
+    /// Fetch a V2 user by ID to verify V2 output validation rejects age 19.
+    @shape.mcp.tool(title: "Fetch User V2", read_only: true, output_schema: true)
+    fn fetch_user_v2(id: u64) -> User.V2
+}
+
+priv service CallCounter {
+    fn v1_calls() -> u64
+    fn v2_calls() -> u64
+}
+
+priv layer AccountsLive: Accounts, CallCounter {
+    let v1_count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let v2_count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn register_user_v1(user: User.V1) -> User.V1 {
+        let _ = v1_count.fetch_add(1, .AcqRel)
+        user.clone()
+    }
+
+    fn register_user_v2(user: User.V2) -> User.V2 {
+        let _ = v2_count.fetch_add(1, .AcqRel)
+        user.clone()
+    }
+
+    fn fetch_user_v1(id: u64) -> User.V1 {
+        if id == 1 {
+            User.V1 { name: "Ada", age: 19 }
+        } else {
+            // Violates V1 min: 18
+            User.V1 { name: "Ada", age: 17 }
+        }
+    }
+
+    fn fetch_user_v2(id: u64) -> User.V2 {
+        if id == 1 {
+            User.V2 { name: "Ada", age: 25, roles: ["editor"] }
+        } else {
+            // Valid under V1, violates V2 min: 21
+            User.V2 { name: "Ada", age: 19, roles: [] }
+        }
+    }
+
+    fn v1_calls() -> u64 { v1_count.load(.Acquire) }
+    fn v2_calls() -> u64 { v2_count.load(.Acquire) }
+}
+
+priv fn make_pair() -> mcp.testing.Pair needs { shape.mcp.App } fails { mcp.Error, mcp.client.Error } {
+    let catalog = mcp.Catalog.new(tools: shape.mcp.App.tools()?)?
+    let session = mcp.Session.new(mcp.Session.Config.new("accounts", "0.4.0"), move catalog)?
+    let client = mcp.client.Client.new(mcp.client.Client.Config.new("test-client", "1.0.0"))?
+    let pair = mcp.testing.Pair.new(move client, move session)
+    let _ = pair.client.start()?
+    let _ = pair.pump()
+    pair
+}
+
+priv fn call_tool(
+    mut pair: mcp.testing.Pair,
+    name: str,
+    raw_args: str,
+) -> Option<mcp.client.ToolResult> needs { shape.mcp.App } fails { mcp.Error, mcp.client.Error } {
+    let args = mcp.JsonObject.parse(raw_args)?
+    let _ = pair.client.call_tool(name, .Some(args))?
+    let step1 = pair.pump()
+    for ev in step1.server_events {
+        if ev is .CallTool(call) {
+            let reply = shape.mcp.App.call(call.name, call.arguments_raw)
+            let _ = pair.server.reply_tool(call.id, move reply)
+        }
+    }
+    let step2 = pair.pump()
+    for ev in step2.client_events {
+        if ev is .Response { response: .CallTool { outcome: .Complete { result } }, .. } {
+            return .Some(result.clone())
+        }
+    }
+    .None
+}
+
+priv fn result_text(res: mcp.client.ToolResult) -> str {
+    if res.content.len() == 0 { return "" }
+    if res.content[0] is .Text { text } { text.clone() } else { "" }
+}
+
+priv fn find_tool(tools: [mcp.client.Tool], name: str) -> Option<mcp.client.Tool> {
+    for t in tools {
+        if t.name == name { return .Some(t.clone()) }
+    }
+    .None
+}
+
+priv fn has_finding_at(
+    findings: [shape.compat.Finding],
+    code: shape.compat.FindingCode,
+    dir: shape.compat.Direction,
+    path: str,
+) -> bool {
+    for f in findings {
+        if f.code == code && f.direction == dir && f.path == path {
+            return true
+        }
+    }
+    false
+}
+
+priv fn assert_v1_schema(schema: std.json.Value) fails { std.NotFound } {
+    let props = schema.get("properties")?
+    assert props.get("name")?.get("minLength")?.as_u64() == .Some(2)
+    assert props.get("age")?.get("minimum")?.as_u64() == .Some(18)
+    assert props.get_view("roles").is_none()
+    assert props.get_view("age_new").is_none()
+    assert !std.json.encode(schema).contains("age_new")
+}
+
+priv fn assert_v2_schema(schema: std.json.Value) fails { std.NotFound } {
+    let props = schema.get("properties")?
+    assert props.get("name")?.get("minLength")?.as_u64() == .Some(2)
+    assert props.get("age")?.get("minimum")?.as_u64() == .Some(21)
+    assert props.get("roles")?.get("type")?.as_str() == .Some("array")
+    assert props.get_view("age_new").is_none()
+    assert !std.json.encode(schema).contains("age_new")
+}
+
+test "I5 MCP: tools/list publishes distinct V1 and V2 inputSchema, outputSchema, and docs" {
+    provide { AccountsLive, Accounts.Mcp.App } {
+        let pair = make_pair()?
+        let _ = pair.client.list_tools_page()?
+        let pumped = pair.pump()
+        let page_opt: Option<mcp.client.ToolPage> = .None
+        for ev in pumped.client_events {
+            if ev is .Response { response: .Tools { page }, .. } {
+                page_opt = .Some(page.clone())
+            }
+        }
+        let .Some(page) = page_opt else { assert false; return }
+        assert page.tools.len() == 4
+
+        let .Some(t1) = find_tool(page.tools, "register_user_v1") else { assert false; return }
+        assert t1.title == .Some("Register User V1")
+        assert t1.description == .Some("Register a user under the V1 contract (age >= 18, no roles).")
+        assert_v1_schema(std.json.Value.parse(t1.input_schema.as_str())?)?
+        let .Some(t1_out) = t1.output_schema else { assert false; return }
+        assert_v1_schema(std.json.Value.parse(t1_out.as_str())?)?
+
+        let .Some(t2) = find_tool(page.tools, "register_user_v2") else { assert false; return }
+        assert t2.title == .Some("Register User V2")
+        assert t2.description == .Some("Register a user under the V2 contract (age >= 21, optional roles).")
+        assert_v2_schema(std.json.Value.parse(t2.input_schema.as_str())?)?
+        let .Some(t2_out) = t2.output_schema else { assert false; return }
+        assert_v2_schema(std.json.Value.parse(t2_out.as_str())?)?
+
+        // Read-only fetch tools also publish version-accurate output schemas and docs.
+        let .Some(f1) = find_tool(page.tools, "fetch_user_v1") else { assert false; return }
+        assert f1.description == .Some("Fetch a V1 user by ID to verify V1 output validation.")
+        let .Some(f1_out) = f1.output_schema else { assert false; return }
+        assert_v1_schema(std.json.Value.parse(f1_out.as_str())?)?
+
+        let .Some(f2) = find_tool(page.tools, "fetch_user_v2") else { assert false; return }
+        assert f2.description == .Some("Fetch a V2 user by ID to verify V2 output validation rejects age 19.")
+        let .Some(f2_out) = f2.output_schema else { assert false; return }
+        assert_v2_schema(std.json.Value.parse(f2_out.as_str())?)?
+    }
+}
+
+test "I5 MCP: age 19 accepted in V1 and rejected at /age in V2; V2-only roles and bound output checks" {
+    provide { AccountsLive, Accounts.Mcp.App } {
+        let pair = make_pair()?
+        let age19 = r#"{"name":"Ada","age":19}"#
+
+        // V1 accepts age 19 and emits no `roles` or `age_new`.
+        let .Some(v1_ok) = call_tool(mut pair, "register_user_v1", age19)? else { assert false; return }
+        assert !v1_ok.is_error
+        assert result_text(v1_ok) == age19
+        let .Some(v1_sc) = v1_ok.structured else { assert false; return }
+        assert v1_sc.as_str() == age19
+        assert !v1_sc.as_str().contains("roles")
+        assert !v1_sc.as_str().contains("age_new")
+        assert CallCounter.v1_calls() == 1
+
+        // V1 actively enforces min: 18 by rejecting age 17 at `/age` without invoking handler.
+        let .Some(v1_rej) = call_tool(mut pair, "register_user_v1", r#"{"name":"Ada","age":17}"#)? else { assert false; return }
+        assert v1_rej.is_error && v1_rej.structured.is_none()
+        let v1_rej_msg = result_text(v1_rej)
+        assert v1_rej_msg.contains(r#""path":"/age""#) && v1_rej_msg.contains(r#""code":"min""#)
+        assert CallCounter.v1_calls() == 1
+
+        // V2 rejects age 19 at `/age` with code `min` without invoking handler.
+        let .Some(v2_rej) = call_tool(mut pair, "register_user_v2", age19)? else { assert false; return }
+        assert v2_rej.is_error
+        assert v2_rej.structured.is_none()
+        let rej_msg = result_text(v2_rej)
+        assert rej_msg.contains(r#""path":"/age""#) && rej_msg.contains(r#""code":"min""#)
+        assert !rej_msg.contains("age_new")
+        assert CallCounter.v2_calls() == 0
+
+        // V2 accepts roles and defaults omitted roles to []; rejects explicit roles: null.
+        let .Some(v2_roles) = call_tool(mut pair, "register_user_v2", r#"{"name":"Ada","age":25,"roles":["editor"]}"#)? else { assert false; return }
+        assert !v2_roles.is_error
+        assert result_text(v2_roles) == r#"{"name":"Ada","age":25,"roles":["editor"]}"#
+
+        let .Some(v2_def) = call_tool(mut pair, "register_user_v2", r#"{"name":"Ada","age":21}"#)? else { assert false; return }
+        assert !v2_def.is_error
+        assert result_text(v2_def) == r#"{"name":"Ada","age":21,"roles":[]}"#
+
+        let .Some(v2_null) = call_tool(mut pair, "register_user_v2", r#"{"name":"Ada","age":25,"roles":null}"#)? else { assert false; return }
+        assert v2_null.is_error && v2_null.structured.is_none()
+        assert CallCounter.v2_calls() == 2
+
+        // V1 skips unknown `roles` cleanly and never echoes it.
+        let .Some(v1_extra) = call_tool(mut pair, "register_user_v1", r#"{"name":"Ada","age":22,"roles":["admin"]}"#)? else { assert false; return }
+        assert !v1_extra.is_error
+        assert result_text(v1_extra) == r#"{"name":"Ada","age":22}"#
+
+        // Output validation enforces each version's own min age: 19 passes V1, fails V2 at `/age`.
+        let .Some(out_v1_ok) = call_tool(mut pair, "fetch_user_v1", r#"{"id":1}"#)? else { assert false; return }
+        assert !out_v1_ok.is_error && result_text(out_v1_ok) == age19
+
+        let .Some(out_v1_bad) = call_tool(mut pair, "fetch_user_v1", r#"{"id":2}"#)? else { assert false; return }
+        assert out_v1_bad.is_error && out_v1_bad.structured.is_none()
+        assert result_text(out_v1_bad).contains(r#""path":"/age""#)
+
+        let .Some(out_v2_ok) = call_tool(mut pair, "fetch_user_v2", r#"{"id":1}"#)? else { assert false; return }
+        assert !out_v2_ok.is_error && result_text(out_v2_ok) == r#"{"name":"Ada","age":25,"roles":["editor"]}"#
+
+        let .Some(out_v2_bad) = call_tool(mut pair, "fetch_user_v2", r#"{"id":2}"#)? else { assert false; return }
+        assert out_v2_bad.is_error && out_v2_bad.structured.is_none()
+        let out_v2_msg = result_text(out_v2_bad)
+        assert out_v2_msg.starts_with("output validation failed: ")
+        assert out_v2_msg.contains(r#""path":"/age""#) && out_v2_msg.contains(r#""code":"min""#)
+        assert !out_v2_msg.contains(r#""age":19"#)
+    }
+}
+
+priv fn find_pipelined_result(
+    events: [mcp.client.Event],
+    target: mcp.client.CallId,
+) -> Option<mcp.client.ToolResult> {
+    for ev in events {
+        if ev is .Response { call, response: .CallTool { outcome: .Complete { result } } } {
+            if call == target {
+                return .Some(result.clone())
+            }
+        }
+    }
+    .None
+}
+
+test "I5 MCP: interleaved and pipelined V1/V2 calls show zero cross-version leakage" {
+    provide { AccountsLive, Accounts.Mcp.App } {
+        let pair = make_pair()?
+
+        // Queue 4 in-flight calls across V1 and V2 simultaneously, then reply in reverse order.
+        let id_v1_19 = pair.client.call_tool("register_user_v1", .Some(mcp.JsonObject.parse(r#"{"name":"Ada","age":19}"#)?))?
+        let id_v2_19 = pair.client.call_tool("register_user_v2", .Some(mcp.JsonObject.parse(r#"{"name":"Ada","age":19}"#)?))?
+        let id_v2_25 = pair.client.call_tool("register_user_v2", .Some(mcp.JsonObject.parse(r#"{"name":"Grace","age":25,"roles":["lead"]}"#)?))?
+        let id_v1_25 = pair.client.call_tool("register_user_v1", .Some(mcp.JsonObject.parse(r#"{"name":"Grace","age":25,"roles":["lead"]}"#)?))?
+
+        let step1 = pair.pump()
+        let call_count: u64 = 0
+        // Reply in reverse order to stress per-call isolation.
+        for rev in 0..step1.server_events.len() {
+            let ev = step1.server_events[step1.server_events.len() - 1 - rev]
+            if ev is .CallTool(call) {
+                call_count += 1
+                let reply = shape.mcp.App.call(call.name, call.arguments_raw)
+                let _ = pair.server.reply_tool(call.id, move reply)
+            }
+        }
+        assert call_count == 4
+
+        let step2 = pair.pump()
+        let .Some(r_v1_19) = find_pipelined_result(step2.client_events, id_v1_19) else { assert false; return }
+        let .Some(r_v2_19) = find_pipelined_result(step2.client_events, id_v2_19) else { assert false; return }
+        let .Some(r_v2_25) = find_pipelined_result(step2.client_events, id_v2_25) else { assert false; return }
+        let .Some(r_v1_25) = find_pipelined_result(step2.client_events, id_v1_25) else { assert false; return }
+
+        assert !r_v1_19.is_error && result_text(r_v1_19) == r#"{"name":"Ada","age":19}"#
+        assert r_v2_19.is_error && result_text(r_v2_19).contains(r#""path":"/age""#)
+        assert !r_v2_25.is_error && result_text(r_v2_25) == r#"{"name":"Grace","age":25,"roles":["lead"]}"#
+        assert !r_v1_25.is_error && result_text(r_v1_25) == r#"{"name":"Grace","age":25}"#
+
+        // Additional alternating rounds remain deterministic and isolated.
+        for _ in 0..3 {
+            let .Some(a) = call_tool(mut pair, "register_user_v1", r#"{"name":"Lin","age":19}"#)? else { assert false; return }
+            let .Some(b) = call_tool(mut pair, "register_user_v2", r#"{"name":"Lin","age":19}"#)? else { assert false; return }
+            let .Some(c) = call_tool(mut pair, "register_user_v2", r#"{"name":"Lin","age":21}"#)? else { assert false; return }
+            assert !a.is_error && !result_text(a).contains("roles")
+            assert b.is_error && result_text(b).contains(r#""path":"/age""#)
+            assert !c.is_error && result_text(c) == r#"{"name":"Lin","age":21,"roles":[]}"#
+        }
+    }
+}
+
+test "I5 MCP: shape.compat.check distinguishes V1->V2 input tightening from V2->V1 output relaxation" {
+    // Direction 1 (V1 -> V2): old V1 client sending input to new V2 server vs old V1 reader reading V2 output.
+    let v1_to_v2 = shape.compat.check<User.V1, User.V2>()?
+    assert !v1_to_v2.passed
+    assert !v1_to_v2.backward
+    assert v1_to_v2.forward
+    assert !v1_to_v2.rewrite_safe
+    assert has_finding_at(v1_to_v2.findings.view_of(), .RuleTightened, .Backward, "/age")
+    assert has_finding_at(v1_to_v2.findings.view_of(), .FieldAdded, .Backward, "/roles")
+    assert has_finding_at(v1_to_v2.findings.view_of(), .RewriteWouldLoseData, .Forward, "/roles")
+
+    // Direction 2 (V2 -> V1): V2 client reading V1 server output fails forward validation at /age.
+    let v2_to_v1 = shape.compat.check<User.V2, User.V1>()?
+    assert v2_to_v1.passed
+    assert v2_to_v1.backward
+    assert !v2_to_v1.forward
+    assert !v2_to_v1.rewrite_safe
+    assert has_finding_at(v2_to_v1.findings.view_of(), .RuleRelaxed, .Forward, "/age")
+    assert has_finding_at(v2_to_v1.findings.view_of(), .FieldRemoved, .Forward, "/roles")
+    assert has_finding_at(v2_to_v1.findings.view_of(), .RewriteWouldLoseData, .Backward, "/roles")
+
+    // Forward policy explicitly catches the reverse output mismatch.
+    let d1 = shape.describe<User.V1>()?
+    let d2 = shape.describe<User.V2>()?
+    let rev_fwd = shape.compat.check_with(d2, d1, .Forward, .None)
+    assert !rev_fwd.passed
+    assert !rev_fwd.forward
+}

@@ -104,4 +104,8 @@ test "output_schema and validate_output refuse unit and raw mcp.Tool.Result" {
     assert verdict([], [arg("output_schema", .Bool { value: false }), arg("validate_output", .Bool { value: false })], "shape.mcp.tool", 3) == "ok"
     // Struct return type (id 1) is allowed
     assert verdict([], [arg("output_schema", .Bool { value: true }), arg("validate_output", .Bool { value: true })], "shape.mcp.tool", 1) == "ok"
+    assert verdict([], [arg("output_schema", .Bool { value: true })], "shape.mcp.tool", 1) == "ok"
+    // Disabling validate_output while publishing output_schema is refused
+    assert verdict([], [arg("output_schema", .Bool { value: true }), arg("validate_output", .Bool { value: false })], "shape.mcp.tool", 1)
+        == "op: `validate_output: false` cannot be combined with `output_schema: true`"
 }

@@ -4,9 +4,9 @@ namespace shape_mcp_test
 
 @derive(shape.Schema)
 pub struct Member {
-    @shape.Str(trim: true, min_len: 2)
+    @shape.str(trim, min_len: 2)
     pub name: str
-    @shape.Number(min: 18)
+    @shape.number(min: 18)
     pub age: u8
 }
 
@@ -62,10 +62,10 @@ pub layer DirectoryLive: Directory {
         if id == 1 {
             Member { name: "Ada", age: 36 }
         } else if id == 2 {
-            // Violates @shape.Str(min_len: 2)
+            // Violates @shape.str(min_len: 2)
             Member { name: "A", age: 36 }
         } else {
-            // Violates @shape.Number(min: 18)
+            // Violates @shape.number(min: 18)
             Member { name: "Bob", age: 12 }
         }
     }
@@ -307,5 +307,212 @@ test "MCP enforces 8 MiB input size limit consistently for single-record and mul
         assert named_msg.contains(r#""code":"limit_exceeded""#)
         assert named_msg.contains("8388608 bytes")
         assert rec_msg == named_msg
+    }
+}
+
+// --- I1 & I2: Bound outputSchema + validation, result shapes, and protocol revisions ---
+
+@derive(shape.Schema)
+pub struct Team {
+    @shape.str(min_len: 2)
+    pub title: str
+    pub lead: Member
+}
+
+@derive(shape.mcp.Tools)
+pub service Contracts {
+    /// Return a member; output_schema alone binds read-only validation.
+    @shape.mcp.tool(output_schema: true)
+    fn profile(bad_name: bool) -> Member
+
+    /// Return a nested team record.
+    @shape.mcp.tool(output_schema: true)
+    fn team(bad_nested: bool) -> Team
+
+    /// Return an optional member (object or explicit null).
+    @shape.mcp.tool(output_schema: true)
+    fn maybe_member(present: bool) -> Option<Member>
+
+    /// Return an array of members.
+    @shape.mcp.tool(output_schema: true)
+    fn members() -> Vec<Member>
+
+    /// Return a numeric count.
+    @shape.mcp.tool(output_schema: true)
+    fn count() -> i64
+
+    /// Explicit plain text return.
+    fn plain_text() -> str
+
+    /// Manual mcp.Tool.Result return.
+    fn manual_result() -> mcp.Tool.Result
+
+    /// Empty unit return.
+    fn empty_done()
+}
+
+pub layer ContractsLive: Contracts {
+    fn profile(bad_name: bool) -> Member {
+        if bad_name { Member { name: "A", age: 36 } } else { Member { name: "Ada", age: 36 } }
+    }
+    fn team(bad_nested: bool) -> Team {
+        if bad_nested {
+            Team { title: "Core", lead: Member { name: "A", age: 36 } }
+        } else {
+            Team { title: "Core", lead: Member { name: "Ada", age: 36 } }
+        }
+    }
+    fn maybe_member(present: bool) -> Option<Member> {
+        if present { .Some(Member { name: "Ada", age: 36 }) } else { .None }
+    }
+    fn members() -> Vec<Member> { [Member { name: "Ada", age: 36 }] }
+    fn count() -> i64 { 7 }
+    fn plain_text() -> str { "plain hello" }
+    fn manual_result() -> mcp.Tool.Result { mcp.Tool.Result.text("manual ok") }
+    fn empty_done() {}
+}
+
+test "I1 output_schema alone binds read-only validation and keeps text, manual, and unit returns" {
+    provide { ContractsLive, Contracts.Mcp.App } {
+        let pair = make_pair()?
+
+        // Valid object result emits structuredContent and matching text fallback.
+        let .Some(ok_prof) = call_over_pair(mut pair, "profile", .Some(mcp.JsonObject.parse(r#"{"bad_name":false}"#)?))? else { assert(false); return }
+        assert !ok_prof.is_error
+        assert client_text_of(ok_prof) == r#"{"name":"Ada","age":36}"#
+        let .Some(ok_sc) = ok_prof.structured else { assert(false); return }
+        assert ok_sc.as_str() == r#"{"name":"Ada","age":36}"#
+
+        // Invalid {"name":"A"} with output_schema: true alone MUST fail without structuredContent or leaked payload.
+        let .Some(bad_prof) = call_over_pair(mut pair, "profile", .Some(mcp.JsonObject.parse(r#"{"bad_name":true}"#)?))? else { assert(false); return }
+        assert bad_prof.is_error
+        assert bad_prof.structured.is_none()
+        let bad_msg = client_text_of(bad_prof)
+        assert bad_msg.starts_with("output validation failed: ")
+        assert bad_msg.contains(r#""path":"/name""#) && bad_msg.contains(r#""code":"min_len""#)
+        assert !bad_msg.contains(r#""name":"A""#)
+
+        // Valid and invalid nested record.
+        let .Some(ok_team) = call_over_pair(mut pair, "team", .Some(mcp.JsonObject.parse(r#"{"bad_nested":false}"#)?))? else { assert(false); return }
+        assert !ok_team.is_error && ok_team.structured.is_some()
+        let .Some(bad_team) = call_over_pair(mut pair, "team", .Some(mcp.JsonObject.parse(r#"{"bad_nested":true}"#)?))? else { assert(false); return }
+        assert bad_team.is_error
+        assert bad_team.structured.is_none()
+        assert client_text_of(bad_team).contains(r#""path":"/lead/name""#)
+
+        // Explicit text, manual mcp.Tool.Result, and empty () returns stay clean.
+        let .Some(txt) = call_over_pair(mut pair, "plain_text")? else { assert(false); return }
+        assert !txt.is_error && txt.structured.is_none() && client_text_of(txt) == "plain hello"
+        let .Some(man) = call_over_pair(mut pair, "manual_result")? else { assert(false); return }
+        assert !man.is_error && man.structured.is_none() && client_text_of(man) == "manual ok"
+        let .Some(done) = call_over_pair(mut pair, "empty_done")? else { assert(false); return }
+        assert !done.is_error && done.structured.is_none() && done.content.len() == 0
+    }
+}
+
+priv fn session_call_frame(
+    mut session: mcp.Session,
+    raw_request: str,
+) -> std.json.Value needs { shape.mcp.App } fails { std.Malformed, std.json.Bad } {
+    let (event, _) = mcp.testing.feed_one(mut session, raw_request)
+    if move event is .Some(.CallTool(call)) {
+        let _ = session.reply_tool(call.id, shape.mcp.App.call(call.name, call.arguments_raw))
+    }
+    let out = session.take_outbound()
+    assert out.len() == 1
+    let text = out[0].bytes.to_str()?
+    std.json.Value.parse(text)?
+}
+
+priv fn assert_revision_shapes(mut session: mcp.Session, modern: bool) needs { shape.mcp.App } fails { std.Malformed, std.json.Bad, std.NotFound } {
+    let modern_meta = r#"{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#
+    let meta = if modern { ",\"_meta\":$modern_meta" } else { "" }
+
+    // 1. tools/list publishes outputSchema for object, array, number, and optional/null results.
+    let list_req = if modern {
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\",\"params\":{\"_meta\":$modern_meta}}"
+    } else {
+        r#"{"jsonrpc":"2.0","id":10,"method":"tools/list"}"#
+    }
+    let (_, list_frames) = mcp.testing.feed_one(mut session, list_req)
+    assert list_frames.len() == 1
+    let list_doc = std.json.Value.parse(std.bytes.to_str(list_frames[0])?)?
+    let tools = list_doc.get("result")?.get("tools")?
+    assert tools.len() == 8
+
+    // 2. Object result.
+    let obj_doc = session_call_frame(mut session, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"profile\",\"arguments\":{\"bad_name\":false}$meta}}")?
+    let obj_res = obj_doc.get("result")?
+    assert obj_res.get("structuredContent")?.get("name")?.as_str() == .Some("Ada")
+    assert obj_res.get("content")?.at(0)?.get("text")?.as_str() == .Some(r#"{"name":"Ada","age":36}"#)
+
+    // 3. Array result.
+    let arr_doc = session_call_frame(mut session, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"members\",\"arguments\":{}$meta}}")?
+    let arr_res = arr_doc.get("result")?
+    assert arr_res.get("structuredContent")?.at(0)?.get("name")?.as_str() == .Some("Ada")
+    assert arr_res.get("content")?.at(0)?.get("text")?.as_str() == .Some(r#"[{"name":"Ada","age":36}]"#)
+
+    // 4. Number result.
+    let num_doc = session_call_frame(mut session, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"count\",\"arguments\":{}$meta}}")?
+    let num_res = num_doc.get("result")?
+    assert num_res.get("structuredContent")?.as_i64() == .Some(7)
+    assert num_res.get("content")?.at(0)?.get("text")?.as_str() == .Some("7")
+
+    // 5. Explicit null result (Option<Member>.None) distinguishes null from absent structuredContent.
+    let null_doc = session_call_frame(mut session, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"maybe_member\",\"arguments\":{\"present\":false}$meta}}")?
+    let null_res = null_doc.get("result")?
+    assert null_res.get_view("structuredContent").is_some()
+    assert null_res.get("structuredContent")?.is_null()
+    assert null_res.get("content")?.at(0)?.get("text")?.as_str() == .Some("null")
+
+    // 6. Invalid output fails with isError: true and omits structuredContent on every revision.
+    let err_doc = session_call_frame(mut session, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"profile\",\"arguments\":{\"bad_name\":true}$meta}}")?
+    let err_res = err_doc.get("result")?
+    assert err_res.get("isError")?.as_bool() == .Some(true)
+    assert err_res.get_view("structuredContent").is_none()
+}
+
+test "I2 discovery and typed calls across 2025-06-18, 2025-11-25, and 2026-07-28 revisions" {
+    provide { ContractsLive, Contracts.Mcp.App } {
+        // Handshake-era revisions: 2025-06-18 and 2025-11-25.
+        for rev in ["2025-06-18", "2025-11-25"] {
+            let catalog = mcp.Catalog.new(tools: shape.mcp.App.tools()?)?
+            let session = mcp.Session.new(mcp.Session.Config.new("contracts", "0.4.0"), move catalog)?
+            let init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$rev\",\"capabilities\":{},\"clientInfo\":{\"name\":\"c\",\"version\":\"1\"}}}"
+            let (_, init_frames) = mcp.testing.feed_one(mut session, init)
+            assert init_frames.len() == 1
+            let init_text = std.bytes.to_str(init_frames[0])?
+            assert init_text.contains(rev)
+            let _ = mcp.testing.feed_one(mut session, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            assert_revision_shapes(mut session, false)?
+        }
+
+        // Modern stateless revision: 2026-07-28 (no initialize handshake).
+        let catalog = mcp.Catalog.new(tools: shape.mcp.App.tools()?)?
+        let session = mcp.Session.new(mcp.Session.Config.new("contracts", "0.4.0"), move catalog)?
+        assert_revision_shapes(mut session, true)?
+    }
+}
+
+test "I2 cancelled MCP tool call suppresses reply frame" {
+    provide { ContractsLive, Contracts.Mcp.App } {
+        let catalog = mcp.Catalog.new(tools: shape.mcp.App.tools()?)?
+        let session = mcp.Session.new(mcp.Session.Config.new("contracts", "0.4.0"), move catalog)?
+        let _ = mcp.testing.ready_session(mut session)
+        let (event, _) = mcp.testing.feed_one(
+            mut session,
+            r#"{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"count","arguments":{}}}"#,
+        )
+        let saw_call = false
+        if move event is .Some(.CallTool(call)) {
+            saw_call = true
+            let _ = mcp.testing.feed_one(
+                mut session,
+                r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":42,"reason":"client abort"}}"#,
+            )
+            let _ = session.reply_tool(call.id, shape.mcp.App.call(call.name, call.arguments_raw))
+        }
+        assert saw_call
+        assert session.take_outbound().len() == 0
     }
 }

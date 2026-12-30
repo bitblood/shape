@@ -7,33 +7,33 @@ namespace shape_http_inputs
 @derive(Copy, http.ParamValue, shape.Schema)
 @shape.Schema(transparent)
 pub struct Level {
-    @shape.Number(min: 2, max: 9)
+    @shape.number(min: 2, max: 9)
     pub value: u8
 }
 
 @derive(Copy, http.Query, shape.Schema)
 pub struct Page {
     @http.Query(name: "size")
-    @shape.Schema(rename: "size")
-    @shape.Number(min: 2, max: 9)
+    @shape.field(name: "size")
+    @shape.number(min: 2, max: 9)
     pub limit: u8
 }
 
 @derive(shape.Schema)
 pub struct Note {
-    @shape.Str(min_len: 2)
+    @shape.str(min_len: 2)
     pub text: str
 }
 
 @derive(http.Query, shape.Schema)
 pub struct Login {
-    @shape.Str(min_len: 2)
+    @shape.str(min_len: 2)
     pub user: str
     @http.Query(name: "n")
-    @shape.Schema(rename: "n")
-    @shape.Number(max: 9)
+    @shape.field(name: "n")
+    @shape.number(max: 9)
     pub tries: Option<u8>
-    @shape.List(max_items: 2)
+    @shape.list(max_items: 2)
     pub tag: Vec<str>
 }
 
@@ -95,7 +95,7 @@ pub service Answering {
 @derive(http.ParamValue, shape.Schema)
 @shape.Schema(transparent)
 pub struct Folder {
-    @shape.Str(starts_with: "docs/")
+    @shape.str(starts_with: "docs/")
     pub value: str
 }
 
@@ -222,7 +222,7 @@ priv fn check_every_input() needs { http.App, Probe, std.r#test.Asserts } fails 
         (Parts { query: "size=5" }, "q", missing("query parameter", "q")),
         (Parts { tenant: "" }, "tenant", missing("header", "X-Tenant")),
         (Parts { cookie: "" }, "sid", missing("cookie", "sid")),
-        (Parts { body: "{}" }, "note", r#"{"path":"","code":"missing","message":"This field is required","at":0,"field":"text"}"#),
+        (Parts { body: "{}" }, "note", r#"{"path":"","code":"missing","message":"This field is required","at":2,"field":"text"}"#),
         (Parts { body: "" }, "note", r#"{"path":"","code":"decode","message":"Unexpected end of JSON input","at":0}"#),
         // Unreadable.
         (Parts { query: "size=zq&q=5" }, "page", unreadable(number, "size").replace(r#""path":"""#, r#""path":"/size""#)),
@@ -426,7 +426,7 @@ test "a service without inputs works and documents no error" {
     provide { EmptyLive, Empty.Http.App } {
         assert http.call_req(http.TestReq.get("/ping")).body_text()? == "pong"
     }
-    assert std.json.encode(Empty.Http.openapi()?) == r#"{"openapi":"3.1.0","info":{"title":"Empty","version":"1.0.0"},"paths":{"/ping":{"get":{"operationId":"ping","responses":{"200":{"description":"OK"}}}}}}"#
+    assert std.json.encode(Empty.Http.openapi()?) == r#"{"openapi":"3.1.0","info":{"title":"Empty","version":"1.0.0"},"paths":{"/ping":{"get":{"operationId":"ping","responses":{"200":{"description":"OK","content":{"text/plain":{"schema":{"type":"string"}}}}}}}}}"#
 }
 
 // --- Generic and optional carriers ---

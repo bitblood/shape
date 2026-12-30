@@ -3,55 +3,55 @@ namespace shape_http_requests
 @derive(http.ParamValue, shape.Schema)
 @shape.Schema(transparent)
 pub struct Sku {
-    @shape.Str(starts_with: "P-", min_len: 3)
+    @shape.str(starts_with: "P-", min_len: 3)
     pub value: str
 }
 
 @derive(Copy, shape.Schema)
 pub struct Line {
-    @shape.Number(min: 1)
+    @shape.number(min: 1)
     pub quantity: u8
 }
 
 @derive(shape.Schema)
 pub struct Order {
-    @shape.Str(min_len: 2, max_len: 4)
+    @shape.str(min_len: 2, max_len: 4)
     pub name: str
-    @shape.Decimal(gt: "0", multiple_of: "0.01")
+    @shape.decimal(gt: "0", multiple_of: "0.01")
     pub price: f64
-    @shape.List(min_items: 1, max_items: 3, unique_items: true)
-    @shape.Str(min_len: 2, max_len: 5)
+    @shape.list(min_items: 1, max_items: 3, unique_items)
+    @shape.str(min_len: 2, max_len: 5)
     pub tags: Vec<str>
-    @shape.Str(max_len: 6)
+    @shape.str(max_len: 6)
     pub contacts: Vec<shape.Email> = []
-    @shape.List(max_items: 2)
-    @shape.Number(max: 10)
+    @shape.list(max_items: 2)
+    @shape.number(max: 10)
     pub stock: Map<str, u8> = Map.new<str, u8>()
     pub lines: Vec<Line> = []
 }
 
 @derive(shape.Schema)
 pub struct EditOrder {
-    @shape.Str(min_len: 2)
+    @shape.str(min_len: 2)
     pub name: std.FieldPatch<str>
-    @shape.List(max_items: 2)
-    @shape.Str(min_len: 2)
+    @shape.list(max_items: 2)
+    @shape.str(min_len: 2)
     pub tags: std.FieldPatch<Vec<str>>
 }
 
 @derive(http.Query, shape.Schema)
 pub struct Page {
-    @shape.Number(min: 1, max: 100)
+    @shape.number(min: 1, max: 100)
     pub limit: u64 = 20
-    @shape.Decimal(min: "9223372036854775808")
+    @shape.decimal(min: "9223372036854775808")
     pub after: Option<u64>
-    @shape.Str(min_len: 2, max_len: 4)
+    @shape.str(min_len: 2, max_len: 4)
     pub q: Option<str>
-    @shape.List(max_items: 3)
-    @shape.Str(min_len: 2)
+    @shape.list(max_items: 3)
+    @shape.str(min_len: 2)
     pub tag: Vec<str>
-    @shape.List(min_items: 1)
-    @shape.Number(gt: 0, lt: 9, multiple_of: 2)
+    @shape.list(min_items: 1)
+    @shape.number(gt: 0, lt: 9, multiple_of: 2)
     pub size: Vec<i16>
 }
 
@@ -156,13 +156,13 @@ test "malformed JSON and wrong content get an exact 422 and never reach the hand
             ("", r#"{"path":"","code":"decode","message":"Unexpected end of JSON input","at":0}"#),
             ("{bad", r#"{"path":"","code":"decode","message":"Invalid JSON syntax","at":1}"#),
             (r#"{"name":"Ab""#, r#"{"path":"","code":"decode","message":"Unexpected end of JSON input","at":12}"#),
-            ("[]", r#"{"path":"","code":"decode","message":"The JSON value does not match the expected format","at":0}"#),
-            ("null", r#"{"path":"","code":"decode","message":"The JSON value does not match the expected format","at":0}"#),
+            ("[]", r#"{"path":"","code":"decode","message":"Expected an object, received an array","at":0}"#),
+            ("null", r#"{"path":"","code":"decode","message":"Expected an object, received null","at":0}"#),
             ("name=Ab&price=1", r#"{"path":"","code":"decode","message":"Invalid JSON syntax","at":0}"#),
             (r#"{"name":"Ab","price":1,"tags":["ab"]} trailing"#, r#"{"path":"","code":"decode","message":"Invalid JSON syntax","at":38}"#),
             (r#"{"name":"Ab","price":"1","tags":["ab"]}"#, r#"{"path":"","code":"decode","message":"Expected a number, received a string","at":21,"field":"price"}"#),
             (r#"{"name":"Ab","price":1,"tags":["ab",7]}"#, r#"{"path":"","code":"decode","message":"Expected a string, received a number","at":36,"field":"tags"}"#),
-            (r#"{"name":"Ab","price":1}"#, r#"{"path":"","code":"missing","message":"This field is required","at":0,"field":"tags"}"#),
+            (r#"{"name":"Ab","price":1}"#, r#"{"path":"","code":"missing","message":"This field is required","at":23,"field":"tags"}"#),
         ] {
             expect_422(order_request(raw), "order", issue)?
         }
@@ -277,8 +277,8 @@ test "a body is decoded once" {
 
 @derive(shape.Schema)
 pub struct Tags {
-    @shape.List(max_items: 400)
-    @shape.Str(min_len: 2)
+    @shape.list(max_items: 400)
+    @shape.str(min_len: 2)
     pub tags: Vec<str>
 }
 
@@ -377,7 +377,7 @@ test "requests on each side of a documented limit are accepted and refused" {
 pub enum Color {
     Red,
     @http.ParamValue(name: "dark_blue")
-    @shape.Schema(rename: "dark_blue")
+    @shape.variant(name: "dark_blue")
     DarkBlue,
 }
 
@@ -422,9 +422,9 @@ test "a JSON list body reports the item and its field" {
 
 @derive(Copy, shape.Schema)
 pub struct Reading {
-    @shape.Decimal(min: "0.5")
+    @shape.decimal(min: "0.5")
     pub small: f32 = 1.5
-    @shape.Decimal(max: "9.5")
+    @shape.decimal(max: "9.5")
     pub large: f64 = 2.25
     pub count: u32 = 3
 }
@@ -441,4 +441,22 @@ test "OpenAPI shows float defaults as numbers and a format only for f32" {
     assert std.json.encode(props.get("small")?) == r#"{"type":"number","format":"float","minimum":0.5,"default":1.5}"#
     assert std.json.encode(props.get("large")?) == r#"{"type":"number","maximum":9.5,"default":2.25}"#
     assert std.json.encode(props.get("count")?) == r#"{"type":"integer","minimum":0,"maximum":4294967295,"default":3}"#
+}
+
+test "HTTP JSON bodies respect the same byte limit as shape.parse before calling the handler" {
+    let json = r#"{"name":"Ab","price":1,"tags":["ab"]}"#
+    let limit = shape.Limits.default().max_input_bytes
+    let body = std.text.repeat(" ", limit - json.len())
+    body.push(json)
+    let config = http.Config { max_body: limit + 1 }
+    provide { Live, Orders.Http.App } {
+        assert http.call_req(order_request(body), config).status == 201
+        body.push(" ")
+        let rejected = http.call_req(order_request(body), config)
+        assert rejected.status == 422
+        let err = rejected.json<shape.http.ValidationError>()?
+        assert err.parameter == "order"
+        assert err.issues[0].code == .LimitExceeded && err.issues[0].path == ""
+        assert Probe.calls() == 1
+    }
 }

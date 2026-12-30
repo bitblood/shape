@@ -35,6 +35,8 @@ namespace shape.http
         shape.http.internal.query_pairs, shape.http.internal.query, shape.http.internal.query_optional, shape.http.internal.query_list, shape.http.internal.query_struct,
         shape.http.internal.InputTable, shape.http.internal.openapi,
         shape.http.internal.begin_route, shape.http.internal.route_input, shape.http.internal.route_group,
+        shape.http.internal.route_output, shape.http.internal.route_text_output, shape.http.internal.route_bytes_output,
+        shape.http.internal.response_json, shape.http.internal.with_json,
         shape.http.internal.mount_input, shape.http.internal.skipped_mount_input, shape.http.internal.mount, shape.http.internal.skipped_mount,
         shape.http.internal.require_same_names, shape.http.internal.require_description, shape.http.internal.require_no_json_only_options, shape.http.internal.build_checked,
         http.Api, http.get, http.post, http.put, http.patch, http.delete, http.head, http.options, http.query, http.connect, http.trace, http.mount,
@@ -131,11 +133,12 @@ priv fn skipped_names(op: std.meta.OpSig, skip_def: std.meta.Def) -> Set<str> fa
 
 // --- Reading the code that http.derive_api generated ---
 
-// How one operation is called: the `let` chain that reads its inputs, and the service call.
+// How one operation is called: the `let` chain that reads its inputs, the service call, and its reply.
 priv struct Route {
     priv lets: Vec<std.meta.Expr>
     priv names: Map<str, u64>
     priv call: std.meta.Expr
+    priv reply: std.meta.Expr
 }
 
 // `{T}.Http.handle` binds the route ID, then matches one arm per route. Its last arm, or the whole
@@ -181,7 +184,7 @@ priv fn add_route(
             .Let { name, value, body, .. } => {
                 if service_call(s, b, value) is .Some((op, call)) {
                     if routes.contains(op) { fail unknown_layout(op) }
-                    routes.insert(op, move Route { lets, names, call })
+                    routes.insert(op, move Route { lets, names, call, reply: body })
                     return
                 }
                 if names.contains(name) { fail unknown_layout(name) }
@@ -470,6 +473,42 @@ priv fn validate_operation(
         let added = std.meta.u64_lit(mut b, args.len() - 1)
         let off = skipped.contains(op.sig.params[at].name)
         table_call(s, mut e, mut b, if off { "skipped_mount" } else { "mount" }, child, [op_name, added], !off)?
+    } else {
+        validate_reply(s, mut e, mut b, op, route.reply)?
+    }
+}
+
+// Describe the typed success reply in OpenAPI and validate JSON responses read-only before sending.
+priv fn validate_reply(
+    s: std.meta.Schema, mut e: Emitter, mut b: std.meta.Builder, op: std.meta.OpSig, reply: std.meta.Expr,
+) fails { std.meta.Refused } {
+    match b.exprs[reply.id] {
+        .Local { .. } => {}
+        .Call { callee, type_args, .. } => {
+            if callee.id >= s.defs.len() { fail unknown_layout(op.sig.name) }
+            let types = type_args.clone()
+            match s.defs[callee.id].path {
+                "http.internal.response_json" => {
+                    if types.is_empty() { fail unknown_layout(op.sig.name) }
+                    redirect(s, mut b, reply, "response_json", "")?
+                    table_call(s, mut e, mut b, "route_output", [types[0]], [], true)?
+                }
+                "http.internal.with_json" => {
+                    if types.is_empty() { fail unknown_layout(op.sig.name) }
+                    redirect(s, mut b, reply, "with_json", "")?
+                    table_call(s, mut e, mut b, "route_output", [types[0]], [], true)?
+                }
+                "http.internal.response_text" | "http.internal.with_text" => {
+                    table_call(s, mut e, mut b, "route_text_output", [], [], false)?
+                }
+                "http.internal.response_bytes" | "http.internal.with_bytes" => {
+                    table_call(s, mut e, mut b, "route_bytes_output", [], [], false)?
+                }
+                "http.internal.response_empty" | "http.internal.with_empty" => {}
+                _ => fail unknown_layout(op.sig.name),
+            }
+        }
+        _ => fail unknown_layout(op.sig.name),
     }
 }
 

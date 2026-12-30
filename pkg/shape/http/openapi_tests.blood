@@ -4,7 +4,7 @@ namespace shape_http_test
 
 @derive(shape.Schema)
 pub struct Filter {
-    @shape.Number(min: 1, max: 25)
+    @shape.number(min: 1, max: 25)
     pub size: u64 = 10
     pub q: str
     pub tags: Vec<str>
@@ -162,9 +162,9 @@ test "decline unsupported methods ambiguous operation IDs and wildcard path cont
 
 @derive(shape.Schema)
 pub struct CollectionDefaults {
-    @shape.List(min_items: 1)
+    @shape.list(min_items: 1)
     pub values: Vec<str> = ["one"]
-    @shape.List(min_items: 1)
+    @shape.list(min_items: 1)
     pub required_values: Vec<str>
 }
 
@@ -228,7 +228,7 @@ test "inline query schemas reserve room for the OpenAPI paths and parameters" {
 
 @derive(shape.Schema)
 pub struct Contact {
-    @shape.Str(min_len: 2)
+    @shape.str(min_len: 2)
     pub name: str
     pub email: shape.Email
 }
@@ -317,14 +317,14 @@ test "HTTP decoding explains numeric range and boolean syntax without exposing r
 @derive(shape.Schema)
 pub struct Sample {
     /// The name on the profile page.
-    @shape.Schema(examples: r#"["Ada", "Grace"]"#)
+    @shape.field(examples: r#"["Ada", "Grace"]"#)
     pub name: str
 }
 
 @derive(http.Query, shape.Schema, Copy)
 pub struct SamplePage {
     /// How many results to return.
-    @shape.Schema(examples: "[10, 50]")
+    @shape.field(examples: "[10, 50]")
     pub limit: u64 = 20
 }
 

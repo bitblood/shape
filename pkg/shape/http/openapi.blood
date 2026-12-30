@@ -59,9 +59,24 @@ priv struct Sources {
     priv native_query: bool = false
 }
 
-priv fn api_responses(ep: http.EndpointContract, sources: Sources) -> std.json.Value fails { shape.Error } {
+priv fn api_responses(
+    ep: http.EndpointContract, output: Option<Output>, sources: Sources, mut c: Components,
+) -> std.json.Value fails { shape.Error } {
     let out = std.json.object()
-    put(mut out, "${ep.status}", api_object("description", api_text(http.reason(ep.status))))
+    let ok_resp = std.json.object()
+    put(mut ok_resp, "description", api_text(http.reason(ep.status)))
+    if ep.status != 204 && ep.status != 304 && output is .Some(reply) {
+        let schema = if reply.component {
+            let key = c.next_output()
+            let built = component_schema(reply.schema, key, 3)?
+            put(mut c.schemas, key, move built)
+            api_ref(key)
+        } else {
+            reply.schema.clone()
+        }
+        put(mut ok_resp, "content", api_object(reply.media_type, api_object("schema", move schema)))
+    }
+    put(mut out, "${ep.status}", ok_resp.finish())
     if sources.validated {
         if ep.status == 422 || (sources.native_query && ep.status == 400) {
             fail input_error(ep.operation, "success status conflicts with an input error")
@@ -211,6 +226,7 @@ priv fn form_schema(schema: std.json.Value, name: str) -> std.json.Value fails {
 // service declarations name them, never request keys or submitted values.
 priv struct Components {
     priv inputs: u64 = 0
+    priv outputs: u64 = 0
     priv params: u64 = 0
     priv schemas: std.json.ObjectBuilder
 }
@@ -218,6 +234,11 @@ priv struct Components {
 priv fn Components.next_input(mut c: Components) -> str {
     c.inputs += 1
     "Input${c.inputs}"
+}
+
+priv fn Components.next_output(mut c: Components) -> str {
+    c.outputs += 1
+    "Output${c.outputs}"
 }
 
 // Inline parameters have six surrounding containers.
@@ -314,7 +335,7 @@ priv fn api_operation(ep: http.EndpointContract, route: RouteInputs, mut c: Comp
     if !params.items.is_empty() {
         put(mut op, "parameters", .List { items: params.items.items })
     }
-    put(mut op, "responses", api_responses(ep, sources)?)
+    put(mut op, "responses", api_responses(ep, route.output, sources, mut c)?)
     op.finish()
 }
 
@@ -382,6 +403,8 @@ pub fn render(contract: http.ApiContract, routes: Vec<RouteInputs>) -> std.json.
     put(mut doc, "paths", paths.finish())
     if validated {
         put(mut components.schemas, "ValidationError", failure_schema()?)
+    }
+    if components.schemas.keys.len() > 0 {
         put(mut doc, "components", api_object("schemas", components.schemas.finish()))
     }
     doc.finish()

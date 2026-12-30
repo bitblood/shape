@@ -56,8 +56,9 @@ priv fn run(name: str, version: str) needs { App, std.sys.Stdio } fails { mcp.Er
 /// Options of one tool:
 /// `@shape.mcp.tool(title: "Find user", read_only: true, destructive: false, output_schema: true, validate_output: true)`.
 /// `read_only` and `destructive` are hints for the program that runs the model; they do not restrict the tool.
-/// `output_schema: true` publishes the return type's JSON Schema as `outputSchema` and emits structured content
-/// with a compact JSON text fallback. `validate_output: true` checks the return value against its Shape rules.
+/// `output_schema: true` publishes the return type's JSON Schema as `outputSchema`, validates the return value
+/// read-only against its Shape rules, and emits structured content with a compact JSON text fallback.
+/// `validate_output: true` checks the return value even when `output_schema` is not enabled.
 pub trait tool {}
 
 // --- What generated code calls ---
@@ -307,7 +308,7 @@ priv struct ToolConfig {
     read_only: Option<bool> = .None
     destructive: Option<bool> = .None
     output_schema: bool = false
-    validate_output: bool = false
+    validate_output: Option<bool> = .None
 }
 
 priv fn parse_tool_config(s: std.meta.Schema, op: std.meta.OpSig) -> ToolConfig fails { std.meta.Refused } {
@@ -322,7 +323,7 @@ priv fn parse_tool_config(s: std.meta.Schema, op: std.meta.OpSig) -> ToolConfig 
                 "read_only" => config.read_only = .Some(value),
                 "destructive" => config.destructive = .Some(value),
                 "output_schema" => config.output_schema = value,
-                "validate_output" => config.validate_output = value,
+                "validate_output" => config.validate_output = .Some(value),
                 _ => fail bad_option(option.key),
             },
             _ => fail bad_option(option.key),
@@ -340,12 +341,17 @@ priv fn is_unit_or_raw_result(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
 }
 
 priv fn check_return_options(s: std.meta.Schema, op: std.meta.OpSig, config: ToolConfig) fails { std.meta.Refused } {
-    if !is_unit_or_raw_result(s, op.sig.return_type) { return }
-    if config.output_schema {
-        fail refusal(op.sig.name, "`output_schema: true` cannot be used on a tool returning `()` or `mcp.Tool.Result`")
+    if is_unit_or_raw_result(s, op.sig.return_type) {
+        if config.output_schema {
+            fail refusal(op.sig.name, "`output_schema: true` cannot be used on a tool returning `()` or `mcp.Tool.Result`")
+        }
+        if config.validate_output == .Some(true) {
+            fail refusal(op.sig.name, "`validate_output: true` cannot be used on a tool returning `()` or `mcp.Tool.Result`")
+        }
+        return
     }
-    if config.validate_output {
-        fail refusal(op.sig.name, "`validate_output: true` cannot be used on a tool returning `()` or `mcp.Tool.Result`")
+    if config.output_schema && config.validate_output == .Some(false) {
+        fail refusal(op.sig.name, "`validate_output: false` cannot be combined with `output_schema: true`")
     }
 }
 
@@ -459,10 +465,13 @@ priv fn catch_errors(
 }
 
 // Turns what the operation returns into a result.
+// Publishing `output_schema: true` binds read-only output validation automatically so an
+// invalid value can never escape via `structuredContent` or its text fallback.
 priv fn answer(
     s: std.meta.Schema, mut b: std.meta.Builder, ty: std.meta.Ty, call: std.meta.Expr, config: ToolConfig,
 ) -> std.meta.Expr fails { std.meta.Refused } {
-    if config.validate_output {
+    let should_validate = config.output_schema || config.validate_output == .Some(true)
+    if should_validate {
         let out_var = std.meta.local(mut b, "tool_out")
         let check = helper(s, mut b, "validate_output", [ty], [std.meta.read_arg(out_var)])?
         let checked = propagate(mut b, check)

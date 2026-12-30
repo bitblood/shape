@@ -3,7 +3,7 @@ namespace shape_http_integration
 @derive(shape.Schema)
 @shape.Schema(check: in_order, message: "end must follow start")
 pub struct Meeting {
-    @shape.Schema(check: room_open, message: "room unavailable")
+    @shape.field(check: room_open, message: "room unavailable")
     pub room: str
     pub start: u8
     pub end: u8
@@ -15,16 +15,16 @@ pub fn in_order(meeting: Meeting) -> bool { meeting.start < meeting.end }
 
 @derive(http.Query, shape.Schema)
 pub struct Filter {
-    @shape.Number(min: 1, max: 3)
+    @shape.number(min: 1, max: 3)
     pub size: Option<u8>
-    @shape.List(unique_items: true, max_items: 2)
+    @shape.list(unique_items, max_items: 2)
     pub tag: Vec<str>
 }
 
 @derive(http.ParamValue, shape.Schema)
 @shape.Schema(transparent)
 pub struct Term {
-    @shape.Str(min_len: 2)
+    @shape.str(min_len: 2)
     pub value: str
 }
 
@@ -297,5 +297,156 @@ test "grouped query validates optional bounds and repeated values in input order
         assert full.status == 200
         assert full.body_text()? == "3:b,a"
         assert Probe.calls() == 2
+    }
+}
+
+// --- I3: Typed HTTP success schemas, checked replies, and mounted multi-version routes ---
+
+@derive(shape.Schema)
+pub struct ProfileV1 {
+    @shape.str(min_len: 2)
+    pub name: str
+}
+
+@derive(shape.Schema)
+pub struct ProfileV2 {
+    @shape.str(min_len: 2)
+    pub name: str
+    @shape.number(min: 18)
+    pub age: u8
+}
+
+@derive(shape.http.Api)
+pub service ProfilesV1 {
+    @http.get(path: "/{id}")
+    fn show(id: u8) -> ProfileV1
+
+    @http.post(path: "/", status: 201)
+    fn create(body: ProfileV1) -> http.With<ProfileV1>
+
+    @http.delete(path: "/{id}")
+    fn remove(id: u8)
+
+    @http.get(path: "/raw/bytes")
+    fn blob() -> Vec<u8>
+}
+
+@derive(shape.http.Api)
+pub service ProfilesV2 {
+    @http.get(path: "/{id}")
+    fn show(id: u8) -> ProfileV2
+}
+
+@derive(shape.http.Api)
+pub service VersionedApi {
+    @http.mount(path: "/v1/profiles")
+    fn v1(mut at: http.At<ProfilesV1.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/v2/profiles")
+    fn v2(mut at: http.At<ProfilesV2.Http.Routes>) -> http.Response
+}
+
+priv layer ProfilesV1Live: ProfilesV1 {
+    fn show(id: u8) -> ProfileV1 {
+        if id == 1 { ProfileV1 { name: "Ada" } } else { ProfileV1 { name: "A" } }
+    }
+    fn create(body: ProfileV1) -> http.With<ProfileV1> {
+        let out = if body.name == "break" { ProfileV1 { name: "X" } } else { body.clone() }
+        http.With.created(move out).with_header("X-Created", "yes")
+    }
+    fn remove(_id: u8) {}
+    fn blob() -> Vec<u8> { [1u8, 2u8, 3u8] }
+}
+
+priv layer ProfilesV2Live: ProfilesV2 {
+    fn show(id: u8) -> ProfileV2 {
+        if id == 1 { ProfileV2 { name: "Ada", age: 36 } } else { ProfileV2 { name: "A", age: 10 } }
+    }
+}
+
+priv layer VersionedApiLive: VersionedApi {
+    fn v1(mut at: http.At<ProfilesV1.Http.Routes>) -> http.Response {
+        provide { ProfilesV1Live } { ProfilesV1.Http.handle(mut at) }
+    }
+    fn v2(mut at: http.At<ProfilesV2.Http.Routes>) -> http.Response {
+        provide { ProfilesV2Live } { ProfilesV2.Http.handle(mut at) }
+    }
+}
+
+test "I3 OpenAPI emits typed JSON, text, bytes, and 204 empty success responses across mounted versions" {
+    let doc = VersionedApi.Http.openapi()?
+    let paths = doc.get("paths")?
+    let schemas = doc.get("components")?.get("schemas")?
+
+    // V1 GET 200 -> application/json referencing Output1 with minLength: 2
+    let v1_ref = paths.get("/v1/profiles/{id}")?.get("get")?.get("responses")?.get("200")?
+        .get("content")?.get("application/json")?.get("schema")?.get("$$ref")?.as_str()
+    assert v1_ref == .Some("#/components/schemas/Output1")
+    assert schemas.get("Output1")?.get("properties")?.get("name")?.get("minLength")?.as_u64() == .Some(2)
+
+    // V1 POST 201 (http.With<ProfileV1>) -> application/json referencing Output2
+    let v1_post_ref = paths.get("/v1/profiles")?.get("post")?.get("responses")?.get("201")?
+        .get("content")?.get("application/json")?.get("schema")?.get("$$ref")?.as_str()
+    assert v1_post_ref == .Some("#/components/schemas/Output2")
+
+    // V1 DELETE 204 -> no content body
+    let del_204 = paths.get("/v1/profiles/{id}")?.get("delete")?.get("responses")?.get("204")?
+    assert del_204.get_view("content").is_none()
+
+    // V1 GET bytes -> application/octet-stream
+    let blob_schema = paths.get("/v1/profiles/raw/bytes")?.get("get")?.get("responses")?.get("200")?
+        .get("content")?.get("application/octet-stream")?.get("schema")?
+    assert blob_schema.get("type")?.as_str() == .Some("string")
+    assert blob_schema.get("format")?.as_str() == .Some("binary")
+
+    // V2 GET 200 -> distinct Output3 schema with age minimum 18 (no collision with V1)
+    let v2_ref = paths.get("/v2/profiles/{id}")?.get("get")?.get("responses")?.get("200")?
+        .get("content")?.get("application/json")?.get("schema")?.get("$$ref")?.as_str()
+    assert v2_ref == .Some("#/components/schemas/Output3")
+    assert schemas.get("Output3")?.get("properties")?.get("age")?.get("minimum")?.as_u64() == .Some(18)
+}
+
+test "I3 checked HTTP replies allow valid JSON, reject invalid output with 500 without leaking, and keep 204 empty" {
+    provide { VersionedApiLive, VersionedApi.Http.App } {
+        // Valid V1 and V2 JSON responses succeed.
+        let v1_ok = http.call_req(http.TestReq.get("/v1/profiles/1"))
+        assert v1_ok.status == 200
+        assert v1_ok.content_type() == .Some("application/json")
+        assert v1_ok.json<ProfileV1>()?.name == "Ada"
+
+        let v2_ok = http.call_req(http.TestReq.get("/v2/profiles/1"))
+        assert v2_ok.status == 200
+        let p2 = v2_ok.json<ProfileV2>()?
+        assert p2.name == "Ada" && p2.age == 36
+
+        // Invalid V1 handler output (name: "A") returns 500 before committing and leaks nothing.
+        let v1_bad = http.call_req(http.TestReq.get("/v1/profiles/2"))
+        assert v1_bad.status == 500
+        let v1_bad_body = v1_bad.body_text()?
+        assert !v1_bad_body.contains(r#""name":"A""#)
+
+        // Invalid V2 handler output returns 500 without leaking payload.
+        let v2_bad = http.call_req(http.TestReq.get("/v2/profiles/2"))
+        assert v2_bad.status == 500
+        assert !v2_bad.body_text()?.contains(r#""name":"A""#)
+
+        // http.With<ProfileV1> valid succeeds with header; invalid output returns 500.
+        let created = http.call_req(http.TestReq.post("/v1/profiles").body_json(r#"{"name":"Grace"}"#))
+        assert created.status == 201
+        assert created.json<ProfileV1>()?.name == "Grace"
+
+        let bad_with = http.call_req(http.TestReq.post("/v1/profiles").body_json(r#"{"name":"break"}"#))
+        assert bad_with.status == 500
+        assert !bad_with.body_text()?.contains(r#""name":"X""#)
+
+        // 204 empty response has no body.
+        let del = http.call_req(http.TestReq.delete("/v1/profiles/1"))
+        assert del.status == 204
+        assert del.body_text()? == ""
+
+        // Binary response returns application/octet-stream.
+        let blob = http.call_req(http.TestReq.get("/v1/profiles/raw/bytes"))
+        assert blob.status == 200
+        assert blob.content_type() == .Some("application/octet-stream")
     }
 }

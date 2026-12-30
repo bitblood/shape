@@ -1,0 +1,403 @@
+namespace shape_grpc_versioned_tests
+
+// =========================================================================
+// Stage I5 (gRPC): Versioned V1 / V2 User unary RPCs bound to User.V1 / User.V2
+// =========================================================================
+
+@derive(shape.Versioned)
+@shape.Versioned(name: "accounts.user", version: 2)
+pub struct User {
+    @shape.Versioned(id: 1, min_len: 2)
+    pub name: str
+
+    @shape.Versioned(id: 3, min: 18)
+    pub age: u8
+
+    @shape.Versioned(name: "age", version: 2, min: 21)
+    pub age_new: u8
+
+    @shape.Versioned(id: 4, since: 2)
+    pub roles: Vec<str> = []
+}
+
+// Protobuf wire codecs aligned to the stable numeric field IDs (1 = name, 3 = age, 4 = roles).
+
+priv fn encode_user_v1(u: User.V1) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, u.name)
+    w.uint32(3, u.age.to_u32())
+    w.finish()
+}
+
+priv fn decode_user_v1(data: [u8], opts: proto.Options) -> User.V1 fails { proto.Error } {
+    let name: str = ""
+    let age: u8 = 0
+    let r = proto.Reader.new(data, opts)?
+    while r.next(data)? is .Some(f) {
+        if f.number() == 1u32 && f.wire() is .LengthDelimited {
+            name = r.string(data, f)?
+        } else if f.number() == 3u32 && f.wire() is .Varint {
+            age = r.uint32(data, f)?.to_u8()
+        }
+    }
+    User.V1 { name, age }
+}
+
+priv fn encode_user_v2(u: User.V2) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, u.name)
+    w.uint32(3, u.age.to_u32())
+    for role in u.roles {
+        w.string(4, role)
+    }
+    w.finish()
+}
+
+priv fn decode_user_v2(data: [u8], opts: proto.Options) -> User.V2 fails { proto.Error } {
+    let name: str = ""
+    let age: u8 = 0
+    let roles: Vec<str> = []
+    let r = proto.Reader.new(data, opts)?
+    while r.next(data)? is .Some(f) {
+        if f.number() == 1u32 && f.wire() is .LengthDelimited {
+            name = r.string(data, f)?
+        } else if f.number() == 3u32 && f.wire() is .Varint {
+            age = r.uint32(data, f)?.to_u8()
+        } else if f.number() == 4u32 && f.wire() is .LengthDelimited {
+            roles.push(r.string(data, f)?)
+        }
+    }
+    User.V2 { name, age, roles }
+}
+
+@derive(Copy)
+priv struct UserV1Handler {
+    pub calls: u64 = 0
+    pub force_bad_output: bool = false
+}
+
+impl shape.grpc.UnaryMethod<User.V1, User.V1> for UserV1Handler {
+    fn decode_request(_h: Self, data: [u8], opts: proto.Options) -> User.V1 fails { proto.Error } {
+        decode_user_v1(data, opts)?
+    }
+    fn encode_response(_h: Self, resp: User.V1) -> Vec<u8> {
+        encode_user_v1(resp)
+    }
+    fn validate_request(_h: Self, mut req: User.V1) fails { grpc.Status } {
+        shape.normalize(mut req)
+        shape.grpc.check(req)?
+    }
+    fn validate_response(_h: Self, resp: User.V1) fails { grpc.Status } {
+        shape.grpc.check_response(resp)?
+    }
+    fn handle(mut h: Self, mut _call: grpc.ServerCall, move req: User.V1) -> User.V1 fails { grpc.Status } {
+        h.calls += 1
+        if h.force_bad_output {
+            return User.V1 { name: req.name, age: 17 }
+        }
+        req
+    }
+}
+
+@derive(Copy)
+priv struct UserV2Handler {
+    pub calls: u64 = 0
+    pub force_age19_output: bool = false
+}
+
+impl shape.grpc.UnaryMethod<User.V2, User.V2> for UserV2Handler {
+    fn decode_request(_h: Self, data: [u8], opts: proto.Options) -> User.V2 fails { proto.Error } {
+        decode_user_v2(data, opts)?
+    }
+    fn encode_response(_h: Self, resp: User.V2) -> Vec<u8> {
+        encode_user_v2(resp)
+    }
+    fn validate_request(_h: Self, mut req: User.V2) fails { grpc.Status } {
+        shape.normalize(mut req)
+        shape.grpc.check(req)?
+    }
+    fn validate_response(_h: Self, resp: User.V2) fails { grpc.Status } {
+        shape.grpc.check_response(resp)?
+    }
+    fn handle(mut h: Self, mut _call: grpc.ServerCall, move req: User.V2) -> User.V2 fails { grpc.Status } {
+        h.calls += 1
+        if h.force_age19_output {
+            // Valid in V1, invalid in V2 (min: 21)
+            return User.V2 { name: req.name, age: 19, roles: req.roles }
+        }
+        req
+    }
+}
+
+priv fn make_call(stream: u32, path: str) -> grpc.ServerCall {
+    grpc.ServerCall.new(
+        stream,
+        path.clone(),
+        grpc.Metadata.new(),
+        .Identity,
+        .None,
+        grpc.EnvelopeLimits.default(),
+        .Open,
+    )
+}
+
+priv fn has_finding_at(
+    findings: [shape.compat.Finding],
+    code: shape.compat.FindingCode,
+    dir: shape.compat.Direction,
+    path: str,
+) -> bool {
+    for f in findings {
+        if f.code == code && f.direction == dir && f.path == path {
+            return true
+        }
+    }
+    false
+}
+
+test "I5 gRPC: V1 accepts age 19, V2 rejects age 19 with InvalidArgument at /age, and V2 rejects invalid output with Internal" {
+    // 1. V1 dispatch accepts age 19 and sends Protobuf response + Ok trailers.
+    let v1_call = make_call(1u32, "/accounts.v1.Users/Register")
+    let v1_wire = encode_user_v1(User.V1 { name: "Ada", age: 19 })
+    shape.grpc.dispatch_unary_checked(
+        mut v1_call,
+        v1_wire.view_of(),
+        { d, o => try decode_user_v1(d, o) },
+        encode_user_v1,
+    ) { move u => u }?
+    assert v1_call.is_closed()
+    let v1_actions = v1_call.take_actions()
+    assert v1_actions.len() == 2
+    match v1_actions[0] {
+        .Message { payload } => {
+            let out = decode_user_v1(payload.view_of(), proto.Options.standard())?
+            assert out.name == "Ada" && out.age == 19
+        }
+        _ => assert false,
+    }
+
+    // 1b. V1 dispatch rejects age 17 with InvalidArgument at `/age` without running handler.
+    let v1_bad_call = make_call(2u32, "/accounts.v1.Users/Register")
+    let v1_bad_wire = encode_user_v1(User.V1 { name: "Ada", age: 17 })
+    let v1_ran: u64 = 0
+    let v1_in_err: Option<grpc.Status> = try {
+        shape.grpc.dispatch_unary_checked(
+            mut v1_bad_call,
+            v1_bad_wire.view_of(),
+            { d, o => try decode_user_v1(d, o) },
+            encode_user_v1,
+        ) { move u =>
+            v1_ran += 1
+            u
+        }?
+        .None
+    } catch { st => .Some(st) }
+    assert v1_ran == 0 && v1_bad_call.take_actions().len() == 0
+    let .Some(st_v1) = v1_in_err else { assert false; return }
+    assert st_v1.code is .InvalidArgument
+    assert shape.grpc.issues_from_status(st_v1)[0].path == "/age"
+
+    // 2. V2 dispatch rejects age 19 (even from V1 wire bytes) with InvalidArgument at `/age`, skipping handler.
+    let v2_ran: u64 = 0
+    let v2_bad_call = make_call(3u32, "/accounts.v2.Users/Register")
+    let v2_in_err: Option<grpc.Status> = try {
+        shape.grpc.dispatch_unary_checked(
+            mut v2_bad_call,
+            v1_wire.view_of(),
+            { d, o => try decode_user_v2(d, o) },
+            encode_user_v2,
+        ) { move u =>
+            v2_ran += 1
+            u
+        }?
+        .None
+    } catch { st => .Some(st) }
+    assert v2_ran == 0
+    assert v2_bad_call.take_actions().len() == 0
+    let .Some(st_in) = v2_in_err else { assert false; return }
+    assert st_in.code is .InvalidArgument
+    let in_issues = shape.grpc.issues_from_status(st_in)
+    assert in_issues.len() == 1
+    assert in_issues[0].path == "/age"
+    assert in_issues[0].code == .Min
+
+    // 3. V2 accepts age 25 with roles (tag 4) and round-trips them intact.
+    let v2_ok_call = make_call(5u32, "/accounts.v2.Users/Register")
+    let v2_ok_wire = encode_user_v2(User.V2 { name: "Grace", age: 25, roles: ["editor", "ops"] })
+    shape.grpc.dispatch_unary_checked(
+        mut v2_ok_call,
+        v2_ok_wire.view_of(),
+        { d, o => try decode_user_v2(d, o) },
+        encode_user_v2,
+    ) { move u => u }?
+    let v2_ok_actions = v2_ok_call.take_actions()
+    assert v2_ok_actions.len() == 2
+    match v2_ok_actions[0] {
+        .Message { payload } => {
+            let out = decode_user_v2(payload.view_of(), proto.Options.standard())?
+            assert out.name == "Grace" && out.age == 25 && out.roles == ["editor", "ops"]
+        }
+        _ => assert false,
+    }
+
+    // 4. Invalid V2 handler output (age 19) rejected with Internal at `/age`, zero actions sent.
+    let v2_out_call = make_call(7u32, "/accounts.v2.Users/Register")
+    let v2_out_err: Option<grpc.Status> = try {
+        shape.grpc.dispatch_unary_checked(
+            mut v2_out_call,
+            v2_ok_wire.view_of(),
+            { d, o => try decode_user_v2(d, o) },
+            encode_user_v2,
+        ) { move u => User.V2 { name: u.name, age: 19, roles: u.roles } }?
+        .None
+    } catch { st => .Some(st) }
+    assert v2_out_call.take_actions().len() == 0
+    let .Some(st_out) = v2_out_err else { assert false; return }
+    assert st_out.code is .Internal
+    let out_issues = shape.grpc.issues_from_status(st_out)
+    assert out_issues.len() == 1
+    assert out_issues[0].path == "/age"
+    assert out_issues[0].code == .Min
+}
+
+test "I5 gRPC: overlapping interleaved UnaryServer V1 and V2 calls show zero cross-version leakage" {
+    let srv_v1 = shape.grpc.UnaryServer.new<UserV1Handler, User.V1, User.V1>(
+        "/accounts.v1.Users/Register",
+        UserV1Handler {},
+    )
+    let srv_v2 = shape.grpc.UnaryServer.new<UserV2Handler, User.V2, User.V2>(
+        "/accounts.v2.Users/Register",
+        UserV2Handler {},
+    )
+
+    // Interleave start & message across 4 in-flight calls (2 on V1, 2 on V2).
+    let c_v1_19 = make_call(1u32, "/accounts.v1.Users/Register")
+    let c_v2_19 = make_call(3u32, "/accounts.v2.Users/Register")
+    let c_v2_25 = make_call(5u32, "/accounts.v2.Users/Register")
+    let c_v1_extra = make_call(7u32, "/accounts.v1.Users/Register")
+
+    grpc.ServerHandler.start(mut srv_v1, mut c_v1_19)?
+    grpc.ServerHandler.start(mut srv_v2, mut c_v2_19)?
+    grpc.ServerHandler.start(mut srv_v2, mut c_v2_25)?
+    grpc.ServerHandler.start(mut srv_v1, mut c_v1_extra)?
+    assert srv_v1.active_calls() == 2 && srv_v2.active_calls() == 2
+
+    grpc.ServerHandler.message(mut srv_v2, mut c_v2_19, encode_user_v2(User.V2 { name: "Ada", age: 19, roles: [] }))?
+    grpc.ServerHandler.message(mut srv_v1, mut c_v1_19, encode_user_v1(User.V1 { name: "Ada", age: 19 }))?
+    grpc.ServerHandler.message(mut srv_v1, mut c_v1_extra, encode_user_v2(User.V2 { name: "Grace", age: 25, roles: ["admin"] }))?
+    grpc.ServerHandler.message(mut srv_v2, mut c_v2_25, encode_user_v2(User.V2 { name: "Grace", age: 25, roles: ["admin"] }))?
+
+    // Half-close in interleaved order: V2(19) fails InvalidArgument, V1(19) succeeds, V2(25) succeeds, V1(extra) succeeds.
+    let e_v2_19: Option<grpc.Status> = try {
+        grpc.ServerHandler.half_close(mut srv_v2, mut c_v2_19)?
+        .None
+    } catch { st => .Some(st) }
+    let .Some(st1) = e_v2_19 else { assert false; return }
+    assert st1.code is .InvalidArgument
+    assert shape.grpc.issues_from_status(st1)[0].path == "/age"
+
+    grpc.ServerHandler.half_close(mut srv_v1, mut c_v1_19)?
+    grpc.ServerHandler.half_close(mut srv_v2, mut c_v2_25)?
+    grpc.ServerHandler.half_close(mut srv_v1, mut c_v1_extra)?
+    assert srv_v1.active_calls() == 0 && srv_v2.active_calls() == 0
+
+    // Verify V1 ignored tag 4 (`roles`) and V2 preserved it.
+    match c_v1_extra.take_actions()[0] {
+        .Message { payload } => {
+            let as_v2 = decode_user_v2(payload.view_of(), proto.Options.standard())?
+            assert as_v2.name == "Grace" && as_v2.age == 25 && as_v2.roles.len() == 0
+        }
+        _ => assert false,
+    }
+    match c_v2_25.take_actions()[0] {
+        .Message { payload } => {
+            let out = decode_user_v2(payload.view_of(), proto.Options.standard())?
+            assert out.name == "Grace" && out.age == 25 && out.roles == ["admin"]
+        }
+        _ => assert false,
+    }
+
+    assert srv_v1.into_handler().calls == 2
+    assert srv_v2.into_handler().calls == 1
+
+    // UnaryServer rejects invalid V2 output with Internal at `/age`.
+    let bad_v2 = shape.grpc.UnaryServer.new<UserV2Handler, User.V2, User.V2>(
+        "/accounts.v2.Users/Register",
+        UserV2Handler { force_age19_output: true },
+    )
+    let c_bad = make_call(9u32, "/accounts.v2.Users/Register")
+    grpc.ServerHandler.start(mut bad_v2, mut c_bad)?
+    grpc.ServerHandler.message(mut bad_v2, mut c_bad, encode_user_v2(User.V2 { name: "Ada", age: 25, roles: ["ops"] }))?
+    let e_bad: Option<grpc.Status> = try {
+        grpc.ServerHandler.half_close(mut bad_v2, mut c_bad)?
+        .None
+    } catch { st => .Some(st) }
+    let .Some(st_bad) = e_bad else { assert false; return }
+    assert st_bad.code is .Internal
+    assert shape.grpc.issues_from_status(st_bad)[0].path == "/age"
+    assert c_bad.take_actions().len() == 0
+}
+
+priv fn run_concurrent_v1() -> bool {
+    let ok = (try shape.grpc.handle_unary_checked(User.V1 { name: "Ada", age: 19 }) { move u => u }).is_ok()
+    let rej = (try shape.grpc.handle_unary_checked(User.V1 { name: "Ada", age: 17 }) { move u => u }).is_err()
+    ok && rej
+}
+
+priv fn run_concurrent_v2() -> bool {
+    let rej19 = match (try shape.grpc.handle_unary_checked(User.V2 { name: "Ada", age: 19, roles: [] }) { move u => u }) {
+        .Err(st) => st.code is .InvalidArgument,
+        .Ok(_) => false,
+    }
+    let ok25 = (try shape.grpc.handle_unary_checked(User.V2 { name: "Ada", age: 25, roles: ["ops"] }) { move u => u }).is_ok()
+    let bad_out = match (try shape.grpc.handle_unary_checked(User.V2 { name: "Ada", age: 25, roles: [] }) { move u =>
+        User.V2 { name: u.name, age: 19, roles: u.roles }
+    }) {
+        .Err(st) => st.code is .Internal,
+        .Ok(_) => false,
+    }
+    rej19 && ok25 && bad_out
+}
+
+test "I5 gRPC: concurrent VM fiber tasks isolate V1 and V2 calls" {
+    provide { std.tasks.Tasks.Deterministic } {
+        scope {
+            let t1 = fork { run_concurrent_v1() }
+            let t2 = fork { run_concurrent_v2() }
+            let t3 = fork { run_concurrent_v1() }
+            let t4 = fork { run_concurrent_v2() }
+            assert std.tasks.Task.join_ok(move t1)
+            assert std.tasks.Task.join_ok(move t2)
+            assert std.tasks.Task.join_ok(move t3)
+            assert std.tasks.Task.join_ok(move t4)
+        }
+    }
+}
+
+test "I5 gRPC: both client/server compatibility directions reported via shape.compat.check" {
+    // Client V1 -> Server V2: backward fails at /age (RuleTightened), forward passes, rewrite unsafe on /roles.
+    let v1_to_v2 = shape.compat.check<User.V1, User.V2>()?
+    assert !v1_to_v2.passed
+    assert !v1_to_v2.backward
+    assert v1_to_v2.forward
+    assert !v1_to_v2.rewrite_safe
+    assert has_finding_at(v1_to_v2.findings.view_of(), .RuleTightened, .Backward, "/age")
+    assert has_finding_at(v1_to_v2.findings.view_of(), .FieldAdded, .Backward, "/roles")
+    assert has_finding_at(v1_to_v2.findings.view_of(), .RewriteWouldLoseData, .Forward, "/roles")
+
+    // Reverse deployment (Server V1 -> Client V2): forward fails at /age (RuleRelaxed), /roles FieldRemoved.
+    let v2_to_v1 = shape.compat.check<User.V2, User.V1>()?
+    assert v2_to_v1.passed
+    assert v2_to_v1.backward
+    assert !v2_to_v1.forward
+    assert !v2_to_v1.rewrite_safe
+    assert has_finding_at(v2_to_v1.findings.view_of(), .RuleRelaxed, .Forward, "/age")
+    assert has_finding_at(v2_to_v1.findings.view_of(), .FieldRemoved, .Forward, "/roles")
+    assert has_finding_at(v2_to_v1.findings.view_of(), .RewriteWouldLoseData, .Backward, "/roles")
+
+    // Full policy fails in both directions.
+    let d1 = shape.describe<User.V1>()?
+    let d2 = shape.describe<User.V2>()?
+    assert !shape.compat.check_with(d1, d2, .Full, .None).passed
+    assert !shape.compat.check_with(d2, d1, .Full, .None).passed
+}
