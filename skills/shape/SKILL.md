@@ -31,7 +31,7 @@ test "read a user" {
 ## String rules and built-in format types
 
 - **`@shape.Str` validation rules (10):** `min_len` (`.MinLen`), `max_len` (`.MaxLen`), `starts_with` (`.StartsWith`), `ends_with` (`.EndsWith`), `contains` (`.Contains`), `not_blank: true` (`.NotBlank`), `ascii: true` (`.Ascii`), `alphanumeric: true` (`.Alphanumeric`), `lowercase: true` (`.Lowercase`), `uppercase: true` (`.Uppercase`).
-- **`@shape.Str` normalizers (3):** `trim: true`, `to_lower: true`, `to_upper: true`. Trimming and case changes use ASCII. Already clean text needs no allocation. Pick one case conversion. These work on `str`, built-in format types, `Option<T>`, `std.FieldPatch<T>`, `Vec<T>`, and `Map<str, T>`.
+- **`@shape.Str` normalizers (4):** `trim: true`, `to_lower: true`, `to_upper: true`, `nfc: true` (Unicode NFC). Trimming and case changes use ASCII; `nfc` skips pure ASCII without allocating. Already clean text needs no allocation. Pick one case conversion. These work on `str`, built-in format types, `Option<T>`, `std.FieldPatch<T>`, `Vec<T>`, and `Map<str, T>`.
 - **Built-in format types in `shape.*` (20):** `Email` (`email`), `Uuid` (`uuid`), `Ulid` (`ulid`), `Uri` (`uri`), `Url` (`url`), `Slug` (`slug`), `Date` (`date`), `Time` (`time`), `DateTime` (`date-time`), `Duration` (`duration`), `Ipv4` (`ipv4`), `Ipv6` (`ipv6`), `Ip` (`ip`), `Cidr` (`cidr`), `Hostname` (`hostname`), `Phone` (`e164`), `Semver` (`semver`), `Hex` (`hex`), `Base64` (`base64`), `HexColor` (`hex-color`). Each has a `shape.is_valid_*` function, `shape.TypeRef.*` / `shape.Field.*` builders, and `cli.Value` support.
 
 ## Normalize and transform
@@ -61,7 +61,7 @@ test "normalize before checking" {
 }
 ```
 
-- For each field, Shape normalizes children, trims text, changes ASCII case and runs the field transform. The model transform runs after the fields and before validation.
+- For each field, Shape normalizes children, trims text, changes ASCII case, normalizes Unicode NFC and runs the field transform. The model transform runs after the fields and before validation.
 - `shape.parse`, `shape.parse_with`, `shape.config.load` / `decode`, `shape.grpc.clean` / `handle_unary` / `dispatch_unary`, and generated HTTP, MCP, CLI and JSON-RPC handlers normalize automatically. In memory, `value.validate()` and `shape.is_valid(value)` only check. Use `shape.normalize(mut value)` to mutate in place.
 - `Description.validate_json` checks the supplied JSON without transforms. JSON Schema omits transforms, custom checks and text predicates such as `contains`.
 - `alphanumeric` accepts ASCII letters and digits. Case rules reject the opposite ASCII case. Use `not_blank` to reject empty or whitespace-only text.
@@ -72,11 +72,12 @@ Check that `blood show --sig shape.cli.Args` finds the derive in your installed 
 
 Nested structs contribute their fields to the same command. Give each field a unique Blood name and each option a unique spelling. To read a custom `cli.Value` struct as one value, annotate that field with `@cli.Command(long: "id")`. Put repeated positional arguments last.
 
-## Config, JSON-RPC and gRPC
+## MCP, Config, JSON-RPC and gRPC
 
+- **MCP (`shape.mcp`):** derive `shape.mcp.Tools` on a service, provide your layer plus `{T}.Mcp.App`, and call `shape.mcp.serve(name, version)`. Use `@shape.mcp.tool(output_schema: true)` to publish the return type's JSON Schema as `outputSchema` and emit `structuredContent` (arrays, numbers, booleans, objects) with a compact JSON text fallback; add `validate_output: true` to validate the return value against its Shape rules before returning.
 - **Config (`shape.config`):** derive `shape.config.Model` alongside `shape.Schema` and call `shape.config.load<T>(move loader)` or `shape.config.decode<T>(snapshot)`. Validation errors (`Error.Validation`) pair each `shape.Issue` with its winning `config.Origin` across `@config.Config(key: ..., env: ...)` aliases and Shape renames. Use `shape.config.Text<shape.Url>` for format types, `shape.config.Json<T>` for JSON values, and `shape.config.Secret` for `<REDACTED>` secrets.
 - **JSON-RPC (`shape.jsonrpc`):** derive `shape.jsonrpc.Methods` on a service, provide your layer plus `{T}.JsonRpc.App`, and call `shape.jsonrpc.handle_str` / `handle_bytes` / `handle_into`. One struct parameter takes the whole `params` object; multiple parameters bind by name. Invalid input returns `-32602` with `shape.Error` in `data` before the method runs. Implement `shape.jsonrpc.RpcError` for custom errors.
-- **gRPC (`shape.grpc`):** use `handle_unary` / `dispatch_unary` / `UnaryServer` to normalize and validate requests as `InvalidArgument` (and optionally responses as `Internal` via `check_response`), `to_status` / `from_status` / `issues_from_status` for `google.rpc.BadRequest` + lossless Shape status details, `check_with` / `decode_and_check_with` for generated Protobuf types, and `StreamValidator` / `ValidatedSink` / `ValidatedDecoder` for streams.
+- **gRPC (`shape.grpc`):** use `handle_unary` / `dispatch_unary` / `UnaryServer` to normalize and validate requests as `InvalidArgument` (and optionally responses as `Internal` via `check_response`), `to_status` / `from_status` / `issues_from_status` for typed `grpc.Status.Details` (`google.rpc.BadRequest` + lossless Shape status details, automatically truncated to fit within the 64 KiB `grpc-status-details-bin` limit), `check_with` / `decode_and_check_with` for generated Protobuf types, and `StreamValidator` / `ValidatedSink` / `ValidatedDecoder` for streams.
 
 ## Mistakes the compiler does not report
 

@@ -96,6 +96,7 @@ Change the values to `"Ada"` and `36`, and it prints `Looks good`.
 | Only ASCII letters and digits | `@shape.Str(alphanumeric: true)` |
 | Reject uppercase or lowercase ASCII letters | `@shape.Str(lowercase: true)` or `@shape.Str(uppercase: true)` |
 | Trim or change ASCII case before checks | `@shape.Str(trim: true, to_lower: true)` or `to_upper: true` |
+| Normalize Unicode text to NFC before checks | `@shape.Str(nfc: true)` |
 | A number from 1 to 10 | `@shape.Number(min: 1, max: 10)` |
 | A number above 0 | `@shape.Number(gt: 0)` |
 | A price of at least 0.01 | `@shape.Decimal(min: "0.01")` |
@@ -195,9 +196,9 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
 ```
@@ -333,7 +334,7 @@ Package {
             caps: [.Stdio]
         }
     ]
-    grants: [Grant { via: ["shape.mcp", "mcp.stdio"], caps: [.Stdio] }]
+    grants: [Grant { via: ["shape.mcp", "mcp.stdio"], source: .Blood, caps: [.Stdio] }]
 }
 ```
 
@@ -372,6 +373,7 @@ pub layer SearchLive: Search {
 
 - **Arguments:** the model sends `{"id": 1}`. If a tool takes a single struct, the model sends its fields directly.
 - **Results:** return text, a struct or any other JSON value.
+- **Structured output:** add `output_schema: true` to `@shape.mcp.tool(...)` to publish the return type's JSON Schema as `outputSchema` and emit `structuredContent` (including arrays, numbers, booleans and objects) with a compact JSON text fallback. Add `validate_output: true` to check the return value against its Shape rules before returning.
 - **Errors:** the model reads the `message`, so keep secrets out of it. For a quick error, use `shape.mcp.ToolError { message: "..." }`.
 - **Hints:** `read_only` and `destructive` only inform the AI app. They do not stop a tool from changing data.
 
@@ -620,10 +622,10 @@ For a new app, add these grants to `package.blood` (or to `workspace.blood` in a
 
 ```blood
 grants: [
-    Grant { via: ["grpc", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-    Grant { via: ["grpc", "http", "schedule"], caps: [.Clock] }
-    Grant { via: ["grpc", "http", "tls"], caps: [.Fs] }
-    Grant { via: ["grpc", "http", "tls.io"], caps: [.Fs, .Net] }
+    Grant { via: ["grpc", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Grant { via: ["grpc", "http", "schedule"], source: .Blood, caps: [.Clock] }
+    Grant { via: ["grpc", "http", "tls"], source: .Blood, caps: [.Fs] }
+    Grant { via: ["grpc", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
 ]
 ```
 
@@ -656,7 +658,7 @@ test "validate a unary request" {
 
 | You want | Use |
 |---|---|
-| Convert a `shape.Error` to `InvalidArgument` and back | `shape.grpc.to_status` / `shape.grpc.from_status` (includes `google.rpc.BadRequest` violations) |
+| Convert a `shape.Error` to `InvalidArgument` and back | `shape.grpc.to_status` / `shape.grpc.from_status` (typed `grpc.Status.Details` with `google.rpc.BadRequest` violations, truncated within 64 KiB) |
 | Normalize and validate a unary request (and optionally the response as `Internal`) | `shape.grpc.handle_unary`, `dispatch_unary` or `UnaryServer` with `check_response` |
 | Validate a generated Protobuf type without deriving `shape.Schema` | `shape.grpc.check_with` or `decode_and_check_with` |
 | Validate a stream of messages | `StreamValidator` / `ValidatedSink` (indexed paths like `/2/topic`) or `ValidatedDecoder` (per-message paths like `/topic`) |
@@ -810,7 +812,7 @@ assert !shape.is_valid(Booking { room: "kitchen", start: 10, end: 9 })
 
 ## Normalize and transform
 
-Use `@shape.Str(trim: true)` to remove surrounding ASCII whitespace. You can also choose one ASCII case conversion, `to_lower: true` or `to_upper: true`. Already clean strings need no allocation. These options work on strings and built-in format types, including optional values, patch values, list items and map values.
+Use `@shape.Str(trim: true)` to remove surrounding ASCII whitespace, `nfc: true` to normalize Unicode text to Canonical Composition (NFC), and optionally one ASCII case conversion (`to_lower: true` or `to_upper: true`). Already clean strings (and pure ASCII for `nfc`) need no allocation. These options work on strings and built-in format types, including optional values, patch values, list items and map values.
 
 For custom changes, put `@shape.Schema(transform: my_fn)` on a struct field or a whole struct or enum. The function takes the value by `mut`. On an enum, put field normalizers inside a nested struct or transform the whole enum.
 
@@ -845,7 +847,7 @@ let clean = shape.clean(move raw)?
 assert clean.email.value == "ada@example.com"
 ```
 
-`shape.parse`, `shape.parse_with`, `shape.config.load` / `decode`, `shape.grpc.clean` / `handle_unary` / `dispatch_unary`, and the generated HTTP, MCP, CLI and JSON-RPC handlers normalize before validation. Shape processes each field in declaration order. It normalizes nested models, trims text, changes ASCII case, then runs the field transform. Once all fields are ready, it runs the whole-model transform and validates the result.
+`shape.parse`, `shape.parse_with`, `shape.config.load` / `decode`, `shape.grpc.clean` / `handle_unary` / `dispatch_unary`, and the generated HTTP, MCP, CLI and JSON-RPC handlers normalize before validation. Shape processes each field in declaration order. It normalizes nested models, trims text, changes ASCII case, normalizes Unicode NFC, then runs the field transform. Once all fields are ready, it runs the whole-model transform and validates the result.
 
 Use `shape.cli.Args` for CLI records that need normalization. A standalone `cli.Value.read` checks a format immediately.
 
