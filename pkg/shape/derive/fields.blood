@@ -712,8 +712,8 @@ priv struct ParsedBounds {
 priv fn rule_name(rule: RuleKind) -> str {
     match rule {
         .Str => "@shape.str",
-        .Number => "@shape.number",
-        .Decimal => "@shape.decimal",
+        .Number => "@shape.num",
+        .Decimal => "@shape.dec",
         .List => "@shape.list",
     }
 }

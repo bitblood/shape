@@ -4,7 +4,7 @@ namespace shape.grpc
 priv struct CreateUserReq {
     @shape.str(trim, to_lower, min_len: 3, max_len: 32)
     pub handle: str
-    @shape.number(min: 18, max: 120)
+    @shape.num(min: 18, max: 120)
     pub age: i32
 }
 

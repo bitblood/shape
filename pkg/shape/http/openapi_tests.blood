@@ -4,7 +4,7 @@ namespace shape_http_test
 
 @derive(shape.Schema)
 pub struct Filter {
-    @shape.number(min: 1, max: 25)
+    @shape.num(min: 1, max: 25)
     pub size: u64 = 10
     pub q: str
     pub tags: Vec<str>

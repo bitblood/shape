@@ -106,7 +106,7 @@ test "skipped inputs appear in OpenAPI only as an untyped path parameter" {
 @derive(Copy, http.ParamValue, shape.Schema)
 @shape.Schema(transparent)
 pub struct Size {
-    @shape.number(min: 2)
+    @shape.num(min: 2)
     pub value: u8
 }
 

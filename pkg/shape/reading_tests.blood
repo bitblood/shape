@@ -12,7 +12,7 @@ pub struct Numbers {
     pub unsigned: Option<u64>
     pub narrow: Option<i8>
     pub float: Option<f64>
-    @shape.number(min: 0) pub list: Vec<i32> = []
+    @shape.num(min: 0) pub list: Vec<i32> = []
     pub map: Map<str, u16> = Map.new()
     pub patch: std.FieldPatch<i16>
 }
@@ -63,7 +63,7 @@ test "an imported JSON Schema reads 1.0 as an integer, also next to Blood types"
 }
 
 @derive(shape.Schema, Copy)
-pub enum Choice { Empty, Loose { pub a: Option<u8>, pub b: u8 = 1 }, Strict { pub a: u8 }, Ruled { @shape.number(min: 5) pub a: u8 = 1 } }
+pub enum Choice { Empty, Loose { pub a: Option<u8>, pub b: u8 = 1 }, Strict { pub a: u8 }, Ruled { @shape.num(min: 5) pub a: u8 = 1 } }
 @derive(shape.Schema, Copy)
 @shape.Schema(deny_unknown_fields)
 pub enum Closed { Empty, Loose { pub a: Option<u8> } }
@@ -114,7 +114,7 @@ test "an imported variant keeps the one form its schema allows" {
 @derive(shape.Schema)
 pub struct Open {
     @shape.field(alias: "b") pub a: u8
-    @shape.list(min_items: 2, max_items: 2) @shape.number(max: 9) pub map: Map<str, u8> = Map.new()
+    @shape.list(min_items: 2, max_items: 2) @shape.num(max: 9) pub map: Map<str, u8> = Map.new()
 }
 @derive(shape.Schema)
 @shape.Schema(deny_unknown_fields)

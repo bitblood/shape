@@ -120,13 +120,13 @@ test "a PATCH model still refuses a missing or repeated field with a default els
 // Every default below breaks the rule of its field.
 
 @derive(shape.Schema, Copy)
-pub struct BadCall { @shape.number(min: 4) pub v: u8 = three() }
+pub struct BadCall { @shape.num(min: 4) pub v: u8 = three() }
 @derive(shape.Schema, Copy)
-pub struct BadOption { @shape.number(min: 6) pub v: Option<u8> = .Some(5) }
+pub struct BadOption { @shape.num(min: 6) pub v: Option<u8> = .Some(5) }
 @derive(shape.Schema)
 pub struct BadFormat { pub v: shape.Email = shape.Email { value: "oops" } }
 @derive(shape.Schema)
-pub struct BadItems { @shape.number(min: 2) pub v: Vec<u8> = [1] }
+pub struct BadItems { @shape.num(min: 2) pub v: Vec<u8> = [1] }
 @derive(shape.Schema)
 pub struct BadUnique { @shape.list(unique_items: true) pub v: Vec<f64> = [1.0, 1.0] }
 @derive(shape.Schema)
@@ -138,11 +138,11 @@ pub struct BadOmittedMap { @shape.field(omit_empty) @shape.list(min_items: 1) pu
 @derive(shape.Schema)
 pub struct BadTypeDefault { @shape.field(default) @shape.str(min_len: 1) pub v: str }
 @derive(shape.Schema, Copy)
-pub struct BadPatchModel { @shape.number(min: 6) pub v: Option<u8> = .Some(5), pub p: std.FieldPatch<u8> }
+pub struct BadPatchModel { @shape.num(min: 6) pub v: Option<u8> = .Some(5), pub p: std.FieldPatch<u8> }
 @derive(shape.Schema, Copy)
 pub struct BadInside { pub v: BadInner = BadInner { n: 1 } }
 @derive(shape.Schema, Copy)
-pub struct BadInner { @shape.number(min: 2) pub n: u8 }
+pub struct BadInner { @shape.num(min: 2) pub n: u8 }
 @derive(shape.Schema)
 pub struct BadRenamed { @shape.field(name: "other", alias: "more") @shape.list(min_items: 1) pub v: Vec<u8> = [] }
 @derive(shape.Schema, shape_fixture_password.Password)

@@ -393,9 +393,9 @@ test "tape_escaped_segment_len_matches_output" (seed: u64, mut t: std.Tape) {
 pub struct MessageExample {
     @str(min_len: 3)
     pub name: str
-    @number(min: 18)
+    @num(min: 18)
     pub age: u8
-    @decimal(multiple_of: "0.25")
+    @dec(multiple_of: "0.25")
     pub price: f64
     @list(min_items: 1)
     pub tags: Vec<str>

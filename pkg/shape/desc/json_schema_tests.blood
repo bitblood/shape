@@ -40,32 +40,32 @@ priv fn generations(first: shape.Description) -> Vec<shape.Description> fails { 
 
 @derive(Copy, shape.Schema)
 @shape.Schema(transparent)
-pub struct Level { @shape.number(min: 2, max: 9) pub value: u8 }
+pub struct Level { @shape.num(min: 2, max: 9) pub value: u8 }
 
 @derive(Copy, shape.Schema)
 @shape.Schema(case: .SnakeCase)
-pub enum Signal { Stop, Go { @shape.number(max: 3) pub speed: u8 } }
+pub enum Signal { Stop, Go { @shape.num(max: 3) pub speed: u8 } }
 
 @derive(Copy, shape.Schema)
 @shape.Schema(tag: "kind", case: .SnakeCase, deny_unknown_fields)
-pub enum Part { Bare, Round { @shape.decimal(gt: "0") pub radius: f64 } }
+pub enum Part { Bare, Round { @shape.dec(gt: "0") pub radius: f64 } }
 
 @derive(shape.Schema)
 pub struct Limited {
-    @shape.decimal(max: "18446744073709551615") pub all: u64
-    @shape.decimal(gt: "9223372036854775807", lt: "18446744073709551615") pub high: u64
-    @shape.decimal(gt: "-9223372036854775808", lt: "9223372036854775807") pub inner: i64
-    @shape.number(min: -5) pub low: i8
-    @shape.number(gt: 0, multiple_of: 5) pub fives: u32
-    @shape.decimal(min: "0.01", max: "0.3", multiple_of: "0.01") pub cents: f64
-    @shape.decimal(gt: "-0.5", lt: "0.5") pub half: f32
+    @shape.dec(max: "18446744073709551615") pub all: u64
+    @shape.dec(gt: "9223372036854775807", lt: "18446744073709551615") pub high: u64
+    @shape.dec(gt: "-9223372036854775808", lt: "9223372036854775807") pub inner: i64
+    @shape.num(min: -5) pub low: i8
+    @shape.num(gt: 0, multiple_of: 5) pub fives: u32
+    @shape.dec(min: "0.01", max: "0.3", multiple_of: "0.01") pub cents: f64
+    @shape.dec(gt: "-0.5", lt: "0.5") pub half: f32
     @shape.str(min_len: 2, max_len: 3) pub name: str
     @shape.str(max_len: 8) pub mail: shape.Email
     pub day: Option<shape.Date>
     @shape.list(min_items: 1, max_items: 2) @shape.str(min_len: 2) pub words: Vec<str>
     @shape.list(unique_items: true) pub ids: Vec<u8>
-    @shape.list(max_items: 1) @shape.number(min: 1, max: 3) pub counts: Map<str, u16>
-    @shape.number(max: 9) pub change: std.FieldPatch<u8>
+    @shape.list(max_items: 1) @shape.num(min: 1, max: 3) pub counts: Map<str, u16>
+    @shape.num(max: 9) pub change: std.FieldPatch<u8>
     pub levels: Vec<Level>
     pub signal: Signal
     pub part: Part
@@ -247,7 +247,7 @@ pub struct Answer {
     @shape.list(max_items: 2) pub parts: Vec<Part>
     /// Used for contact.
     pub mail: Option<shape.Email>
-    @shape.number(max: 5) pub score: u8 = 2
+    @shape.num(max: 5) pub score: u8 = 2
     pub level: Level
     pub kids: Vec<Answer> = []
 }

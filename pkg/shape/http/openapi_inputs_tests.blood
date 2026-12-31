@@ -3,7 +3,7 @@ namespace shape_http_documents
 @derive(Copy, http.ParamValue, shape.Schema)
 @shape.Schema(transparent)
 pub struct Level {
-    @shape.number(min: 2, max: 9)
+    @shape.num(min: 2, max: 9)
     pub value: u8
 }
 

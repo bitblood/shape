@@ -96,8 +96,8 @@ priv fn accepts(rule: RuleKind, ty: u64, opts: Vec<std.meta.AttrArg>) -> bool {
 test "each annotation accepts only its own field types" {
     for ty in [T_STR, T_EMAIL, T_OPT_STR] {
         assert accepts(.Str, ty, [int_opt("min_len", 1)])
-        refuses(.Number, ty, [int_opt("min", 1)], "@shape.number is only for number fields")
-        refuses(.Decimal, ty, [text_opt("min", "1")], "@shape.decimal is only for number fields")
+        refuses(.Number, ty, [int_opt("min", 1)], "@shape.num is only for number fields")
+        refuses(.Decimal, ty, [text_opt("min", "1")], "@shape.dec is only for number fields")
         refuses(.List, ty, [int_opt("min_items", 1)], "@shape.list is only for Vec and Map fields")
     }
     for ty in [T_U8, T_I8, T_F64, T_PATCH_U8] {
@@ -109,7 +109,7 @@ test "each annotation accepts only its own field types" {
     for ty in [T_VEC, T_MAP] {
         assert accepts(.List, ty, [int_opt("min_items", 1)])
         assert accepts(.Str, ty, [int_opt("min_len", 1)])
-        refuses(.Number, ty, [int_opt("min", 1)], "@shape.number is only for number fields")
+        refuses(.Number, ty, [int_opt("min", 1)], "@shape.num is only for number fields")
     }
     refuses(.Str, T_BOOL, [int_opt("min_len", 1)], "@shape.str is only for text fields")
     assert accepts(.List, T_VEC, [bool_opt("unique_items", true)])
@@ -135,8 +135,8 @@ test "text and number rules reach the items of one collection" {
 
 test "a field cannot change the rules of a user-defined wrapper" {
     refuses(.Str, T_HANDLE, [int_opt("min_len", 4)], "@shape.str is only for text fields; put the rule on the field inside")
-    refuses(.Number, T_HANDLE, [int_opt("min", 4)], "@shape.number is only for number fields")
-    refuses(.Decimal, T_HANDLE, [text_opt("min", "4")], "@shape.decimal is only for number fields")
+    refuses(.Number, T_HANDLE, [int_opt("min", 4)], "@shape.num is only for number fields")
+    refuses(.Decimal, T_HANDLE, [text_opt("min", "4")], "@shape.dec is only for number fields")
     refuses(.List, T_HANDLE, [int_opt("min_items", 4)], "@shape.list is only for Vec and Map fields")
 }
 

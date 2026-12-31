@@ -5,7 +5,7 @@ pub struct NewUser {
     /// The full name.
     @shape.str(trim, min_len: 2)
     pub name: str
-    @shape.number(min: 18)
+    @shape.num(min: 18)
     pub age: u8
 }
 

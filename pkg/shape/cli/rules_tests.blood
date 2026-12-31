@@ -10,7 +10,7 @@ priv fn failure<T: cli.Command>(args: Vec<str>) -> cli.Usage {
 @derive(shape.cli.Args, shape.Schema, Copy)
 pub struct Age {
     @cli.Command(last_wins: true)
-    @shape.number(min: 18)
+    @shape.num(min: 18)
     pub age: u64
 }
 
@@ -67,7 +67,7 @@ test "an empty error from a handwritten validator gives a usage error" {
 @shape.Schema(transparent)
 pub struct Threshold {
     @cli.Command(long: "threshold")
-    @shape.number(min: 18)
+    @shape.num(min: 18)
     pub age: u64
 }
 
@@ -79,7 +79,7 @@ test "a transparent record still names its option and value" {
 @derive(shape.cli.Args, shape.Schema, Copy)
 pub struct Verbosity {
     @cli.Command(short: "v", count: true)
-    @shape.number(min: 1, max: 3)
+    @shape.num(min: 1, max: 3)
     pub verbose: u8
 }
 
@@ -95,10 +95,10 @@ test "count errors use the decoded occurrence count including zero and saturatio
 pub struct Person {
     @shape.field(name: "user/age")
     @cli.Command(long: "years")
-    @shape.number(min: 18)
+    @shape.num(min: 18)
     pub age: u64
     @cli.Command(short: "p", count: true)
-    @shape.number(max: 1)
+    @shape.num(max: 1)
     pub proof: u16
 }
 

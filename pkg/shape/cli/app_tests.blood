@@ -7,7 +7,7 @@ pub struct NewUser {
     @shape.str(min_len: 2)
     pub name: str
     /// Age in years
-    @shape.number(min: 18)
+    @shape.num(min: 18)
     pub age: u8
 }
 
@@ -198,7 +198,7 @@ impl shape.Validate for Choice {
 @shape.Schema(transparent)
 pub struct Native {
     @cli.Command(short: "v", count: true)
-    @shape.number(max: 2)
+    @shape.num(max: 2)
     pub verbose: u8
 }
 

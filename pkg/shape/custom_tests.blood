@@ -72,7 +72,7 @@ pub struct Place {
     pub plain: bool
     @shape_fixture_geo.Degrees(axis: .Longitude, lowest: -10, whole: true, label: "Longitude")
     pub long: shape_fixture_geo.DegreesF64
-    @shape.number(min: 1)
+    @shape.num(min: 1)
     pub floor: i8
     @shape_fixture_password.Password(min_len: 3)
     pub door: shape_fixture_password.PasswordStr

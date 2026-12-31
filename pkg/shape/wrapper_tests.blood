@@ -54,14 +54,14 @@ test "wrapper types preserve independent constraints and canonical paths" {
 @derive(shape.Schema, Copy)
 @shape.Schema(transparent)
 pub struct Age {
-    @shape.number(min: 18, lt: 100)
+    @shape.num(min: 18, lt: 100)
     pub years: i8
 }
 
 @derive(shape.Schema, Copy)
 @shape.Schema(transparent)
 pub struct Price {
-    @shape.decimal(gt: "0", multiple_of: "0.25")
+    @shape.dec(gt: "0", multiple_of: "0.25")
     pub amount: f64
 }
 

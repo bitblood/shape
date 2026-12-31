@@ -7,7 +7,7 @@ priv struct ServiceConfig {
     @shape.str(min_len: 1, max_len: 64, trim, to_lower)
     pub host: str = "127.0.0.1"
 
-    @shape.number(min: 1024, max: 65535)
+    @shape.num(min: 1024, max: 65535)
     pub port: u16 = 8080
 
     pub debug: bool = false
@@ -22,10 +22,10 @@ priv struct ServiceConfig {
 @derive(Copy, Eq, Show, shape.config.Model, shape.Schema)
 @shape.Schema(check: check_range, message: "min_workers must not exceed max_workers")
 priv struct WorkerConfig {
-    @shape.number(min: 1, max: 1024)
+    @shape.num(min: 1, max: 1024)
     pub min_workers: u64 = 1
 
-    @shape.number(min: 1, max: 1024)
+    @shape.num(min: 1, max: 1024)
     pub max_workers: u64 = 8
 }
 
@@ -40,7 +40,7 @@ priv struct NestedListConfig {
 
 @derive(Copy, Eq, Show, shape.config.Model, shape.Schema)
 priv struct BadDefaultConfig {
-    @shape.number(min: 1024, max: 65535)
+    @shape.num(min: 1024, max: 65535)
     pub port: u16 = 80
 }
 
@@ -443,7 +443,7 @@ test "nested JSON issues use the source of the decoded field" {
 @derive(Copy, shape.config.Model, shape.Schema)
 priv struct AliasedConfig {
     @config.Config(key: "broker.port", env: "PORT")
-    @shape.number(min: 1024)
+    @shape.num(min: 1024)
     pub port: u16 = 80
 }
 
@@ -486,7 +486,7 @@ priv struct BrokerConfig {
     pub endpoints: Json<Vec<shape.Url>>
 
     @config.Config(env: "WORKERS")
-    @shape.number(min: 1)
+    @shape.num(min: 1)
     pub workers: u64
 
     @shape.str(not_blank)
@@ -518,11 +518,11 @@ test "model resolves several aliases, nested issues and plain fields independent
 priv struct RenamedSettings {
     @shape.field(name: "listen/port~")
     @config.Config(key: "broker.port", env: "PORT")
-    @shape.number(min: 1024)
+    @shape.num(min: 1024)
     pub port: u16
 
     @config.Config(key: "pool.size")
-    @shape.number(min: 1)
+    @shape.num(min: 1)
     pub worker_count: u64
 }
 
@@ -542,7 +542,7 @@ test "Shape wire names resolve to config keys before looking up origins" {
 @derive(Copy, shape.config.Model, shape.Schema)
 @shape.Schema(field_case: .CamelCase)
 priv struct WorkerPool {
-    @shape.number(min: 1)
+    @shape.num(min: 1)
     pub pool_size: u64
 }
 
@@ -557,7 +557,7 @@ test "field_case alone maps issue paths to plain snapshot keys" {
 priv struct FieldOnlyRenamed {
     @shape.field(name: "listen/port~")
     @config.Config(key: "broker.port", env: "PORT")
-    @shape.number(min: 1024)
+    @shape.num(min: 1024)
     pub port: u16
 }
 

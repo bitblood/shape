@@ -333,7 +333,7 @@ pub fn shape.internal.validate_text_map<M: shape.str, T: Validate>(model: M, slo
     }
 }
 
-pub fn shape.internal.validate_number_list<M: shape.number + shape.decimal, T: Validate>(
+pub fn shape.internal.validate_number_list<M: shape.num + shape.dec, T: Validate>(
     model: M,
     slot: u64,
     items: Vec<T>,
@@ -341,13 +341,13 @@ pub fn shape.internal.validate_number_list<M: shape.number + shape.decimal, T: V
 ) {
     each_list_item(items, mut ctx) { item, i, mut c =>
         if item_is_sound(item, mut c) {
-            shape.number.validate_item(model, slot, i, "", mut c)
-            shape.decimal.validate_item(model, slot, i, "", mut c)
+            shape.num.validate_item(model, slot, i, "", mut c)
+            shape.dec.validate_item(model, slot, i, "", mut c)
         }
     }
 }
 
-pub fn shape.internal.validate_number_map<M: shape.number + shape.decimal, T: Validate>(
+pub fn shape.internal.validate_number_map<M: shape.num + shape.dec, T: Validate>(
     model: M,
     slot: u64,
     items: Map<str, T>,
@@ -355,8 +355,8 @@ pub fn shape.internal.validate_number_map<M: shape.number + shape.decimal, T: Va
 ) {
     each_map_item(items, mut ctx) { item, key, mut c =>
         if item_is_sound(item, mut c) {
-            shape.number.validate_item(model, slot, 0, key, mut c)
-            shape.decimal.validate_item(model, slot, 0, key, mut c)
+            shape.num.validate_item(model, slot, 0, key, mut c)
+            shape.dec.validate_item(model, slot, 0, key, mut c)
         }
     }
 }

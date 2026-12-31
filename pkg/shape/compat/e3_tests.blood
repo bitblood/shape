@@ -15,7 +15,7 @@ pub struct StorageAccountV1 {
     pub name: str
 
     @shape.field(id: 2)
-    @shape.number(min: 18)
+    @shape.num(min: 18)
     pub age: u8
 }
 
@@ -28,7 +28,7 @@ pub struct StorageAccountV2 {
     pub name: str
 
     @shape.field(id: 2)
-    @shape.number(min: 18)
+    @shape.num(min: 18)
     pub age: u8
 
     @shape.field(id: 3, historical_empty: true)
@@ -98,7 +98,7 @@ pub struct DocAccountBefore {
 
     /// Original source comment to be overridden later.
     @shape.field(id: 2)
-    @shape.number(min: 18)
+    @shape.num(min: 18)
     pub age: u8
 
     @shape.field(id: 3)
@@ -117,7 +117,7 @@ pub struct DocAccountAfter {
 
     /// Ignored because explicit description wins.
     @shape.field(id: 2, description: "Minimum legal age in years.")
-    @shape.number(min: 18)
+    @shape.num(min: 18)
     pub age: u8
 
     @shape.field(id: 3)

@@ -110,7 +110,7 @@ pub struct VariantMeta {
 
 /// The one derive for a model: JSON coding, validation, description and every rule annotation.
 @deriver(
-    expand_derives: [shape.Core, shape.field, shape.variant, shape.str, shape.number, shape.decimal, shape.list, shape.ThirdPartyRules],
+    expand_derives: [shape.Core, shape.field, shape.variant, shape.str, shape.num, shape.dec, shape.list, shape.ThirdPartyRules],
     attrs: shape.SchemaOptions
 )
 pub trait Schema {}
@@ -175,7 +175,7 @@ pub trait Describe {
 /// Standalone narrow derive bundle for `shape.Validate` + rule annotations without `std.Json` or `shape.Describe`.
 /// (Blood requires `expand_derives` bundle traits to declare no methods, separate from `shape.Validate`.)
 @deriver(
-    expand_derives: [shape.ValidateCore, shape.field, shape.variant, shape.str, shape.number, shape.decimal, shape.list, shape.ThirdPartyRules],
+    expand_derives: [shape.ValidateCore, shape.field, shape.variant, shape.str, shape.num, shape.dec, shape.list, shape.ThirdPartyRules],
     attrs: shape.SchemaOptions
 )
 pub trait Validator {}
@@ -183,7 +183,7 @@ pub trait Validator {}
 /// Standalone narrow derive bundle for `shape.Describe` + rule annotations without `std.Json` or `shape.Validate`.
 /// (Blood requires `expand_derives` bundle traits to declare no methods, separate from `shape.Describe`.)
 @deriver(
-    expand_derives: [shape.DescribeCore, shape.field, shape.variant, shape.str, shape.number, shape.decimal, shape.list, shape.ThirdPartyRules],
+    expand_derives: [shape.DescribeCore, shape.field, shape.variant, shape.str, shape.num, shape.dec, shape.list, shape.ThirdPartyRules],
     attrs: shape.SchemaOptions
 )
 pub trait Descriptor {}
@@ -208,7 +208,7 @@ pub trait Descriptor {}
         shape.IssueCode,
         shape.ThirdPartyRules,
         shape.Validate,
-        shape.decimal,
+        shape.dec,
         shape.field,
         shape.internal.check_const,
         shape.internal.check_f32_finite,
@@ -226,7 +226,7 @@ pub trait Descriptor {}
         shape.internal.verify_transparent_field,
         shape.is_valid,
         shape.list,
-        shape.number,
+        shape.num,
         shape.str,
         shape.variant,
         std.FieldPatch,
@@ -259,7 +259,7 @@ pub trait ValidateCore {
         shape.TypeRef,
         shape.TypeSchema,
         shape.VariantSchema,
-        shape.decimal,
+        shape.dec,
         shape.field,
         shape.internal.check_const,
         shape.internal.desc_build_field,
@@ -284,7 +284,7 @@ pub trait ValidateCore {
         shape.internal.verify_transparent_field,
         shape.internal.with_item_constraints,
         shape.list,
-        shape.number,
+        shape.num,
         shape.str,
         shape.variant,
         std.Map,
@@ -327,8 +327,8 @@ pub trait DescribeCore {
         shape.field,
         shape.variant,
         shape.str,
-        shape.number,
-        shape.decimal,
+        shape.num,
+        shape.dec,
         shape.list,
         shape.ThirdPartyRules,
         // 16..34: ValidateUses helpers (18 items)
@@ -742,7 +742,7 @@ pub struct StrOptions {
     pub nfc: bool = false
 }
 
-/// Options of `@shape.number`: integer limits for any number field.
+/// Options of `@shape.num`: integer limits for any number field.
 @derive(Copy)
 pub struct NumberOptions {
     pub min: i64 = 0
@@ -752,7 +752,7 @@ pub struct NumberOptions {
     pub multiple_of: i64 = 0
 }
 
-/// Options of `@shape.decimal`: exact limits written as decimal text.
+/// Options of `@shape.dec`: exact limits written as decimal text.
 pub struct DecimalOptions {
     pub min: str = ""
     pub gt: str = ""
@@ -835,7 +835,7 @@ pub trait str {
         shape.internal.widen_u32,
     ]
 )
-pub trait number {
+pub trait num {
     fn validate_slot(model: Self, slot: u64, mut ctx: Context)
     fn validate_item(model: Self, slot: u64, index: u64, key: str, mut ctx: Context)
     fn slot_constraints(slot: u64) -> Constraints
@@ -869,7 +869,7 @@ pub trait number {
         shape.internal.widen_u32,
     ]
 )
-pub trait decimal {
+pub trait dec {
     fn validate_slot(model: Self, slot: u64, mut ctx: Context)
     fn validate_item(model: Self, slot: u64, index: u64, key: str, mut ctx: Context)
     fn slot_constraints(slot: u64) -> Constraints
@@ -967,7 +967,7 @@ priv fn replaces_bound(next: Option<str>, next_exclusive: bool, old: Option<str>
     }
 }
 
-/// Combine `@shape.number` and `@shape.decimal` on one field, keeping the tighter bounds.
+/// Combine `@shape.num` and `@shape.dec` on one field, keeping the tighter bounds.
 ///
 /// Validation applies both annotations. When both set `multiple_of`, a description can hold
 /// only one divisor. It holds the decimal one, so it is looser than validation.

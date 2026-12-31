@@ -156,10 +156,10 @@ pub struct ValidateOnlyModel {
     @shape.str(trim, min_len: 2)
     pub display_name: str
 
-    @shape.number(min: 0, max: 120)
+    @shape.num(min: 0, max: 120)
     pub min_age: u8
 
-    @shape.number(min: 0, max: 120)
+    @shape.num(min: 0, max: 120)
     pub max_age: u8
 
     @shape.list(min_items: 1, unique_items)
@@ -364,7 +364,7 @@ pub struct ContainerPropagation {
     pub contacts: Map<str, shape.Email>
 
     @shape.list(min_items: 1, max_items: 3)
-    @shape.number(min: 0, max: 100)
+    @shape.num(min: 0, max: 100)
     pub scores: Map<str, i64>
 
     @shape.str(trim, max_len: 30)

@@ -10,7 +10,7 @@ pub struct Item {
 pub struct Page {
     @http.Query(name: "size")
     @shape.field(name: "size")
-    @shape.number(min: 1, max: 10)
+    @shape.num(min: 1, max: 10)
     pub page_size: u64 = 5
 }
 

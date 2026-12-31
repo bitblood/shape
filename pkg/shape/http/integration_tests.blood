@@ -15,7 +15,7 @@ pub fn in_order(meeting: Meeting) -> bool { meeting.start < meeting.end }
 
 @derive(http.Query, shape.Schema)
 pub struct Filter {
-    @shape.number(min: 1, max: 3)
+    @shape.num(min: 1, max: 3)
     pub size: Option<u8>
     @shape.list(unique_items, max_items: 2)
     pub tag: Vec<str>
@@ -312,7 +312,7 @@ pub struct ProfileV1 {
 pub struct ProfileV2 {
     @shape.str(min_len: 2)
     pub name: str
-    @shape.number(min: 18)
+    @shape.num(min: 18)
     pub age: u8
 }
 

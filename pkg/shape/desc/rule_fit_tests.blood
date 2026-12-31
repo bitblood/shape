@@ -180,8 +180,8 @@ test "an import keeps contradictory limits and keywords for other types" {
 
 @derive(Schema, Copy)
 priv struct ConflictingLimits {
-    @shape.number(min: 5)
-    @shape.decimal(max: "4.5")
+    @shape.num(min: 5)
+    @shape.dec(max: "4.5")
     n: f64
 }
 

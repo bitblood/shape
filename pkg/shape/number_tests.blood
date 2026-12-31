@@ -374,10 +374,10 @@ test "multiples of very large and very small numbers are found" {
 }
 
 test "number limits that no value of the field can meet are refused at compile time" {
-    // `@shape.decimal(min: "1e39")` on an `f32`, and `gt: "1e309"` on an `f64`.
+    // `@shape.dec(min: "1e39")` on an `f32`, and `gt: "1e309"` on an `f64`.
     assert !is_allowed(NumBounds { min: .Some(shape.internal.parse_exact_decimal("1e39")?) }, .Float { bits: 32 })
     assert !is_allowed(NumBounds { gt: .Some(shape.internal.parse_exact_decimal("1e309")?) }, .Float { bits: 64 })
-    // `@shape.number(min: 1, max: 2, multiple_of: 5)` on a `u8`.
+    // `@shape.num(min: 1, max: 2, multiple_of: 5)` on a `u8`.
     let none = NumBounds {
         min: .Some(shape.internal.parse_exact_decimal("1")?),
         max: .Some(shape.internal.parse_exact_decimal("2")?),
@@ -388,7 +388,7 @@ test "number limits that no value of the field can meet are refused at compile t
 
 @derive(shape.Schema)
 priv struct PriceList {
-    @shape.decimal(min: "0.05", max: "9999.95", multiple_of: "0.05")
+    @shape.dec(min: "0.05", max: "9999.95", multiple_of: "0.05")
     prices: Vec<f64>
 }
 

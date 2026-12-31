@@ -4,7 +4,7 @@ namespace shape.grpc
 priv struct StreamEvent {
     @shape.str(trim, not_blank)
     pub topic: str
-    @shape.number(min: 1)
+    @shape.num(min: 1)
     pub seq: i32
 }
 

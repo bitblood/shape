@@ -32,7 +32,7 @@ pub struct SeparateUserV1 {
     pub name: str
 
     @shape.field(id: 3)
-    @shape.number(min: 18)
+    @shape.num(min: 18)
     pub age: u8
 }
 
@@ -44,7 +44,7 @@ pub struct SeparateUserV2 {
     pub name: str
 
     @shape.field(id: 3)
-    @shape.number(min: 21)
+    @shape.num(min: 21)
     pub age: u8
 
     @shape.field(id: 4, historical_empty: true)

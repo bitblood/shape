@@ -47,13 +47,13 @@ priv struct UserPatch {
 
 @derive(Copy, Schema, Eq)
 priv struct AllPatch {
-    @number(min: 10)
+    @num(min: 10)
     score: std.FieldPatch<u8>
 }
 
 @derive(Copy, Schema, Eq)
 priv struct DefaultChecked {
-    @number(min: 10)
+    @num(min: 10)
     count: u8 = 5
 }
 
@@ -292,7 +292,7 @@ priv struct ValRecord {
     @str(min_len: 3, max_len: 16)
     username: str
 
-    @number(min: 18, max: 120)
+    @num(min: 18, max: 120)
     age: u8
 
     @str(max_len: 32)
@@ -312,7 +312,7 @@ priv fn ValRecord.is_ok(r: ValRecord) -> bool {
 priv enum ExtAction {
     Ping,
     Move {
-        @number(min: 1)
+        @num(min: 1)
         steps: u8
     },
 }
@@ -344,9 +344,9 @@ priv struct ValPatch {
 priv struct FastScalar {
     @str(min_len: 3, max_len: 32)
     name: str
-    @number(min: 18, max: 120, multiple_of: 2)
+    @num(min: 18, max: 120, multiple_of: 2)
     age: u8
-    @decimal(min: "0.0", max: "1.0", multiple_of: "0.1")
+    @dec(min: "0.0", max: "1.0", multiple_of: "0.1")
     ratio: f64
 }
 
@@ -548,7 +548,7 @@ priv struct DescContact {
     username: str
 
     /// Age in whole years.
-    @number(min: 18, max: 120)
+    @num(min: 18, max: 120)
     age: u8 = 21
 
     @str(max_len: 120)

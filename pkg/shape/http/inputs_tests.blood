@@ -7,7 +7,7 @@ namespace shape_http_inputs
 @derive(Copy, http.ParamValue, shape.Schema)
 @shape.Schema(transparent)
 pub struct Level {
-    @shape.number(min: 2, max: 9)
+    @shape.num(min: 2, max: 9)
     pub value: u8
 }
 
@@ -15,7 +15,7 @@ pub struct Level {
 pub struct Page {
     @http.Query(name: "size")
     @shape.field(name: "size")
-    @shape.number(min: 2, max: 9)
+    @shape.num(min: 2, max: 9)
     pub limit: u8
 }
 
@@ -31,7 +31,7 @@ pub struct Login {
     pub user: str
     @http.Query(name: "n")
     @shape.field(name: "n")
-    @shape.number(max: 9)
+    @shape.num(max: 9)
     pub tries: Option<u8>
     @shape.list(max_items: 2)
     pub tag: Vec<str>
