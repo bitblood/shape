@@ -49,7 +49,7 @@ Change `"ada"` to `"ada@example.com"` and run it again. It prints `Looks good`. 
 
 ## Documentation
 
-All guides below match Shape `v0.4.0` on Blood `0.0.28` (lowercase `@shape.str` / `@shape.number` rules, binary wire codecs, physical layouts, compatibility checks, staged migrations, and all six adapters). Keep all Shape packages on the same revision.
+All guides below match Shape on Blood `0.0.28` (`@shape.str`, `@shape.num`, `@shape.dec`, `@shape.list`, binary wire codecs, physical layouts, compatibility checks, staged migrations, and all six adapters). Keep all Shape packages on the same revision.
 
 | I want to… | Start here |
 |---|---|

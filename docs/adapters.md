@@ -79,7 +79,7 @@ namespace example
 pub struct User {
     @shape.str(min_len: 2)
     pub name: str
-    @shape.number(min: 18)
+    @shape.num(min: 18)
     pub age: u8
 }
 
@@ -131,7 +131,7 @@ pub struct Username {
 
 @derive(http.Query, shape.Schema)
 pub struct Page {
-    @shape.number(min: 1, max: 100)
+    @shape.num(min: 1, max: 100)
     pub limit: u64 = 20
 }
 
@@ -242,7 +242,7 @@ pub struct NewUser {
     /// The full name.
     @shape.str(min_len: 2)
     pub name: str
-    @shape.number(min: 18)
+    @shape.num(min: 18)
     pub age: u8
 }
 
@@ -396,7 +396,7 @@ namespace example
 
 @derive(Copy, shape.Schema)
 pub struct ListenRequest {
-    @shape.number(min: 1024)
+    @shape.num(min: 1024)
     pub port: u16
 }
 
@@ -460,7 +460,7 @@ pub struct NewUser {
     @shape.str(min_len: 2)
     pub name: str
     /// Age in years
-    @shape.number(min: 18)
+    @shape.num(min: 18)
     pub age: u8
 }
 
@@ -585,7 +585,7 @@ namespace example
 @derive(Copy, shape.config.Model, shape.Schema)
 pub struct Settings {
     @config.Config(key: "broker.port", env: "PORT")
-    @shape.number(min: 1024)
+    @shape.num(min: 1024)
     pub port: u16 = 8080
 }
 
@@ -638,7 +638,7 @@ namespace example
 pub struct User {
     @shape.str(min_len: 2)
     pub name: str
-    @shape.number(min: 18)
+    @shape.num(min: 18)
     pub age: u8
 }
 

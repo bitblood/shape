@@ -39,7 +39,7 @@ namespace example
 pub struct User {
     @shape.str(min_len: 2)
     pub name: str
-    @shape.number(min: 18)
+    @shape.num(min: 18)
     pub age: u8
 }
 
@@ -98,7 +98,7 @@ test "guide: write JSON" {
 
 `@derive(shape.Schema)` implements `std.Json`, `shape.Validate` and `shape.Describe`. Use a narrower derive when you already have a serializer or need only one operation.
 
-- `@derive(shape.Validator)` implements `shape.Validate` plus all rule annotations (`@shape.field`, `@shape.variant`, `@shape.str`, `@shape.number`, `@shape.decimal`, `@shape.list`) without generating `std.Json` or `shape.Describe`.
+- `@derive(shape.Validator)` implements `shape.Validate` plus all rule annotations (`@shape.field`, `@shape.variant`, `@shape.str`, `@shape.num`, `@shape.dec`, `@shape.list`) without generating `std.Json` or `shape.Describe`.
 - `@derive(shape.Descriptor)` implements `shape.Describe` plus rule annotations without generating `std.Json` or `shape.Validate`.
 
 You can combine them (`@derive(shape.Validator, shape.Descriptor)`) or pair either with `@derive(shape.Codec)` (see [Binary Wire Codec](wire-codec.md)).
@@ -260,11 +260,13 @@ test "guide: distinguish omission from null" {
 | Reject uppercase or lowercase ASCII letters | `@shape.str(lowercase)` or `@shape.str(uppercase)` |
 | Trim or change ASCII case before checks | `@shape.str(trim, to_lower)` or `to_upper` |
 | Normalize Unicode text to NFC before checks | `@shape.str(nfc)` |
-| A number from 1 to 10 | `@shape.number(min: 1, max: 10)` |
-| A number above 0 (strict bound) | `@shape.number(gt: 0)` (also `lt`, `multiple_of`) |
-| A price of at least 0.01 | `@shape.decimal(min: "0.01")` (also `max`, `gt`, `lt`, `multiple_of`) |
+| A number from 1 to 10 | `@shape.num(min: 1, max: 10)` |
+| A number above 0 (strict bound) | `@shape.num(gt: 0)` (also `lt`, `multiple_of`) |
+| A price of at least 0.01 | `@shape.dec(min: "0.01")` (also `max`, `gt`, `lt`, `multiple_of`) |
 | A list of 1 to 5 items | `@shape.list(min_items: 1, max_items: 5)` |
 | A list without duplicates | `@shape.list(unique_items)` |
+
+> **Migrating from `v0.4.0`:** rename `@shape.number(...)` to `@shape.num(...)` and `@shape.decimal(...)` to `@shape.dec(...)`. The shorter `dec` name also avoids colliding with Blood's external `decimal` package (used by `otel`).
 
 ## Built-in format types
 
@@ -614,7 +616,7 @@ Read `path` as a JSON Pointer. The empty string points at the root and `/members
 | Pydantic | Shape |
 |---|---|
 | `class User(BaseModel)` | `@derive(shape.Schema)` on a struct |
-| `Field(min_length=2)`, `Field(ge=18)` | `@shape.str(min_len: 2)`, `@shape.number(min: 18)` |
+| `Field(min_length=2)`, `Field(ge=18)` | `@shape.str(min_len: 2)`, `@shape.num(min: 18)` |
 | `User.model_validate_json(raw)` | `shape.parse<User>(raw)?` |
 | `user.model_dump_json()` | `std.json.encode(user)` |
 | `@field_validator`, `@model_validator` | `@shape.field(check: ...)`, `@shape.Schema(check: ...)` |

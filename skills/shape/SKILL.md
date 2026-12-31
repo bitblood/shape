@@ -5,7 +5,7 @@ description: Check data in Blood with the shape package. Use when code imports s
 
 # Use shape
 
-Targets Blood `0.0.28` and Shape `v0.4.0` (lowercase `@shape.str` / `@shape.number` rules, binary wire codecs, physical layouts, compatibility checks, staged migrations, and all six adapters).
+Targets Blood `0.0.28` and Shape (`@shape.str`, `@shape.num`, `@shape.dec`, `@shape.list`, binary wire codecs, physical layouts, compatibility checks, staged migrations, and all six adapters). Migrating from `v0.4.0`? Rename `@shape.number` → `@shape.num` and `@shape.decimal` → `@shape.dec`.
 
 Put rules on the struct. Use `shape.parse` to decode, normalize and validate incoming JSON.
 
@@ -14,7 +14,7 @@ Put rules on the struct. Use `shape.parse` to decode, normalize and validate inc
 pub struct User {
     @shape.str(min_len: 2)
     pub name: str
-    @shape.number(min: 18)
+    @shape.num(min: 18)
     pub age: u8
 }
 
@@ -150,11 +150,11 @@ Full reference: [Protocol & app adapters](../../docs/adapters.md) ([GitHub](http
 - **Reading with `std.json.decode`** skips every rule. Use `shape.parse`. For writing, `std.json.encode` is right.
 - **Creating a struct** checks nothing. Call `validate()` (or `shape.is_valid(value)` for yes or no), or `shape.clean(move value)` when you also want normalizers and `transform:` to run.
 
-So test one good and one bad value for every rule you add. Run `blood check` too: `blood test` alone can pass while a wrong rule, such as `@shape.number` on a `str`, is left out.
+So test one good and one bad value for every rule you add. Run `blood check` too: `blood test` alone can pass while a wrong rule, such as `@shape.num` on a `str`, is left out.
 
 ## Also easy to get wrong
 
-- Limits of `@shape.decimal` are text: `min: "0.01"`. A bare `0.01` ends in "construct: malformed".
+- Limits of `@shape.dec` are text: `min: "0.01"`. A bare `0.01` ends in "construct: malformed".
 - `"36"` is not a number, and unknown JSON keys are ignored. Refuse them with `@shape.Schema(deny_unknown_fields)`.
 - Decide on `issue.code`, show `issue.message`. Messages can change.
 - A JSON Schema does not include your own `check:` functions. Read what an AI model returns with `shape.parse`.
