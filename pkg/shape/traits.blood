@@ -6,7 +6,7 @@ namespace shape
 /// (`@shape.Schema(case: ...)`).
 @derive(Copy, Eq, Show)
 pub enum FieldCase {
-    None,
+    Keep,
     CamelCase,
     SnakeCase,
     KebabCase,
@@ -21,8 +21,8 @@ pub struct SchemaOptions {
     pub name: str = ""
     pub version: i64 = 0
     // Wire & casing
-    pub field_case: FieldCase = .None
-    pub case: FieldCase = .None
+    pub field_case: FieldCase = .Keep
+    pub case: FieldCase = .Keep
     pub transparent: bool = false
     pub tag: str = ""
     pub deny_unknown_fields: bool = false
@@ -109,6 +109,7 @@ pub struct VariantMeta {
 }
 
 /// The one derive for a model: JSON coding, validation, description and every rule annotation.
+@sealed
 @deriver(
     expand_derives: [shape.Core, shape.field, shape.variant, shape.str, shape.num, shape.dec, shape.list, shape.ThirdPartyRules],
     attrs: shape.SchemaOptions
@@ -117,6 +118,7 @@ pub trait Schema {}
 
 /// Field metadata and hook annotation (`@shape.field(...)`). `@derive(shape.Schema)`,
 /// `@derive(shape.Validator)` and `@derive(shape.Descriptor)` include this trait.
+@sealed
 @deriver(
     derive_field,
     attrs: shape.FieldOptions,
@@ -144,6 +146,7 @@ pub trait field {
 
 /// Enum variant metadata annotation (`@shape.variant(...)`). `@derive(shape.Schema)`,
 /// `@derive(shape.Validator)` and `@derive(shape.Descriptor)` include this trait.
+@sealed
 @deriver(
     derive_variant,
     attrs: shape.VariantOptions,
@@ -161,7 +164,7 @@ pub trait Validate {
     /// Normalize `x` in place before validation. Default is a no-op.
     fn normalize(mut _x: Self) {}
     fn validate(x: Self) fails { Error } {
-        validate_with(x, Limits.default())?
+        validate_with(x, Limits {})?
     }
     fn check(x: Self) -> bool { is_valid(x) }
 }
@@ -174,6 +177,7 @@ pub trait Describe {
 
 /// Standalone narrow derive bundle for `shape.Validate` + rule annotations without `std.Json` or `shape.Describe`.
 /// (Blood requires `expand_derives` bundle traits to declare no methods, separate from `shape.Validate`.)
+@sealed
 @deriver(
     expand_derives: [shape.ValidateCore, shape.field, shape.variant, shape.str, shape.num, shape.dec, shape.list, shape.ThirdPartyRules],
     attrs: shape.SchemaOptions
@@ -182,6 +186,7 @@ pub trait Validator {}
 
 /// Standalone narrow derive bundle for `shape.Describe` + rule annotations without `std.Json` or `shape.Validate`.
 /// (Blood requires `expand_derives` bundle traits to declare no methods, separate from `shape.Describe`.)
+@sealed
 @deriver(
     expand_derives: [shape.DescribeCore, shape.field, shape.variant, shape.str, shape.num, shape.dec, shape.list, shape.ThirdPartyRules],
     attrs: shape.SchemaOptions
@@ -190,6 +195,7 @@ pub trait Descriptor {}
 
 /// Reads `@shape.Validator` and writes `shape.Validate` without generating `std.Json` or `shape.Describe`.
 /// `@derive(shape.Validator)` includes this trait.
+@sealed
 @deriver(
     derive_validate_core,
     attr_owner: shape.Validator,
@@ -240,6 +246,7 @@ pub trait ValidateCore {
 
 /// Reads `@shape.Descriptor` and writes `shape.Describe` without generating `std.Json` or `shape.Validate`.
 /// `@derive(shape.Descriptor)` includes this trait.
+@sealed
 @deriver(
     derive_describe_core,
     attr_owner: shape.Descriptor,
@@ -302,6 +309,7 @@ pub trait DescribeCore {
 
 /// Reads `@shape.Schema` and writes `std.Json`, `shape.Validate` and `shape.Describe`.
 /// `@derive(shape.Schema)` includes this trait.
+@sealed
 @deriver(
     derive_core,
     attr_owner: shape.Schema,
@@ -453,13 +461,8 @@ pub fn wire_name<T: Core>(slot: u64) -> str {
     Core.wire_name<T>(slot)
 }
 
-/// Decode one complete JSON value, normalize it, and validate it once under default limits.
-pub fn parse<T: std.Json + Validate + std.Storable>(raw: str) -> T fails { Error } {
-    parse_with<T>(raw, Limits.default())?
-}
-
-/// Decode one complete JSON value, normalize it, and validate it once under explicit limits.
-pub fn parse_with<T: std.Json + Validate + std.Storable>(raw: str, limits: Limits) -> T fails { Error } {
+/// Decode one complete JSON value, normalize it, and validate it once.
+pub fn parse<T: std.Json + Validate + std.Storable>(raw: str, limits: Limits = Limits {}) -> T fails { Error } {
     let ctx = Context.new(limits)?
     if raw.len() > limits.max_input_bytes {
         fail Error.single("", .LimitExceeded, input_size_message(limits.max_input_bytes))
@@ -473,13 +476,8 @@ pub fn normalize<T: Validate>(mut value: T) {
     Validate.normalize(mut value)
 }
 
-/// Normalize `value` and validate it under default limits, returning the cleaned value.
-pub fn clean<T: Validate>(move value: T) -> T fails { Error } {
-    clean_with(move value, Limits.default())?
-}
-
-/// Normalize `value` and validate it under explicit limits, returning the cleaned value.
-pub fn clean_with<T: Validate>(move value: T, limits: Limits) -> T fails { Error } {
+/// Normalize `value` and validate it, returning the cleaned value.
+pub fn clean<T: Validate>(move value: T, limits: Limits = Limits {}) -> T fails { Error } {
     clean_in_context(move value, Context.new(limits)?)?
 }
 
@@ -775,6 +773,7 @@ pub struct ListOptions {
 // `index` or one value of a `Map` by `key`, for rules that apply to items.
 
 /// Text rules. `@derive(shape.Schema)` includes this trait.
+@sealed
 @deriver(
     derive_str,
     attrs: shape.StrOptions,
@@ -807,6 +806,7 @@ pub trait str {
 }
 
 /// Integer limits. `@derive(shape.Schema)` includes this trait.
+@sealed
 @deriver(
     derive_number,
     attrs: shape.NumberOptions,
@@ -842,6 +842,7 @@ pub trait num {
 }
 
 /// Exact decimal limits. `@derive(shape.Schema)` includes this trait.
+@sealed
 @deriver(
     derive_decimal,
     attrs: shape.DecimalOptions,
@@ -876,6 +877,7 @@ pub trait dec {
 }
 
 /// Collection rules. `@derive(shape.Schema)` includes this trait.
+@sealed
 @deriver(
     derive_list,
     attrs: shape.ListOptions,
@@ -951,9 +953,15 @@ pub fn shape.internal.list_constraints(o: ListOptions, unique_in_schema: bool) -
     }
 }
 
+@derive(Copy)
+priv struct BoundCompare {
+    next_exclusive: bool
+    lower: bool
+}
+
 // Whether `next` leaves fewer values than `old`. Equal limits differ only when
 // `next` excludes the endpoint.
-priv fn replaces_bound(next: Option<str>, next_exclusive: bool, old: Option<str>, lower: bool) -> bool {
+priv fn replaces_bound(next: Option<str>, old: Option<str>, cmp: BoundCompare) -> bool {
     let .Some(a) = next else { return false }
     let .Some(b) = old else { return true }
     // Both texts were parsed at compile time, so this cannot fail.
@@ -961,9 +969,9 @@ priv fn replaces_bound(next: Option<str>, next_exclusive: bool, old: Option<str>
         shape.internal.NumError { .. } => return false,
     }
     match order {
-        .Greater => lower,
-        .Less => !lower,
-        .Equal => next_exclusive,
+        .Greater => cmp.lower,
+        .Less => !cmp.lower,
+        .Equal => cmp.next_exclusive,
     }
 }
 
@@ -975,13 +983,13 @@ pub fn shape.internal.join_number_constraints(number: Constraints, decimal: Cons
     let out = decimal.clone()
     let low = if number.min.is_some() { number.min.clone() } else { number.gt.clone() }
     let old_low = if decimal.min.is_some() { decimal.min.clone() } else { decimal.gt.clone() }
-    if replaces_bound(low, number.gt.is_some(), old_low, true) {
+    if replaces_bound(low, old_low, BoundCompare { next_exclusive: number.gt.is_some(), lower: true }) {
         out.min = number.min.clone()
         out.gt = number.gt.clone()
     }
     let high = if number.max.is_some() { number.max.clone() } else { number.lt.clone() }
     let old_high = if decimal.max.is_some() { decimal.max.clone() } else { decimal.lt.clone() }
-    if replaces_bound(high, number.lt.is_some(), old_high, false) {
+    if replaces_bound(high, old_high, BoundCompare { next_exclusive: number.lt.is_some(), lower: false }) {
         out.max = number.max.clone()
         out.lt = number.lt.clone()
     }
@@ -1052,6 +1060,7 @@ pub trait CustomValue {}
 /// `@derive(shape.Schema)`, `@derive(shape.Validator)` and `@derive(shape.Descriptor)` include it.
 /// If the compiler reports that `ThirdPartyRules_for_YourModel` lacks a trait, add the annotation
 /// of the third-party type to the model's `@derive`.
+@sealed
 @deriver(
     derive_third_party,
     uses: [

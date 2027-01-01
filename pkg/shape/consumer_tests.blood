@@ -378,7 +378,7 @@ test "tape_differential_parse_equals_decode_plus_validate" (seed: u64, mut t: st
     let d_res = try std.json.decode<Contact>(raw)
     match d_res {
         .Err(bad) => {
-            let want = shape.Error.from_json_bad(bad, shape.Limits.default().max_path_bytes)
+            let want = shape.Error.from_json_bad(bad, (shape.Limits {}).max_path_bytes)
             match p_res {
                 .Ok(_v) => assert(false),
                 .Err(got) => assert(got == want),
@@ -1108,17 +1108,17 @@ test "generated values get exactly the issues their rules call for, on every pat
     let want = std.text.join(c.want, "\n")
     let ok = c.want.len() == 0
 
-    let parsed = match (try shape.parse_with<QaItem>(c.json, limits)) { .Ok(_) => "", .Err(e) => qa_issues(e) }
+    let parsed = match (try shape.parse<QaItem>(c.json, limits)) { .Ok(_) => "", .Err(e) => qa_issues(e) }
     assert parsed == want
     let value = std.json.decode<QaItem>(c.json)?
     let checked = match (try shape.validate_with(value, limits)) { .Ok(_) => "", .Err(e) => qa_issues(e) }
     assert checked == want
     assert shape.is_valid(value) == ok
-    let described = match (try desc.validate_json_with(c.json, limits)) { .Ok(_) => "", .Err(e) => qa_issues(e) }
+    let described = match (try desc.validate_json(c.json, limits)) { .Ok(_) => "", .Err(e) => qa_issues(e) }
     assert described == want
     assert eval_json_schema(schema, c.json) == ok
     // What Shape writes, it reads back with the same verdict.
-    let again = match (try shape.parse_with<QaItem>(std.json.encode(value), limits)) { .Ok(_) => "", .Err(e) => qa_issues(e) }
+    let again = match (try shape.parse<QaItem>(std.json.encode(value), limits)) { .Ok(_) => "", .Err(e) => qa_issues(e) }
     assert again == want
 }
 

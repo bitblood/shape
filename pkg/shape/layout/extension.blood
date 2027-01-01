@@ -10,11 +10,6 @@ pub struct ExtensionLimits {
     pub max_depth: u32 = 32
 }
 
-/// Return default resource bounds for extension codecs and inspectors.
-pub fn ExtensionLimits.default() -> ExtensionLimits {
-    ExtensionLimits {}
-}
-
 /// Identity, supported versions, required features, and rewrite guarantee for an `ExtensionCodec`.
 @derive(Eq, Show)
 pub struct ExtensionCodecMeta {
@@ -42,15 +37,19 @@ pub trait ExtensionCodec {
     fn decode_ext(bytes: [u8], version: u32, limits: ExtensionLimits) -> (Self, u64) fails { LayoutError }
 }
 
-/// Encode `value` with `T`'s `ExtensionCodec`, verifying codec version and `limits.max_output_bytes`.
-pub fn ext_encode<T: ExtensionCodec>(value: T, version: u32, limits: ExtensionLimits) -> Vec<u8> fails { LayoutError } {
-    let meta = ExtensionCodec.codec_meta<T>()
+priv fn check_ext_version(meta: ExtensionCodecMeta, version: u32) fails { LayoutError } {
     if !meta.supports_version(version) {
         fail .UnsupportedFeature {
             feature: "${meta.id}@v$version",
             detail: "codec `${meta.id}` does not support version $version",
         }
     }
+}
+
+/// Encode `value` with `T`'s `ExtensionCodec`, verifying codec version and `limits.max_output_bytes`.
+pub fn ext_encode<T: ExtensionCodec>(value: T, version: u32, limits: ExtensionLimits) -> Vec<u8> fails { LayoutError } {
+    let meta = ExtensionCodec.codec_meta<T>()
+    check_ext_version(meta, version)?
     let out = std.bytes.Bytes.new()
     ExtensionCodec.encode_ext<T>(value, version, limits, mut out)?
     if out.len() > limits.max_output_bytes {
@@ -66,12 +65,7 @@ pub fn ext_encode<T: ExtensionCodec>(value: T, version: u32, limits: ExtensionLi
 /// Decode `T` with `T`'s `ExtensionCodec`, verifying version, input limit, and exact byte consumption.
 pub fn ext_decode<T: ExtensionCodec>(bytes: [u8], version: u32, limits: ExtensionLimits) -> T fails { LayoutError } {
     let meta = ExtensionCodec.codec_meta<T>()
-    if !meta.supports_version(version) {
-        fail .UnsupportedFeature {
-            feature: "${meta.id}@v$version",
-            detail: "codec `${meta.id}` does not support version $version",
-        }
-    }
+    check_ext_version(meta, version)?
     if bytes.len > limits.max_input_bytes {
         fail .LimitExceeded {
             limit: limits.max_input_bytes,

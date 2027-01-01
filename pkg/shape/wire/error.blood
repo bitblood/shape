@@ -38,7 +38,7 @@ pub enum WireTag {
 /// Options controlling wire encoding and decoding behavior.
 @derive(Eq, Show)
 pub struct WireOptions {
-    pub limits: WireLimits = WireLimits.default()
+    pub limits: WireLimits = WireLimits {}
     /// Require numeric tags for all struct fields; refuse untagged fields with `MissingTag`.
     pub numeric_only: bool = false
     /// Format-provided mapping from canonical wire field name to numeric field ID.
@@ -49,10 +49,6 @@ pub struct WireOptions {
     pub supported_features: u64 = 0
     /// Reject unknown fields on decode instead of skipping or retaining them.
     pub deny_unknown_fields: bool = false
-}
-
-pub fn WireLimits.default() -> WireLimits {
-    WireLimits {}
 }
 
 pub fn WireLimits.validate(l: WireLimits) fails { WireError } {
@@ -71,10 +67,6 @@ pub fn WireLimits.validate(l: WireLimits) fails { WireError } {
     if l.max_path_bytes == 0 {
         fail WireError.limit_exceeded("", .None, "max_path_bytes must be greater than zero")
     }
-}
-
-pub fn WireOptions.default() -> WireOptions {
-    WireOptions {}
 }
 
 pub fn WireTag.storage_key(tag: WireTag) -> str {

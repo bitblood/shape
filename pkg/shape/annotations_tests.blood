@@ -994,14 +994,14 @@ test "JSON Schema puts item rules under items and additionalProperties" {
 
 test "limits stop work inside items" {
     let raw = r#"{"tags":["a","b","c"]}"#
-    let .Err(few) = try shape.parse_with<Basket>(raw, shape.Limits { max_issues: 2 }) else { assert(false); return }
+    let .Err(few) = try shape.parse<Basket>(raw, shape.Limits { max_issues: 2 }) else { assert(false); return }
     assert list_issues(few) == r#"/tags/0 "min_len", /tags/1 "min_len""# && few.truncated
-    let .Err(deep) = try shape.parse_with<Basket>(r#"{"tags":["ab"]}"#, shape.Limits { max_depth: 1 }) else { assert(false); return }
+    let .Err(deep) = try shape.parse<Basket>(r#"{"tags":["ab"]}"#, shape.Limits { max_depth: 1 }) else { assert(false); return }
     assert list_issues(deep) == r#"/tags "limit_exceeded""#
-    let _fits = shape.parse_with<Basket>(r#"{"tags":["ab"]}"#, shape.Limits { max_depth: 2 })?
-    let .Err(long) = try shape.parse_with<Aliases>(r#"["ab"]"#, shape.Limits { max_path_bytes: 1 }) else { assert(false); return }
+    let _fits = shape.parse<Basket>(r#"{"tags":["ab"]}"#, shape.Limits { max_depth: 2 })?
+    let .Err(long) = try shape.parse<Aliases>(r#"["ab"]"#, shape.Limits { max_path_bytes: 1 }) else { assert(false); return }
     assert long.issues.len() == 1 && long.issues[0].code == .LimitExceeded
-    let .Err(described) = try shape.describe<Basket>()?.validate_json_with(raw, shape.Limits { max_issues: 2 }) else { assert(false); return }
+    let .Err(described) = try shape.describe<Basket>()?.validate_json(raw, shape.Limits { max_issues: 2 }) else { assert(false); return }
     assert described == few
 }
 

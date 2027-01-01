@@ -3,9 +3,9 @@ namespace shape_custom_tests
 // Models that use two packages Shape knows nothing about: `shape_fixture_password` in custom_password_tests.blood
 // and `shape_fixture_geo` in custom_geo_tests.blood.
 
-priv fn issues<T: std.Json + shape.Validate + std.Storable>(raw: str, limits: shape.Limits = shape.Limits.default()) -> str {
+priv fn issues<T: std.Json + shape.Validate + std.Storable>(raw: str, limits: shape.Limits = shape.Limits {}) -> str {
     try {
-        let _value = shape.parse_with<T>(raw, limits)?
+        let _value = shape.parse<T>(raw, limits)?
         "ok"
     } catch {
         shape.Error { issues, .. } => {
@@ -107,7 +107,7 @@ test "a non-finite number fails before third-party rules see it" {
         name: "Hut", lat: shape_fixture_geo.DegreesF64 { value: 0.0 / 0.0 }, plain: true, long: shape_fixture_geo.DegreesF64 { value: 1.0 / 0.0 },
         floor: 1, door: shape_fixture_password.PasswordStr { value: "abc" }, gate: shape_fixture_password.PasswordStr { value: "12345678" },
     }
-    let found = try { shape.validate_with(place, shape.Limits.default())?; [] } catch {
+    let found = try { shape.validate_with(place, shape.Limits {})?; [] } catch {
         shape.Error { issues, .. } => [(i.path.clone(), i.code) for i in issues]
     }
     assert found == [("/lat", shape.IssueCode.Finite), ("/long", shape.IssueCode.Finite)]
@@ -382,7 +382,7 @@ test "no message contains a submitted value" {
 
 test "issue and depth limits stop inside third-party items" {
     let raw = r#"{"password":"0123456789abcdef","old_passwords":["a","b","c"]}"#
-    let two = try shape.parse_with<Signup>(raw, shape.Limits { max_issues: 2 })
+    let two = try shape.parse<Signup>(raw, shape.Limits { max_issues: 2 })
     let .Err(shape.Error { issues: found, truncated }) = two else { assert false; return }
     assert found.len() == 2 && truncated
     let shallow = shape.Limits { max_depth: 1 }

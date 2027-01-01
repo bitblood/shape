@@ -5,7 +5,7 @@ namespace shape
 // and in handwritten `shape.Describe` impls.
 
 @derive(Copy, Eq)
-priv enum HeldKind { None, Text, Number, List, Map }
+priv enum HeldKind { Empty, Text, Number, List, Map }
 
 priv fn has_rules(c: Constraints) -> bool {
     c.min_len.is_some() || c.max_len.is_some() || c.starts_with.is_some() || c.ends_with.is_some()
@@ -49,7 +49,7 @@ priv fn misfit_on(d: Description, ty: TypeRef, c: Constraints, format: bool, dep
         .Int { .. } | .Float { .. } => (.Number, "a number"),
         .Vec { .. } => (.List, "a list"),
         .Map { .. } => (.Map, "a map"),
-        .Bool => (.None, "a boolean"),
+        .Bool => (.Empty, "a boolean"),
         .Nullable { inner } => return misfit_on(d, inner.view(), c, format, depth + 1),
         .Named { id } => {
             let .Some(pos) = position_of(d, id) else { return .None }
@@ -57,10 +57,10 @@ priv fn misfit_on(d: Description, ty: TypeRef, c: Constraints, format: bool, dep
             match d.defs[pos].kind {
                 // The chain ends here, so `inner` is no reference.
                 .Value { inner, .. } => return misfit_on(d, inner, c, format, depth),
-                .Record { .. } => (.None, "an object"),
+                .Record { .. } => (.Empty, "an object"),
                 // Without a tag and fields, every variant is written as its name.
                 .Enum { variants, tag, .. } => {
-                    (if tag.is_none() && all_unit_variants(variants) { .Text } else { .None }, "this enum")
+                    (if tag.is_none() && all_unit_variants(variants) { .Text } else { .Empty }, "this enum")
                 }
             }
         }
@@ -80,11 +80,8 @@ priv fn misfit_on(d: Description, ty: TypeRef, c: Constraints, format: bool, dep
 // `2 * i + 1` its alias, and the last one the tag.
 priv fn key_at(fields: [FieldSchema], tag: Option<str>, at: u64) -> Option<view str> {
     if at % 2 == 0 && at < fields.len() * 2 { return .Some(fields[at / 2].wire_name) }
-    if at % 2 == 1 {
-        if fields[at / 2].alias is .Some(alias) { return .Some(alias) }
-        return .None
-    }
-    if tag is .Some(name) { .Some(name) } else { .None }
+    if at % 2 == 1 { return fields[at / 2].alias.view_of() }
+    tag.view_of()
 }
 
 // The position of the first name that repeats an earlier one, among `count` positions. Names can come
@@ -284,8 +281,8 @@ priv fn foreign_call(m: Model) -> Option<str> {
 // The first reason why this model cannot keep every rule it was given.
 priv fn model_problem(m: Model) -> Option<str> {
     let own = match m.kind {
-        .Record => first_misfit(m.constraints, m.format.is_some(), .None, "an object"),
-        .Enum => first_misfit(m.constraints, m.format.is_some(), .None, "an enum"),
+        .Record => first_misfit(m.constraints, m.format.is_some(), .Empty, "an object"),
+        .Enum => first_misfit(m.constraints, m.format.is_some(), .Empty, "an enum"),
         .Value { .. } => limit_problem(m.constraints),
     }
     if foreign_call(m) is .Some(problem) { return .Some("Model `${m.id}`: $problem") }

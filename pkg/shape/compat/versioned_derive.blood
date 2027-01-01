@@ -4,7 +4,7 @@ namespace shape
 
 /// Struct- and field-level options for `@shape.Versioned(...)`.
 ///
-/// Note on Blood 0.0.28 attributes: a `@deriver` only receives attributes owned by its own
+/// Note on Blood 0.0.29 attributes: a `@deriver` only receives attributes owned by its own
 /// trait (`shape.Versioned`), and `derive_versioned` must resolve active fields per generated
 /// `{T}.V1`..`{T}.V3` struct at derive time. Standard `///` doc comments work directly on both
 /// the struct and its fields; `description` overrides `///`, and field rules (`id`, `name`,
@@ -30,10 +30,12 @@ pub struct VersionedOptions {
 /// versioned struct declaration (`version: 1`, `2`, or `3`), implementing `std.Json`,
 /// `shape.Validate`, and `shape.Describe` for each generated version type with ONLY its active
 /// fields and rules. When `version < 3`, higher version slots alias the highest declared version.
+@sealed
 @deriver(
     derive_versioned,
     attrs: shape.VersionedOptions,
     outputs: [
+        "default",
         "struct {T}.V1",
         "impl std.Json for {T}.V1",
         "impl shape.Validate for {T}.V1",
@@ -105,6 +107,8 @@ pub struct VersionedOptions {
         shape.internal.FloatRange,
         shape.internal.check_f32_spec,
         shape.internal.check_f64_spec,
+        // 51: compat field spec struct
+        shape.internal.CompatFieldSpec,
     ]
 )
 pub trait Versioned {}
@@ -130,57 +134,61 @@ pub fn shape.internal.compat_desc_meta(description: str, deprecated: bool) -> Me
     }
 }
 
+pub struct shape.internal.CompatFieldSpec {
+    pub wire_name: str
+    pub alias: str
+    pub id_raw: i64
+    pub rule_flags: u8
+    pub min_val: i64
+    pub max_val: i64
+    pub min_len: i64
+    pub max_len: i64
+    pub description: str
+}
+
 pub fn shape.internal.compat_desc_field(
     mut g: GraphBuilder,
     type_id: str,
-    wire_name: str,
-    alias: str,
-    id_raw: i64,
     move ty: TypeRef,
-    rule_flags: u8,
-    min_val: i64,
-    max_val: i64,
-    min_len: i64,
-    max_len: i64,
-    description: str,
+    spec: shape.internal.CompatFieldSpec,
 ) -> FieldSchema {
-    let default_empty = (rule_flags & 1) != 0
-    let has_min = (rule_flags & 2) != 0
-    let has_max = (rule_flags & 4) != 0
-    let deprecated = (rule_flags & 8) != 0
+    let default_empty = (spec.rule_flags & 1) != 0
+    let has_min = (spec.rule_flags & 2) != 0
+    let has_max = (spec.rule_flags & 4) != 0
+    let deprecated = (spec.rule_flags & 8) != 0
     let c = Constraints {}
-    if has_min { c.min = .Some(std.json.encode(min_val)) }
-    if has_max { c.max = .Some(std.json.encode(max_val)) }
-    if min_len >= 0 { c.min_len = .Some(min_len.to_u64()) }
-    if max_len >= 0 { c.max_len = .Some(max_len.to_u64()) }
+    if has_min { c.min = .Some(std.json.encode(spec.min_val)) }
+    if has_max { c.max = .Some(std.json.encode(spec.max_val)) }
+    if spec.min_len >= 0 { c.min_len = .Some(spec.min_len.to_u64()) }
+    if spec.max_len >= 0 { c.max_len = .Some(spec.max_len.to_u64()) }
     let presence: Presence = if default_empty { .Defaulted } else { .Required }
     let default_value: DefaultValue = if default_empty {
         match ty {
             .Vec { .. } => {
-                g.set_historical_default(type_id, .None, wire_name, .EmptyList)
+                g.set_historical_default(type_id, .None, spec.wire_name, .EmptyList)
                 let empty: Vec<std.json.Value> = []
                 .Literal { value: .List { items: empty.items } }
             }
             .Str => {
-                g.set_historical_default(type_id, .None, wire_name, .Str { value: "" })
+                g.set_historical_default(type_id, .None, spec.wire_name, .Str { value: "" })
                 .Literal { value: .Str { value: "" } }
             }
-            _ => .None,
+            _ => .Absent,
         }
     } else {
-        .None
+        .Absent
     }
     FieldSchema {
-        name: wire_name.clone(),
-        wire_name: wire_name.clone(),
-        alias: if alias.len() > 0 { .Some(alias.clone()) } else { .None },
+        name: spec.wire_name.clone(),
+        wire_name: spec.wire_name.clone(),
+        alias: if spec.alias.len() > 0 { .Some(spec.alias.clone()) } else { .None },
         ty,
         presence,
-        has_id: id_raw >= 0,
-        id_value: if id_raw >= 0 { id_raw.to_u32() } else { 0 },
+        has_id: spec.id_raw >= 0,
+        id_value: if spec.id_raw >= 0 { spec.id_raw.to_u32() } else { 0 },
         default_value,
         constraints: c,
-        metadata: shape.internal.compat_desc_meta(description, deprecated),
+        metadata: shape.internal.compat_desc_meta(spec.description, deprecated),
     }
 }
 
@@ -494,24 +502,28 @@ priv fn v_build_validate_fns(
     ]
 }
 
+priv struct VersionedModelMeta {
+    pub model_name: str
+    pub source: str
+    pub short_name: str
+    pub ver: i64
+    pub deny_unknown: bool
+    pub description: str
+    pub deprecated: bool
+}
+
 priv fn v_build_describe_fns(
-    model_name: str,
-    source: str,
-    short_name: str,
-    ver: i64,
-    deny_unknown: bool,
-    model_description: str,
-    model_deprecated: bool,
+    meta: VersionedModelMeta,
     active: Vec<ParsedVField>,
     mut b: std.meta.Builder,
     uses: Vec<std.meta.Def>,
 ) -> Vec<std.meta.ImplFn> {
     let g_p = std.meta.param(mut b, 0)
-    let id_lit = std.meta.str_lit(mut b, model_name)
+    let id_lit = std.meta.str_lit(mut b, meta.model_name)
     let begin_call = std.meta.fn_call(mut b, uses[24], [
         std.meta.inout_arg(g_p),
         std.meta.read_arg(id_lit),
-        std.meta.read_arg(std.meta.str_lit(mut b, source)),
+        std.meta.read_arg(std.meta.str_lit(mut b, meta.source)),
     ])
     let new_fields = std.meta.fn_call(mut b, uses[32], [])
     let vec_field_ty = std.meta.push_ty(mut b, .Named {
@@ -526,19 +538,26 @@ priv fn v_build_describe_fns(
             | (if f.has_min { 2 } else { 0 })
             | (if f.has_max { 4 } else { 0 })
             | (if f.deprecated { 8 } else { 0 })
+        let spec_expr = std.meta.push_expr(mut b, .StructInit {
+            ty: uses[51],
+            type_args: [],
+            fields: [
+                std.meta.FieldInit { name: "wire_name", value: std.meta.str_lit(mut b, f.wire_name) },
+                std.meta.FieldInit { name: "alias", value: std.meta.str_lit(mut b, f.alias) },
+                std.meta.FieldInit { name: "id_raw", value: v_i64_lit(mut b, f.id) },
+                std.meta.FieldInit { name: "rule_flags", value: v_u32_lit(mut b, rflags.to_u32()) },
+                std.meta.FieldInit { name: "min_val", value: v_i64_lit(mut b, f.min_val) },
+                std.meta.FieldInit { name: "max_val", value: v_i64_lit(mut b, f.max_val) },
+                std.meta.FieldInit { name: "min_len", value: v_i64_lit(mut b, f.min_len) },
+                std.meta.FieldInit { name: "max_len", value: v_i64_lit(mut b, f.max_len) },
+                std.meta.FieldInit { name: "description", value: std.meta.str_lit(mut b, f.description) },
+            ],
+        })
         let f_expr = std.meta.fn_call(mut b, uses[31], [
             std.meta.inout_arg(g_p),
-            std.meta.read_arg(std.meta.str_lit(mut b, model_name)),
-            std.meta.read_arg(std.meta.str_lit(mut b, f.wire_name)),
-            std.meta.read_arg(std.meta.str_lit(mut b, f.alias)),
-            std.meta.read_arg(v_i64_lit(mut b, f.id)),
+            std.meta.read_arg(std.meta.str_lit(mut b, meta.model_name)),
             v_move_arg(ty_expr),
-            std.meta.read_arg(v_u32_lit(mut b, rflags.to_u32())),
-            std.meta.read_arg(v_i64_lit(mut b, f.min_val)),
-            std.meta.read_arg(v_i64_lit(mut b, f.max_val)),
-            std.meta.read_arg(v_i64_lit(mut b, f.min_len)),
-            std.meta.read_arg(v_i64_lit(mut b, f.max_len)),
-            std.meta.read_arg(std.meta.str_lit(mut b, f.description)),
+            std.meta.read_arg(spec_expr),
         ])
         stmts.push(std.meta.fn_call(mut b, uses[33], [std.meta.inout_arg(fl_local), v_move_arg(f_expr)]))
     }
@@ -548,22 +567,22 @@ priv fn v_build_describe_fns(
         variant: "Record",
         fields: [
             std.meta.FieldInit { name: "fields", value: fl_local },
-            std.meta.FieldInit { name: "deny_unknown_fields", value: std.meta.bool_lit(mut b, deny_unknown) },
+            std.meta.FieldInit { name: "deny_unknown_fields", value: std.meta.bool_lit(mut b, meta.deny_unknown) },
         ],
     })
     let meta_expr = std.meta.fn_call(mut b, uses[23], [
-        std.meta.read_arg(std.meta.str_lit(mut b, model_description)),
-        std.meta.read_arg(std.meta.bool_lit(mut b, model_deprecated)),
+        std.meta.read_arg(std.meta.str_lit(mut b, meta.description)),
+        std.meta.read_arg(std.meta.bool_lit(mut b, meta.deprecated)),
     ])
     let ts_expr = std.meta.push_expr(mut b, .StructInit {
         ty: uses[27],
         type_args: [],
         fields: [
-            std.meta.FieldInit { name: "id", value: std.meta.str_lit(mut b, model_name) },
-            std.meta.FieldInit { name: "name", value: std.meta.str_lit(mut b, short_name) },
+            std.meta.FieldInit { name: "id", value: std.meta.str_lit(mut b, meta.model_name) },
+            std.meta.FieldInit { name: "name", value: std.meta.str_lit(mut b, meta.short_name) },
             std.meta.FieldInit { name: "kind", value: kind_expr },
             std.meta.FieldInit { name: "metadata", value: meta_expr },
-            std.meta.FieldInit { name: "version_number", value: v_u32_lit(mut b, ver.to_u32()) },
+            std.meta.FieldInit { name: "version_number", value: v_u32_lit(mut b, meta.ver.to_u32()) },
         ],
     })
     stmts.push(std.meta.fn_call(mut b, uses[25], [std.meta.inout_arg(g_p), v_move_arg(ts_expr)]))
@@ -572,7 +591,7 @@ priv fn v_build_describe_fns(
         ty: uses[26],
         type_args: [],
         variant: "Named",
-        fields: [std.meta.FieldInit { name: "id", value: std.meta.str_lit(mut b, model_name) }],
+        fields: [std.meta.FieldInit { name: "id", value: std.meta.str_lit(mut b, meta.model_name) }],
     })
     let body = std.meta.block_tail(
         mut b,
@@ -833,7 +852,10 @@ priv fn plan_versioned(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     }
     let parsed = parse_vfields(s, fields)?
     let b = std.meta.builder(s)
-    let items: Vec<std.meta.Item> = []
+    let self_ty = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+    let items: Vec<std.meta.Item> = [
+        .Impl { trait_def: s.trait_def, self_type: self_ty, fns: [] },
+    ]
     let parts = model_name.split(".")
     let short_name = if parts.len() > 0 { parts[parts.len() - 1].clone() } else { model_name.clone() }
 
@@ -867,13 +889,15 @@ priv fn plan_versioned(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         let json_fns = v_build_json_fns(s, struct_item_idx, ver_ty, deny_unknown, active, mut b, s.uses)
         let val_fns = v_build_validate_fns(s, active, mut b, s.uses)
         let desc_fns = v_build_describe_fns(
-            model_name,
-            "${info.path}.V$active_ver",
-            short_name,
-            active_ver,
-            deny_unknown,
-            model_desc,
-            model_dep,
+            VersionedModelMeta {
+                model_name: model_name.clone(),
+                source: "${info.path}.V$active_ver",
+                short_name: short_name.clone(),
+                ver: active_ver,
+                deny_unknown,
+                description: model_desc.clone(),
+                deprecated: model_dep,
+            },
             active,
             mut b,
             s.uses,

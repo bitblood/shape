@@ -182,7 +182,7 @@ priv fn convert_contact_v1_to_v3(v1: ContactV1) -> Result<shape.migrate.Converte
 test "F2: whitespace controls match identically across preview, on-read, and stage" {
     let min_route = shape.migrate.Plan.new("test.trim_min").step(1, 2, "copy").resolve(1, 2)?
     let max_route = shape.migrate.Plan.new("test.trim_max").step(1, 2, "copy").resolve(1, 2)?
-    let opts = shape.migrate.Options.default()
+    let opts = shape.migrate.Options {}
 
     // Control 1: min_len: 1 + trim rejects "  " BEFORE staging
     let blank_raw = r#"{"name":"  "}"#
@@ -275,7 +275,7 @@ test "F2: whitespace controls match identically across preview, on-read, and sta
 
 test "F2: non-idempotent transform runs ONCE per conversion and ZERO times during verification" {
     let route = shape.migrate.Plan.new("test.stamped").step(1, 2, "upgrade").resolve(1, 2)?
-    let opts = shape.migrate.Options.default()
+    let opts = shape.migrate.Options {}
     let raw = r#"{"label":"  ada  "}"#
 
     // On-read runs field trim + non-idempotent field transform + non-idempotent model transform ONCE.
@@ -324,7 +324,7 @@ test "F2: non-idempotent transform runs ONCE per conversion and ZERO times durin
 
 test "F2: resolves historical missing values before conversion and target normalization" {
     let route = shape.migrate.Plan.new("accounts.profile").step(1, 2, "upgrade").resolve(1, 2)?
-    let opts = shape.migrate.Options.default()
+    let opts = shape.migrate.Options {}
     let raw = r#"{"handle":"  Ada_01  "}"#
 
     // Historical V1 records with absent zone meant "us-legacy" (distinct from V2 default "global").
@@ -756,7 +756,7 @@ test "H5: batch byte limits (below, at, above) and Shape Wire v1 source family/v
         wire_v1,
         "directory.contact",
         1,
-        shape.migrate.Limits.default(),
+        shape.migrate.Limits {},
     )
     assert ok_wire is .Ok(_)
 
@@ -764,7 +764,7 @@ test "H5: batch byte limits (below, at, above) and Shape Wire v1 source family/v
         wire_v1,
         "other.family",
         1,
-        shape.migrate.Limits.default(),
+        shape.migrate.Limits {},
     )
     assert wrong_fam is .Err(.WrongFamily { .. })
 
@@ -772,7 +772,7 @@ test "H5: batch byte limits (below, at, above) and Shape Wire v1 source family/v
         wire_v1,
         "directory.contact",
         2,
-        shape.migrate.Limits.default(),
+        shape.migrate.Limits {},
     )
     assert wrong_ver is .Err(.UnknownVersion { version: 1, .. })
 }
@@ -781,7 +781,7 @@ test "strict migration rejects declared loss before preview or staging callbacks
     let route = shape.migrate.Plan.new("directory.contact")
         .lossy_step(1, 3, "round", "truncates nanoseconds")
         .resolve(1, 3)?
-    let opts = shape.migrate.Options.default()
+    let opts = shape.migrate.Options {}
     let inputs = [shape.migrate.Input.from_str(0, r#"{"display_name":"Ada Lovelace","score":1,"updated_ns":1000}"#)]
     let binding = shape.migrate.Binding.from_route(route, "R1", "out")
     let calls: u64 = 0
@@ -807,7 +807,7 @@ test "strict migration rejects declared loss before preview or staging callbacks
 test "migration resume rejects inconsistent counters and loss under strict policy" {
     let binding = shape.migrate.Binding.from_route(contact_route_v1_to_v3()?, "R1", "out")
     let inputs = [shape.migrate.Input.from_str(0, r#"{"display_name":"Ada Lovelace","score":1,"updated_ns":1001}"#)]
-    let opts = shape.migrate.Options.default()
+    let opts = shape.migrate.Options {}
     let initial = shape.migrate.Checkpoint.initial(binding)
     let checkpoints = [
         initial.advance(1, 0, 0),

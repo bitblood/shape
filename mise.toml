@@ -1,7 +1,7 @@
 # This file belongs to the project. Template updates never change it,
 # so add your own tools and tasks here.
 [tools]
-"github:anomalyco/blood" = "0.0.28"
+"github:anomalyco/blood" = "0.0.29"
 "github:anveld-dev/bandage" = "0.3.0"
 
 [tasks]
@@ -220,7 +220,7 @@ test "installed core shape exercises Codec, Layout, compat.check, and migrate.Pl
         .lossy_step(2, 3, "drop_legacy", "legacy field dropped")
     let route = plan.resolve(1, 3)?
     assert route.step_count() == 2 && route.is_lossy
-    let strict_err = try plan.resolve_checked(1, 3, .None, .Strict, shape.migrate.Limits.default())
+    let strict_err = try plan.resolve_checked(1, 3, .None, .Strict, shape.migrate.Limits {})
     assert strict_err.is_err()
 }
 TESTS

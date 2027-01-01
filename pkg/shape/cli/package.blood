@@ -1,6 +1,6 @@
 Package {
     name: "shape.cli"
-    version: "0.4.1"
+    version: "0.4.2"
     deps: [Dep { name: "shape" }]
     caps: [.Env, .Stdio]
 }

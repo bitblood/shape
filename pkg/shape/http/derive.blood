@@ -615,7 +615,7 @@ pub fn shape.http.internal.prepare<T: shape.Validate>(mut value: T, parameter: s
 /// Check a value that you decoded yourself, for example in a handwritten service layer.
 /// Services with `@derive(shape.http.Api)` do this for every input.
 pub fn check<T: shape.Validate>(value: T, parameter: str) fails { http.Answered } {
-    if (try shape.validate_with(value, shape.Limits.default())) is .Err(err) {
+    if (try shape.validate_with(value, shape.Limits {})) is .Err(err) {
         fail shape.http.internal.invalid(parameter, move err)
     }
 }

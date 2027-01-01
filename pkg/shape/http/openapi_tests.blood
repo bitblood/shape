@@ -280,7 +280,7 @@ test "grouped decode errors escape the pointer but keep the original wire key" {
 
 test "query field names obey the same escaped segment budget as JSON" {
     let key = ""
-    let cap = shape.Limits.default().max_path_bytes
+    let cap = shape.Limits {}.max_path_bytes
     for _i in 0..(cap / 2) { std.text.push_byte(mut key, '/') }
     let pairs: Vec<(str, str)> = []
     let .Err(answered) = try shape.http.internal.query<u64>(pairs, key, false, "count") else {

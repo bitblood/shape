@@ -59,7 +59,7 @@ priv fn encode_presence_str(p: shape.Presence) -> str {
 priv fn encode_default_json(d: shape.DefaultValue) -> std.json.Value {
     let o = std.json.object()
     match d {
-        .None => o.push("kind", .Str { value: "none" }),
+        .Absent => o.push("kind", .Str { value: "none" }),
         .Literal { value } => {
             o.push("kind", .Str { value: "literal" })
             o.push("value", value)
@@ -380,10 +380,10 @@ priv fn decode_default_json(v: std.json.Value) -> shape.DefaultValue {
     match kind {
         "literal" => match obj_get(v, "value") {
             .Some(inner) => .Literal { value: inner },
-            .None => .None,
+            .None => .Absent,
         },
         "computed" => .Computed,
-        _ => .None,
+        _ => .Absent,
     }
 }
 
@@ -497,7 +497,7 @@ priv fn decode_field_json(v: std.json.Value, path: str) -> FieldSnapshot fails {
     let presence = decode_presence_str(obj_opt_str(v, "presence") ?? "required", "$path/presence")?
     let default_value: shape.DefaultValue = match obj_get(v, "default_value") {
         .Some(dv) => decode_default_json(dv),
-        .None => .None,
+        .None => .Absent,
     }
     let historical_default: shape.HistoricalDefault = match obj_get(v, "historical_default") {
         .Some(hv) => decode_historical_json(hv),
@@ -631,7 +631,7 @@ priv fn decode_type_json(v: std.json.Value, path: str) -> TypeSnapshot fails { s
 /// or unknown `required_features` are rejected with a typed `Error`.
 pub fn Snapshot.from_json(raw: str) -> Snapshot fails { shape.Error } {
     let val = std.json.Value.parse(raw) catch {
-        bad => fail shape.Error.from_json_bad(bad, shape.Limits.default().max_path_bytes)
+        bad => fail shape.Error.from_json_bad(bad, shape.Limits {}.max_path_bytes)
     }
     if !(val is .Object { .. }) {
         fail snap_err("", .Decode, "snapshot JSON must be an object")

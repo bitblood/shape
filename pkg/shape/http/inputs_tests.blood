@@ -437,7 +437,7 @@ pub struct Batch<T> { pub items: Vec<T> }
 
 impl<T: shape.Validate> shape.Validate for Batch<T> {
     fn validate_into(x: Batch<T>, mut ctx: shape.Context) { shape.Validate.validate_into(x.items, mut ctx) }
-    fn validate(x: Batch<T>) fails { shape.Error } { shape.validate_with(x, shape.Limits.default())? }
+    fn validate(x: Batch<T>) fails { shape.Error } { shape.validate_with(x, shape.Limits {})? }
     fn check(x: Batch<T>) -> bool { shape.is_valid(x) }
 }
 

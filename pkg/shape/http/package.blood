@@ -1,6 +1,6 @@
 Package {
     name: "shape.http"
-    version: "0.4.1"
+    version: "0.4.2"
     deps: [
         Dep { name: "shape" }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

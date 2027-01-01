@@ -102,11 +102,11 @@ test "check and clean validate and normalize shape.Validate types" {
     assert issues[1].code is .Min
 }
 
-test "check_with_limits respects max_issues truncation" {
+test "check and check_with respect max_issues truncation" {
     let bad = CreateUserReq { handle: "x", age: 10 }
     let limits = shape.Limits { max_issues: 1 }
     let caught: Option<grpc.Status> = try {
-        check_with_limits(bad, limits)?
+        check(bad, limits)?
         .None
     } catch {
         st => .Some(st)
@@ -115,6 +115,18 @@ test "check_with_limits respects max_issues truncation" {
     let .Some(err) = from_status(st) else { assert false; return }
     assert err.issues.len() == 1
     assert err.truncated
+
+    let ext_bad = ExternalProtoOrder { order_id: "", items: [3, 0, -2] }
+    let ext_caught: Option<grpc.Status> = try {
+        check_with(ext_bad, validate_external_order, limits)?
+        .None
+    } catch {
+        st => .Some(st)
+    }
+    let .Some(est) = ext_caught else { assert false; return }
+    let .Some(eerr) = from_status(est) else { assert false; return }
+    assert eerr.issues.len() == 1
+    assert eerr.truncated
 }
 
 test "check_response maps failures to Internal with structured details" {

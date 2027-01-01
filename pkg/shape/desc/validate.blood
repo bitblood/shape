@@ -11,6 +11,19 @@ priv fn obj_find_key(keys: [str], target: str) -> Option<u64> {
     .None
 }
 
+@derive(Copy)
+priv struct RecordRules {
+    imported: bool
+    deny_unknown_fields: bool
+}
+
+@derive(Copy)
+priv struct IntSpec {
+    imported: bool
+    signed: bool
+    bits: u8
+}
+
 priv fn validate_type_schema_dyn(
     d: Description,
     ts: TypeSchema,
@@ -23,9 +36,8 @@ priv fn validate_type_schema_dyn(
                 .Object { keys, values } => {
                     validate_record_fields_dyn(
                         d,
-                        ts.imported,
+                        RecordRules { imported: ts.imported, deny_unknown_fields },
                         fields.view_of(),
-                        deny_unknown_fields,
                         .None,
                         keys.slice(0, keys.len()),
                         values.slice(0, values.len()),
@@ -36,10 +48,11 @@ priv fn validate_type_schema_dyn(
             }
         }
         .Enum { variants, tag, deny_unknown_fields } => {
+            let rules = RecordRules { imported: ts.imported, deny_unknown_fields }
             if tag is .Some(key) {
-                validate_tagged_dyn(d, ts.imported, variants, key, deny_unknown_fields, val, mut ctx)
+                validate_tagged_dyn(d, rules, variants, key, val, mut ctx)
             } else {
-                validate_variant_dyn(d, ts.imported, variants, deny_unknown_fields, val, mut ctx)
+                validate_variant_dyn(d, rules, variants, val, mut ctx)
             }
         }
         .Value { inner, format, constraints } => {
@@ -71,10 +84,9 @@ priv fn record_at(mut ctx: Context, key: str, code: IssueCode, message: str) {
 // An enum whose variant is named by the key `tag`, next to its fields.
 priv fn validate_tagged_dyn(
     d: Description,
-    imported: bool,
+    rules: RecordRules,
     variants: [VariantSchema],
     tag: str,
-    deny_unknown_fields: bool,
     val: std.json.Value,
     mut ctx: Context,
 ) {
@@ -94,7 +106,7 @@ priv fn validate_tagged_dyn(
     for v in variants {
         if v.wire_name != name { continue }
         validate_record_fields_dyn(
-            d, imported, v.fields, deny_unknown_fields, .Some(tag.clone()),
+            d, rules, v.fields, .Some(tag.clone()),
             names, values.slice(0, values.len()), mut ctx,
         )
         return
@@ -105,9 +117,8 @@ priv fn validate_tagged_dyn(
 // An enum written as the name of a variant, or as an object with that name as its only key.
 priv fn validate_variant_dyn(
     d: Description,
-    imported: bool,
+    rules: RecordRules,
     variants: [VariantSchema],
-    deny_unknown_fields: bool,
     val: std.json.Value,
     mut ctx: Context,
 ) {
@@ -115,11 +126,12 @@ priv fn validate_variant_dyn(
         .Str { value: name } => {
             for v in variants {
                 // The name alone stands for a variant whose fields may all be missing.
-                let bare = v.fields.len() == 0 || (!imported && v.fields.view_of().all { f => f.presence != .Required })
+                let bare = v.fields.len() == 0 || (!rules.imported && v.fields.view_of().all { f => f.presence != .Required })
                 if v.wire_name != name || !bare { continue }
                 if v.fields.len() > 0 && ctx.enter_container() {
                     if ctx.push_key(name) {
-                        validate_record_fields_dyn(d, false, v.fields, deny_unknown_fields, .None, [], [], mut ctx)
+                        let local_rules = RecordRules { imported: false, deny_unknown_fields: rules.deny_unknown_fields }
+                        validate_record_fields_dyn(d, local_rules, v.fields, .None, [], [], mut ctx)
                         ctx.pop_segment()
                     }
                     ctx.leave_container()
@@ -134,12 +146,12 @@ priv fn validate_variant_dyn(
                 return
             }
             for v in variants {
-                if v.wire_name != keys[0] || (imported && v.fields.len() == 0) { continue }
+                if v.wire_name != keys[0] || (rules.imported && v.fields.len() == 0) { continue }
                 if !ctx.enter_container() { return }
                 if ctx.push_key(keys[0]) {
                     if values[0] is .Object { keys: names, values: payload } {
                         validate_record_fields_dyn(
-                            d, imported, v.fields, deny_unknown_fields, .None,
+                            d, rules, v.fields, .None,
                             names.slice(0, names.len()), payload.slice(0, payload.len()), mut ctx,
                         )
                     } else {
@@ -292,9 +304,9 @@ priv fn check_extra_rules(
     }
 }
 
-priv fn check_int_dyn(text: str, imported: bool, signed: bool, bits: u8, c: Constraints, mut ctx: Context) {
-    if !imported && !is_plain_integer(text, signed) {
-        ctx.record(.Decode, integer_range_message(signed, bits))
+priv fn check_int_dyn(text: str, spec: IntSpec, c: Constraints, mut ctx: Context) {
+    if !spec.imported && !is_plain_integer(text, spec.signed) {
+        ctx.record(.Decode, integer_range_message(spec.signed, spec.bits))
         return
     }
     let dec = shape.internal.parse_exact_decimal(text) catch {
@@ -303,8 +315,8 @@ priv fn check_int_dyn(text: str, imported: bool, signed: bool, bits: u8, c: Cons
             return
         }
     }
-    if !check_int_in_range(dec, signed, bits) {
-        ctx.record(.Decode, integer_range_message(signed, bits))
+    if !check_int_in_range(dec, spec.signed, spec.bits) {
+        ctx.record(.Decode, integer_range_message(spec.signed, spec.bits))
         return
     }
     check_num_constraints_dyn(dec, c, mut ctx)
@@ -393,7 +405,7 @@ priv fn validate_type_ref_dyn(
         }
         .Int { signed, bits } => {
             match val {
-                .Number { value: num } => check_int_dyn(num.text, imported, signed, bits, c, mut ctx),
+                .Number { value: num } => check_int_dyn(num.text, IntSpec { imported, signed, bits }, c, mut ctx),
                 _ => ctx.wrong_type("an integer", val),
             }
         }
@@ -442,44 +454,35 @@ priv fn validate_type_ref_dyn(
     }
 }
 
-/// Validate an already-parsed `std.json.Value` against this `Description` under explicit limits.
-pub fn Description.validate_value_with(d: Description, val: std.json.Value, limits: Limits) fails { Error } {
+/// Validate an already-parsed `std.json.Value` against this `Description`.
+pub fn Description.validate_value(d: Description, value: std.json.Value, limits: Limits = Limits {}) fails { Error } {
     let ctx = Context.new(limits)?
-    validate_type_ref_dyn(d, false, d.root, Constraints {}, val, mut ctx)
+    validate_type_ref_dyn(d, false, d.root, Constraints {}, value, mut ctx)
     ctx.finish()?
 }
 
-/// Validate an already-parsed `std.json.Value` against this `Description` under default limits.
-pub fn Description.validate_value(d: Description, val: std.json.Value) fails { Error } {
-    d.validate_value_with(val, Limits.default())?
-}
-
-/// Parse a JSON string and validate it against this `Description` under explicit limits.
-pub fn Description.validate_json_with(d: Description, raw: str, limits: Limits) -> std.json.Value fails { Error } {
+/// Parse a JSON string and validate it against this `Description`.
+pub fn Description.validate_json(d: Description, raw: str, limits: Limits = Limits {}) -> std.json.Value fails { Error } {
     Limits.validate(limits)?
     if raw.len() > limits.max_input_bytes {
         fail Error.single("", .LimitExceeded, input_size_message(limits.max_input_bytes))
     }
     let val = std.json.Value.parse(raw) catch { bad => fail Error.from_json_bad(bad, limits.max_path_bytes) }
-    d.validate_value_with(val, limits)?
+    d.validate_value(val, limits)?
     val
-}
-
-/// Parse a JSON string and validate it against this `Description` under default limits.
-pub fn Description.validate_json(d: Description, raw: str) -> std.json.Value fails { Error } {
-    d.validate_json_with(raw, Limits.default())?
 }
 
 /// Return `true` iff `raw` parses and validates against this `Description` under default limits.
 pub fn Description.is_valid_json(d: Description, raw: str) -> bool {
-    if raw.len() > Limits.default().max_input_bytes { return false }
+    let lim = Limits {}
+    if raw.len() > lim.max_input_bytes { return false }
     let val = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return false }
     d.is_valid_value(val)
 }
 
 /// Return `true` iff `val` validates against this `Description` under default limits.
 pub fn Description.is_valid_value(d: Description, val: std.json.Value) -> bool {
-    let ctx = Context { lim: Limits.default(), verdict_only: true }
+    let ctx = Context { lim: Limits {}, verdict_only: true }
     validate_type_ref_dyn(d, false, d.root, Constraints {}, val, mut ctx)
     !ctx.stopped()
 }
@@ -555,10 +558,7 @@ priv fn check_record_keys(
         }
         return
     }
-    let known = Vec.with_capacity<bool>(keys.len())
-    for _i in 0..keys.len() {
-        known.push(false)
-    }
+    let known = Vec.filled<bool>(keys.len(), false)
     for f in fields {
         if find_record_key(keys, order, f.wire_name) is .Some(i) {
             known[i] = true
@@ -584,9 +584,8 @@ priv fn check_record_keys(
 
 priv fn validate_record_fields_dyn(
     d: Description,
-    imported: bool,
+    rules: RecordRules,
     fields: [FieldSchema],
-    deny_unknown_fields: bool,
     extra_tag: Option<str>,
     keys: [str],
     values: [std.json.Value],
@@ -602,7 +601,7 @@ priv fn validate_record_fields_dyn(
         ctx.leave_container()
         return
     }
-    if !ordered && deny_unknown_fields {
+    if !ordered && rules.deny_unknown_fields {
         check_record_keys(fields, extra_tag, keys, order, mut ctx)
     }
     for i in 0..fields.len() {
@@ -629,7 +628,7 @@ priv fn validate_record_fields_dyn(
                 if !ctx.push_key(f.wire_name) {
                     break
                 }
-                validate_type_ref_dyn(d, imported, f.ty, f.constraints, values[idx], mut ctx)
+                validate_type_ref_dyn(d, rules.imported, f.ty, f.constraints, values[idx], mut ctx)
                 ctx.pop_segment()
             }
             .None => {
@@ -641,7 +640,7 @@ priv fn validate_record_fields_dyn(
                 if expected {
                     ctx.record(.Missing, "This field is required")
                 } else if stand_in is .Some(v) {
-                    validate_type_ref_dyn(d, imported, f.ty, f.constraints, v, mut ctx)
+                    validate_type_ref_dyn(d, rules.imported, f.ty, f.constraints, v, mut ctx)
                 }
                 ctx.pop_segment()
             }
@@ -1008,10 +1007,7 @@ priv fn sorted_key_positions(keys: [str]) -> Vec<u64> {
 
 // For each key, whether the same key comes again later. The last value of a map key counts.
 priv fn repeated_later(keys: [str], order: [u64]) -> Vec<bool> {
-    let out = Vec.with_capacity<bool>(keys.len())
-    for _i in 0..keys.len() {
-        out.push(false)
-    }
+    let out = Vec.filled<bool>(keys.len(), false)
     // Among equal keys, `order` keeps the order of the input.
     for i in 1..order.len() {
         if keys[order[i - 1]] == keys[order[i]] {
@@ -1106,10 +1102,10 @@ priv fn alias_target(ty: TypeRef) -> Option<str> {
 /// `shape.Describe` impls all end here, so everything that takes a `Description` can rely on it.
 priv fn checked_description(move root: TypeRef, move defs: Vec<TypeSchema>) -> Description fails { Error } {
     let d = Description { root, defs, index: DefinitionIndex {} }
-    for i in 0..d.defs.len() { d.index.positions.push(i) }
-    let order = d.index.positions.clone()
+    let order = Vec.with_capacity<u64>(d.defs.len())
+    for i in 0..d.defs.len() { order.push(i) }
     order.sort_by { a, b => d.defs[a].id.cmp(d.defs[b].id) }
-    d.index.positions = order
+    d.index.positions = move order
     for i in 1..d.defs.len() {
         let id = d.defs[d.index.positions[i]].id
         if id == d.defs[d.index.positions[i - 1]].id { fail unsound("Model `$id` is defined twice") }

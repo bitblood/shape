@@ -3,10 +3,10 @@ namespace shape.migrate
 // --- Migration errors, limits, policies, and bounded diagnostics (Stage F1) ---
 
 /// Default byte cap applied to diagnostic field paths in `shape.migrate.Error`.
-pub const DEFAULT_PATH_BYTES: u64 = 512
+priv const DEFAULT_PATH_BYTES: u64 = 512
 
 /// Default byte cap applied to diagnostic messages and identifiers in `shape.migrate.Error`.
-pub const DEFAULT_MESSAGE_BYTES: u64 = 256
+priv const DEFAULT_MESSAGE_BYTES: u64 = 256
 
 /// Policy governing whether documented lossy conversions and downgrades are permitted.
 @derive(Copy, Eq, Show)
@@ -66,11 +66,6 @@ pub enum Error {
     SourceChanged { expected_rev: str, actual_rev: str, message: str },
     VerificationFailed { path: str, message: str },
     PublishFailed { output_id: str, message: str },
-}
-
-/// Return default finite resource limits for migrations.
-pub fn Limits.default() -> Limits {
-    Limits {}
 }
 
 /// Validate that all mandatory finite limits in `l` are greater than zero.

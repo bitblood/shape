@@ -29,7 +29,7 @@ test "guide: refuse a conversion that drops notes" {
         .lossy_step(2, 3, "drop_notes", "legacy notes dropped")
     let route = plan.resolve(1, 3)?
     assert route.is_lossy && route.step_count() == 2
-    let strict = try plan.resolve_checked(1, 3, .None, .Strict, shape.migrate.Limits.default())
+    let strict = try plan.resolve_checked(1, 3, .None, .Strict, shape.migrate.Limits {})
     assert strict is .Err(.ConversionFailed { .. })
 }
 ```
@@ -89,7 +89,7 @@ pub fn upgrade(old: OldContact) -> Result<shape.migrate.Converted<Contact>, shap
 
 test "guide: preview checks the cleaned target" {
     let route = shape.migrate.Plan.new("contact").step(1, 2, "trim_name").resolve(1, 2)?
-    let opts = shape.migrate.Options.default()
+    let opts = shape.migrate.Options {}
     let inputs = [
         shape.migrate.Input.from_str(0, r#"{"name":" Ada "}"#),
         shape.migrate.Input.from_str(1, r#"{"name":"   "}"#),
@@ -118,7 +118,7 @@ Once the data passes preview, bind the job to a fixed source snapshot and a fres
 test "guide: stage a cleaned contact" {
     let route = shape.migrate.Plan.new("contact").step(1, 2, "trim_name").resolve(1, 2)?
     let binding = shape.migrate.Binding.from_route(route, "snapshot-7", "output-8")
-    let opts = shape.migrate.Options.default()
+    let opts = shape.migrate.Options {}
     let inputs = [shape.migrate.Input.from_str(0, r#"{"name":" Ada "}"#)]
     let names: Vec<str> = []
     let summary = shape.migrate.stage(

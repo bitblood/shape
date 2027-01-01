@@ -136,17 +136,24 @@ priv fn parse_check_and_msg(
     (check_fn, msg)
 }
 
+@derive(Copy)
+priv struct FieldDefaultFlags {
+    has_default_attr: bool
+    has_init: bool
+    omit_empty: bool
+}
+
 priv fn refuse_default_conflicts(
-    loc: str, carrier: FieldCarrier, target_kind: TargetKind, has_default_attr: bool, has_init: bool, omit_empty: bool,
+    loc: str, carrier: FieldCarrier, target_kind: TargetKind, flags: FieldDefaultFlags,
 ) fails { std.meta.Refused } {
-    if has_default_attr && has_init {
+    if flags.has_default_attr && flags.has_init {
         fail std.meta.Refused { field: loc.clone(), reason: "cannot combine `default` attribute with a declared field initializer" }
     }
-    if carrier == .FieldPatch && (has_default_attr || has_init || omit_empty) {
+    if carrier == .FieldPatch && (flags.has_default_attr || flags.has_init || flags.omit_empty) {
         fail std.meta.Refused { field: loc.clone(), reason: "`std.FieldPatch<T>` fields cannot use `default`, initializers, or `omit_empty`" }
     }
-    if omit_empty {
-        if has_default_attr || has_init {
+    if flags.omit_empty {
+        if flags.has_default_attr || flags.has_init {
             fail std.meta.Refused { field: loc.clone(), reason: "cannot combine `omit_empty` with `default` or an initializer" }
         }
         let omit_ok = carrier == .Option || target_kind == .Str || target_kind == .Vec || target_kind == .Map
@@ -234,12 +241,12 @@ priv fn def_is_transparent(s: std.meta.Schema, def: std.meta.Def) -> bool {
 
 // The only field of a `transparent` struct. `field_case` and `deny_unknown_fields` have no meaning there.
 priv fn parse_transparent_field(
-    s: std.meta.Schema, fields: Vec<std.meta.Field>, field_case: str, deny_unknown_fields: bool, format: Option<str>, has_check: bool,
+    s: std.meta.Schema, fields: Vec<std.meta.Field>, header: ParsedHeader,
 ) -> ParsedField fails { std.meta.Refused } {
     if fields.len() != 1 {
         fail std.meta.Refused { field: "", reason: "`transparent` requires a single-field struct" }
     }
-    if (field_case != "" && field_case != "None") || deny_unknown_fields {
+    if (header.field_case != "" && header.field_case != "Keep") || header.deny_unknown_fields {
         fail std.meta.Refused { field: "", reason: "`transparent` cannot be combined with `field_case` or `deny_unknown_fields`" }
     }
     let f0 = fields[0]
@@ -262,13 +269,13 @@ priv fn parse_transparent_field(
             }
         }
     }
-    if format is .Some(fmt_name) {
+    if header.format is .Some(fmt_name) {
         match kind0 {
             .Str => {
                 if !is_valid_custom_format(fmt_name) {
                     fail std.meta.Refused { field: "", reason: "invalid or reserved custom `format` name `${fmt_name}`" }
                 }
-                if !has_check {
+                if header.check_fn.is_none() {
                     fail std.meta.Refused { field: "", reason: "custom `format` requires a header `check` function" }
                 }
             }
@@ -343,8 +350,8 @@ priv fn parse_target(s: std.meta.Schema) -> ParsedTarget fails { std.meta.Refuse
         .None => .None,
     }
     let transparent = attr_bool(hattrs, "transparent", "")? ?? false
-    let field_case = attr_variant(hattrs, "field_case", "")? ?? "None"
-    let enum_case = attr_variant(hattrs, "case", "")? ?? "None"
+    let field_case = attr_variant(hattrs, "field_case", "")? ?? "Keep"
+    let enum_case = attr_variant(hattrs, "case", "")? ?? "Keep"
     let tag = attr_str(hattrs, "tag", "")?
     if tag is .Some(t) {
         if t.len() == 0 {
@@ -367,14 +374,14 @@ priv fn parse_target(s: std.meta.Schema) -> ParsedTarget fails { std.meta.Refuse
             if linear {
                 fail std.meta.Refused { field: "", reason: "linear structs are not supported" }
             }
-            if header.enum_case != "None" {
+            if header.enum_case != "Keep" {
                 fail std.meta.Refused { field: "", reason: "use `field_case` for struct field naming, not `case`" }
             }
             if header.tag.is_some() {
                 fail std.meta.Refused { field: "", reason: "`tag` is only valid on enums" }
             }
             if transparent {
-                let field = parse_transparent_field(s, fields, header.field_case, deny_unknown_fields, header.format, header.check_fn.is_some())?
+                let field = parse_transparent_field(s, fields, header)?
                 return ParsedTarget { header, fields: [field], variants: [] }
             }
 
@@ -390,7 +397,7 @@ priv fn parse_target(s: std.meta.Schema) -> ParsedTarget fails { std.meta.Refuse
             if linear {
                 fail std.meta.Refused { field: "", reason: "linear enums are not supported" }
             }
-            if header.field_case != "None" {
+            if header.field_case != "Keep" {
                 fail std.meta.Refused { field: "", reason: "use `case` for enum variant naming, not `field_case`" }
             }
             if transparent {
@@ -993,7 +1000,7 @@ priv fn push_capitalized(mut out: std.bytes.Bytes, w: str) {
 
 /// Apply `FieldCase` casing styles (`CamelCase`, `SnakeCase`, `KebabCase`, `PascalCase`, `ScreamingSnakeCase`).
 priv fn apply_field_case(name: str, style: str) -> str fails { std.meta.Refused } {
-    if style == "" || style == "None" {
+    if style == "" || style == "Keep" {
         return name.clone()
     }
     let words = split_ident_words(name)

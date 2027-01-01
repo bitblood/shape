@@ -179,11 +179,7 @@ priv fn read_u32_le_checked(payload: [u8], pos: u64) -> u64 fails { Error } {
     if pos + 4 > payload.len() {
         fail Error.verification_failed("", "truncated length prefix in staged payload")
     }
-    let b0 = payload[pos].to_u64()
-    let b1 = payload[pos + 1].to_u64() << 8
-    let b2 = payload[pos + 2].to_u64() << 16
-    let b3 = payload[pos + 3].to_u64() << 24
-    b0 | b1 | b2 | b3
+    std.bytes.load_u32_le(payload, pos).to_u64()
 }
 
 /// Unpack a length-prefixed binary staged payload, rejecting truncation, oversized frames, and trailing bytes.
@@ -232,9 +228,19 @@ pub fn stage_output<H: Host>(
         converter_revision: binding.converter_revision.clone(),
         record_count,
         content_digest,
-        state: .Staged,
-        published_rev: .None,
     }
+}
+
+priv fn reopen_and_check_digest<H: Host>(host: H, staged: StagedOutput, label: str) -> Vec<u8> fails { Error } {
+    let reopened_bytes = Host.reopen_verify(host, staged.output_id, staged.content_digest)?
+    let actual_digest = digest(reopened_bytes)
+    if actual_digest != staged.content_digest {
+        fail Error.verification_failed(
+            "",
+            "$label digest mismatch: expected '${staged.content_digest}', got '$actual_digest'",
+        )
+    }
+    reopened_bytes
 }
 
 /// Independently reopen staged bytes from `host`, verify digest, decode records WITHOUT
@@ -248,14 +254,7 @@ pub fn verify_staged_output<H: Host, T: shape.Validate + Eq>(
     decode_target: ([u8]) -> Result<T, Error>,
     check_invariants: ([T]) -> Result<(), Error>,
 ) -> StagedOutput fails { Error } {
-    let reopened_bytes = Host.reopen_verify(host, staged.output_id, staged.content_digest)?
-    let actual_digest = digest(reopened_bytes)
-    if actual_digest != staged.content_digest {
-        fail Error.verification_failed(
-            "",
-            "staged digest mismatch: expected '${staged.content_digest}', got '$actual_digest'",
-        )
-    }
+    let reopened_bytes = reopen_and_check_digest(host, staged, "staged")?
     let frames = unpack_staged_frames(reopened_bytes, options.limits)?
     if frames.len() != staged.record_count || frames.len() != expected_values.len() {
         fail Error.verification_failed(
@@ -287,14 +286,7 @@ pub fn verify_staged_manifest<H: Host>(
     expected_manifest: FileSetManifest,
     verify_entry_file: (ManifestEntry) -> Result<(), Error>,
 ) -> StagedOutput fails { Error } {
-    let reopened_bytes = Host.reopen_verify(host, staged.output_id, staged.content_digest)?
-    let actual_digest = digest(reopened_bytes)
-    if actual_digest != staged.content_digest {
-        fail Error.verification_failed(
-            "",
-            "staged manifest digest mismatch: expected '${staged.content_digest}', got '$actual_digest'",
-        )
-    }
+    let reopened_bytes = reopen_and_check_digest(host, staged, "staged manifest")?
     let manifest = FileSetManifest.decode_bytes(reopened_bytes)?
     if manifest != expected_manifest {
         fail Error.verification_failed("", "reopened manifest does not match expected manifest")

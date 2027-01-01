@@ -54,6 +54,7 @@ pub fn decode_layout<T: FixedLayout>(bytes: [u8]) -> T fails { LayoutError } {
 /// Expands `shape.LayoutCore`, `shape.layout`, and `shape.field` so `@shape.Layout(...)`,
 /// `@shape.layout(...)`, `///` doc comments, and `@shape.field(description: ...)` generate a
 /// validated `LayoutSpec` and exact fixed reader/writer.
+@sealed
 @deriver(
     expand_derives: [shape.LayoutCore, shape.layout, shape.field],
     attrs: shape.LayoutOptions
@@ -224,19 +225,28 @@ pub fn shape.internal.verify_derived_layout<T: shape.layout>(
     true
 }
 
-pub fn shape.internal.build_derived_layout_spec<T: shape.layout>(
+priv fn make_derived_layout_spec(
     name: str,
     version: u32,
     total_size: u64,
+    move fields: Vec<LayoutField>,
 ) -> LayoutSpec {
     LayoutSpec {
         name: name.clone(),
         version,
         total_size,
-        fields: shape.layout.layout_fields<T>(),
+        fields: move fields,
         checksums: [],
         required_features: [],
     }
+}
+
+pub fn shape.internal.build_derived_layout_spec<T: shape.layout>(
+    name: str,
+    version: u32,
+    total_size: u64,
+) -> LayoutSpec {
+    make_derived_layout_spec(name, version, total_size, move shape.layout.layout_fields<T>())
 }
 
 // --- Derive-time analysis & code generation ---

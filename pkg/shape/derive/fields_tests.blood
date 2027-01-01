@@ -7,7 +7,7 @@ test "apply_field_case_all_styles_and_invalid" {
         ("user_name", "KebabCase", "user-name"),
         ("user_name", "PascalCase", "UserName"),
         ("userName", "ScreamingSnakeCase", "USER_NAME"),
-        ("user_name", "None", "user_name"),
+        ("user_name", "Keep", "user_name"),
     ]
     for i in 0..cases.len() {
         let (input, style, want) = cases[i]

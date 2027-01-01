@@ -205,7 +205,7 @@ test "guide: read a transparent type" {
 
 ### Field casing, aliases, and `@shape.field`
 
-Use `field_case` (`shape.FieldCase`: `.None`, `.CamelCase`, `.SnakeCase`, `.KebabCase`, `.PascalCase`, `.ScreamingSnakeCase`) on `@shape.Schema`, and `@shape.field(...)` on individual fields (`name`, `alias`, `id`, `since`, `version`, `omit_empty`, `default`, `historical_empty`, `title`, `description`, `deprecated`, `read_only`, `write_only`, `examples`, `check`, `transform`, `message`):
+Use `field_case` (`shape.FieldCase`: `.Keep`, `.CamelCase`, `.SnakeCase`, `.KebabCase`, `.PascalCase`, `.ScreamingSnakeCase`) on `@shape.Schema`, and `@shape.field(...)` on individual fields (`name`, `alias`, `id`, `since`, `version`, `omit_empty`, `default`, `historical_empty`, `title`, `description`, `deprecated`, `read_only`, `write_only`, `examples`, `check`, `transform`, `message`):
 
 ```blood
 @derive(shape.Schema)
@@ -336,7 +336,7 @@ test "guide: normalize values before checking" {
 
 ### Normalization and hook execution order
 
-`shape.parse`, `shape.parse_with`, `shape.config.load` / `decode`, `shape.grpc.clean` / `handle_unary` / `dispatch_unary`, and the generated HTTP, MCP, CLI, and JSON-RPC handlers normalize before validation in this exact order:
+`shape.parse`, `shape.config.load` / `decode`, `shape.grpc.clean` / `handle_unary` / `dispatch_unary`, and the generated HTTP, MCP, CLI, and JSON-RPC handlers normalize before validation in this exact order:
 
 1. For each field in declaration order:
    1. Normalize nested child models.
@@ -559,20 +559,20 @@ For dynamic models, use `shape.Field.default_empty()` (accepts absent or `[]`/`{
 
 ### Resource limits (`shape.Limits`)
 
-`parse_with` checks the raw JSON size before decoding. `clean_with` and `validate_with` work on values already in memory, so they cannot limit the original input size. Each function accepts `shape.Limits`.
+`parse` checks the raw JSON size before decoding. `clean` and `validate_with` work on values already in memory, so they cannot limit the original input size. Each function accepts `shape.Limits` (optional on `parse` and `clean`, defaulting to `shape.Limits {}`).
 
 ```blood
 test "guide: enforce an input budget" {
     let limits = shape.Limits { max_input_bytes: 4096 }
-    let user = shape.parse_with<User>(r#"{"name":"Ada","age":36}"#, limits)?
+    let user = shape.parse<User>(r#"{"name":"Ada","age":36}"#, limits)?
     assert user.age == 36
     let too_small = shape.Limits { max_input_bytes: 1 }
-    let .Err(err) = try shape.parse_with<User>("{}", too_small) else { assert false; return }
+    let .Err(err) = try shape.parse<User>("{}", too_small) else { assert false; return }
     assert err.issues[0].code == .LimitExceeded
 }
 ```
 
-Default limits (`shape.Limits.default()`):
+Default limits (`shape.Limits {}`):
 
 | Field | Default | Meaning |
 |---|---|---|

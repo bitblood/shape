@@ -221,7 +221,7 @@ test "C5: max_unknown_bytes limit enforced before allocating unknown field bytes
 
     // Tight unknown-bytes budget rejects retention
     let tight = shape.WireLimits { max_unknown_bytes: 4 }
-    let res = try shape.decode_record_with<ProfileV1>(v2_bytes, tight)
+    let res = try shape.decode_record<ProfileV1>(v2_bytes, shape.WireOptions { limits: tight })
     assert res is .Err(.LimitExceeded { .. })
 }
 
@@ -326,12 +326,12 @@ test "record charges list items before matching retained fields" {
     let rec = shape.decode_record<UnkeyedTeamV1>(bytes)?
     assert rec.preserved.lists.lookup("#1") is .Some(list) && list.has_any_unknowns()
     let exact = shape.WireLimits { max_items: 4, max_output_bytes: bytes.len() }
-    assert shape.encode_record_with(rec, exact)? == bytes
+    assert shape.encode_record(rec, shape.WireOptions { limits: exact })? == bytes
     rec.value.members = [UnkeyedMemberV1 { name: "Grace" }]
     // The members field alone consumes one item. Refuse the list before
     // allocating per-item metadata or comparing any member to its source.
     let tight = shape.WireLimits { max_items: 1 }
-    let result = try shape.encode_record_with(rec, tight)
+    let result = try shape.encode_record(rec, shape.WireOptions { limits: tight })
     assert result is .Err(.LimitExceeded { path: "members", .. })
-    assert (try shape.encode_record_with(rec, exact)) is .Err(.RewriteRefused { .. })
+    assert (try shape.encode_record(rec, shape.WireOptions { limits: exact })) is .Err(.RewriteRefused { .. })
 }

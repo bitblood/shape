@@ -427,13 +427,13 @@ test "is_valid and validate are read-only while normalize mutates in place and c
         email: shape.Email { value: "ada@example.com" },
     }
 
-    // `shape.clean_with` also normalizes and validates with explicit limits.
-    let cleaned_with = shape.clean_with(
+    // `shape.clean` also normalizes and validates with explicit limits.
+    let cleaned_with = shape.clean(
         Contact {
             name: "  Grace  ",
             email: shape.Email { value: "  Grace@Example.COM  " },
         },
-        shape.Limits.default(),
+        shape.Limits {},
     )?
     assert cleaned_with == Contact {
         name: "grace",
@@ -549,11 +549,11 @@ test "derived Core transform runs the model's normalization" {
 // only the error itself, regardless of how many tags we would normalize.
 @budget(max_heap_allocs: 6)
 priv fn reject_limits(move value: StrNormAll) -> bool {
-    let bad = try shape.clean_with(move value, shape.Limits { max_depth: 0 })
+    let bad = try shape.clean(move value, shape.Limits { max_depth: 0 })
     bad is .Err(err) && err.issues[0].code == .InvalidLimits
 }
 
-test "clean_with rejects invalid limits before invoking transforms" {
+test "clean rejects invalid limits before invoking transforms" {
     let raw = StrNormAll {
         trimmed: "", lowered: "", uppered: "", email: shape.Email { value: "a@b" },
         slug: shape.Slug { value: "ok" }, opt_str: .None, patch_str: .Unchanged,
