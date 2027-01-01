@@ -40,7 +40,7 @@ Read the matching guide before guessing an API or capability grant:
 
 ## Look it up, do not guess
 
-- With tag `v0.4.1`, read `https://raw.githubusercontent.com/bitblood/shape/v0.4.1/README.md`. All six adapters (including `shape.mcp`) target Blood `0.0.29`.
+- With tag `v0.4.2`, read `https://raw.githubusercontent.com/bitblood/shape/v0.4.2/README.md`. All six adapters (including `shape.mcp`) target Blood `0.0.29`.
 - In the checkout, start with [README](../../README.md) ([GitHub](https://github.com/bitblood/shape/blob/main/README.md)). Run `mise run test-docs` to compile and run the README and guide examples against the local source.
 - **Exact names:** `blood map --sig 'shape.*'` and `blood show --docs shape.parse`.
 - **Permissions.** `shape` (`pkg/shape`) and `shape.jsonrpc` (`pkg/shape/jsonrpc`) need none (`caps: []`). Install `shape.cli` (`pkg/shape/cli`) with `--caps Env,Stdio`, `shape.config` (`pkg/shape/config`, plus `config`) with `--caps Env,Fs`, `shape.mcp` (`pkg/shape/mcp`) with `--caps Stdio`, and `shape.http` (`pkg/shape/http`) / `shape.grpc` (`pkg/shape/grpc`) with `--caps Clock,Fs,Net,Process,Random,Scheduler` and the grants shown in [Protocol & app adapters](../../docs/adapters.md). Keep all Shape packages on the same revision.

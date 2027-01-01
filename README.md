@@ -11,7 +11,7 @@ With Blood `0.0.29` and Clang 16 or newer, run these commands from a new folder.
 ```sh
 blood new example
 cd example
-blood pkg add github:bitblood/shape@v0.4.1 --path pkg/shape
+blood pkg add github:bitblood/shape@v0.4.2 --path pkg/shape
 ```
 
 Replace `main.blood` with this program. The `shape.Email` type supplies the rule. Calling `validate()` checks the value you built.
