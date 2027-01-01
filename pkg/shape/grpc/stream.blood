@@ -7,7 +7,7 @@ namespace shape.grpc
 @derive(Copy)
 pub struct StreamValidator {
     priv index: u64 = 0
-    priv limits: shape.Limits = shape.Limits.default()
+    priv limits: shape.Limits = shape.Limits {}
 }
 
 pub fn StreamValidator.new() -> StreamValidator {
@@ -222,11 +222,11 @@ pub fn ValidatedSink.take_messages<T>(move s: ValidatedSink<T>) -> Vec<T> {
 @derive(Copy)
 pub struct ValidatedDecoder<D> {
     priv inner: D
-    priv limits: shape.Limits = shape.Limits.default()
+    priv limits: shape.Limits = shape.Limits {}
 }
 
 pub fn ValidatedDecoder.new<D>(move inner: D) -> ValidatedDecoder<D> {
-    ValidatedDecoder { inner: inner, limits: shape.Limits.default() }
+    ValidatedDecoder { inner: inner, limits: shape.Limits {} }
 }
 
 pub fn ValidatedDecoder.with_limits<D>(move inner: D, limits: shape.Limits) -> ValidatedDecoder<D> {
@@ -236,7 +236,7 @@ pub fn ValidatedDecoder.with_limits<D>(move inner: D, limits: shape.Limits) -> V
 impl<T: shape.Validate + std.Storable, D: grpc.Decoder<T>> grpc.Decoder<T> for ValidatedDecoder<D> {
     fn decode_message(d: Self, data: [u8], max_bytes: u64) -> T fails { grpc.Status } {
         let decoded = grpc.Decoder.decode_message(d.inner, data, max_bytes)?
-        shape.clean_with(move decoded, d.limits) catch {
+        shape.clean(move decoded, d.limits) catch {
             err => fail to_internal_status(err),
         }
     }

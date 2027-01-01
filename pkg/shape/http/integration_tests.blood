@@ -167,7 +167,7 @@ test "domain failures and explicit HTTP responses survive validation" {
 
 test "collection failures retain indices and report truncation only past the issue limit" {
     provide { Live, Meetings.Http.App } {
-        let cap = shape.Limits.default().max_issues
+        let cap = shape.Limits {}.max_issues
         for n in [cap, cap + 1] {
             let guests: Vec<shape.Email> = []
             for _i in 0..n {

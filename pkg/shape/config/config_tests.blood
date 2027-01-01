@@ -147,8 +147,8 @@ test "load reports config errors for missing keys, bad types, syntax, and missin
             std.test.fail_msg("expected missing keys error")
             return
         }
-        assert(missing_err.is_config())
-        assert(!missing_err.is_validation())
+        assert(missing_err is .Config { .. })
+        assert(!(missing_err is .Validation { .. }))
         assert_eq(missing_err.to_shape_error(), .None)
         assert(missing_err.len() >= 2)
 
@@ -163,7 +163,7 @@ test "load reports config errors for missing keys, bad types, syntax, and missin
             std.test.fail_msg("expected type decode error")
             return
         }
-        assert(bad_type_err.is_config())
+        assert(bad_type_err is .Config { .. })
         let rendered = show_str(bad_type_err)
         assert(rendered.contains("configuration error"))
         assert(!rendered.contains("not-a-number"))
@@ -176,7 +176,7 @@ test "load reports config errors for missing keys, bad types, syntax, and missin
             std.test.fail_msg("expected TOML syntax error")
             return
         }
-        assert(bad_toml_err.is_config())
+        assert(bad_toml_err is .Config { .. })
         assert(show_str(bad_toml_err).contains("broken.toml"))
 
         // Missing required file
@@ -187,7 +187,7 @@ test "load reports config errors for missing keys, bad types, syntax, and missin
             std.test.fail_msg("expected missing file error")
             return
         }
-        assert(missing_file_err.is_config())
+        assert(missing_file_err is .Config { .. })
     }
 }
 
@@ -208,8 +208,8 @@ test "validation errors carry Shape issues and winning config.Origin across laye
             std.test.fail_msg("expected validation error")
             return
         }
-        assert(err.is_validation())
-        assert(!err.is_config())
+        assert(err is .Validation { .. })
+        assert(!(err is .Config { .. }))
         assert_eq(err.len(), 3)
 
         let .Validation { issues, truncated } = err else {
@@ -323,7 +323,7 @@ test "std.Redacted<str> and Secret never leak raw values in Show, JSON, or Error
             std.test.fail_msg("expected validation error for RedactedManualConfig")
             return
         }
-        assert(err.is_validation())
+        assert(err is .Validation { .. })
         let rendered = show_str(err)
         assert(!rendered.contains(secret_val))
         assert(rendered.contains("/token:"))
@@ -357,7 +357,7 @@ test "std.Redacted<str> and Secret never leak raw values in Show, JSON, or Error
     }
 }
 
-test "load_with and decode_with enforce explicit shape.Limits" {
+test "load and decode enforce explicit shape.Limits" {
     let snap = config.Snapshot.from_pairs([
         ("port", "80"),
         ("endpoint", "not-a-url"),
@@ -366,7 +366,7 @@ test "load_with and decode_with enforce explicit shape.Limits" {
     ], "limits")
 
     let lim = shape.Limits { max_issues: 1 }
-    let res = try decode_with<ServiceConfig>(snap, lim)
+    let res = try decode<ServiceConfig>(snap, lim)
     let .Some(err) = res.err() else {
         std.test.fail_msg("expected truncated validation error")
         return
@@ -381,7 +381,7 @@ test "load_with and decode_with enforce explicit shape.Limits" {
 
     // Invalid limits
     let bad_lim = shape.Limits { max_issues: 0 }
-    let bad_res = try load_with<WorkerConfig>(config.Loader.new(), bad_lim)
+    let bad_res = try load<WorkerConfig>(config.Loader.new(), bad_lim)
     let .Some(Error.Validation { issues: lim_issues, .. }) = bad_res.err() else {
         std.test.fail_msg("expected InvalidLimits error")
         return
@@ -398,7 +398,7 @@ test "Json<T> reports redacted config error on invalid JSON" {
         std.test.fail_msg("expected config error for bad JSON")
         return
     }
-    assert(err.is_config())
+    assert(err is .Config { .. })
     let rendered = show_str(err)
     assert(!rendered.contains(bad_secret_json))
     assert(rendered.contains("<REDACTED>"))
@@ -451,18 +451,18 @@ test "aliased config origins follow env then key then field default" {
     let snap = config.Snapshot.from_pairs([
         ("broker.port", "8080"), ("PORT", "80"), ("port", "9000"),
     ], "alias")
-    let result = try decode_with<AliasedConfig>(snap, shape.Limits.default())
+    let result = try decode<AliasedConfig>(snap, shape.Limits {})
     let .Some(Error.Validation { issues, .. }) = result.err() else { assert false; return }
     assert issues[0].issue.path == "/port"
     assert issues[0].origin == .Some(config.Origin.inline("alias", "PORT"))
 
     let loader = config.Loader.new().with_defaults([("broker.port", "81")])
-    let fallback = try load_with<AliasedConfig>(move loader, shape.Limits.default())
+    let fallback = try load<AliasedConfig>(move loader, shape.Limits {})
     let .Some(Error.Validation { issues: keyed, .. }) = fallback.err() else { assert false; return }
     assert keyed[0].origin == .Some(config.Origin.default_val("broker.port"))
 
     let unrelated = config.Snapshot.from_pairs([("port", "9090")], "other")
-    let defaulted = try decode_with<AliasedConfig>(unrelated, shape.Limits.default())
+    let defaulted = try decode<AliasedConfig>(unrelated, shape.Limits {})
     let .Some(Error.Validation { issues: defaults, .. }) = defaulted.err() else { assert false; return }
     assert defaults[0].origin.is_none()
 }

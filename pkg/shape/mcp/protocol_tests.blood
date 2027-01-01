@@ -278,7 +278,7 @@ test "MCP ready_session helper completes handshake and serves tools/list" {
 }
 
 priv fn make_oversized_pair_json() -> str {
-    let limit = shape.Limits.default().max_input_bytes
+    let limit = shape.Limits {}.max_input_bytes
     let prefix = r#"{"left":""#
     let suffix = r#"","right":"b"}"#
     let pad = limit - prefix.len() - suffix.len() + 1
@@ -293,7 +293,7 @@ priv fn make_oversized_pair_json() -> str {
 
 test "MCP enforces 8 MiB input size limit consistently for single-record and multi-arg tools" {
     let oversized = make_oversized_pair_json()
-    assert oversized.len() == shape.Limits.default().max_input_bytes + 1
+    assert oversized.len() == shape.Limits {}.max_input_bytes + 1
     provide { DirectoryLive, Directory.Mcp.App } {
         let rec = shape.mcp.App.call("record", oversized)
         assert rec.is_error()

@@ -88,7 +88,7 @@ pub fn route_bytes_output(mut out: Inputs) {
 
 /// Validate a typed JSON response read-only before committing it; return a safe 500 on violation.
 pub fn response_json<T: std.Json + shape.Validate>(status: u16, value: T) -> http.Response {
-    if (try shape.validate_with(value, shape.Limits.default())).is_err() {
+    if (try shape.validate_with(value, shape.Limits {})).is_err() {
         return http.problem(500, "internal server error")
     }
     http.internal.response_json<T>(status, value)
@@ -96,7 +96,7 @@ pub fn response_json<T: std.Json + shape.Validate>(status: u16, value: T) -> htt
 
 /// Validate a typed `http.With<T>` JSON response read-only before committing it; return a safe 500 on violation.
 pub fn with_json<T: std.Json + shape.Validate>(move w: http.With<T>) -> http.Response {
-    if (try shape.validate_with(w.body, shape.Limits.default())).is_err() {
+    if (try shape.validate_with(w.body, shape.Limits {})).is_err() {
         return http.problem(500, "internal server error")
     }
     http.internal.with_json<T>(move w)
@@ -159,7 +159,7 @@ pub fn group_schema<T: shape.Describe>(
         adjusted[i].wire_name = wire_names[i].clone()
         if required[i] {
             adjusted[i].presence = .Required
-            adjusted[i].default_value = .None
+            adjusted[i].default_value = .Absent
         } else {
             adjusted[i].presence = .Optional
         }
@@ -253,7 +253,7 @@ priv fn Kind.noun(kind: Kind) -> str {
 pub fn body<T: std.Json>(req: http.Request, parameter: str) -> T fails { http.Answered } {
     require_body(req)?
     let bytes = req.body_bytes()
-    let limits = shape.Limits.default()
+    let limits = shape.Limits {}
     if bytes.len() > limits.max_input_bytes {
         let err = shape.Error.single("", .LimitExceeded, "Input must contain at most ${limits.max_input_bytes} bytes")
         fail invalid(parameter, move err)
@@ -391,7 +391,8 @@ priv fn pair_failure(parameter: str, err: http.QueryError, kind: Kind, grouped: 
 priv fn failure(parameter: str, name: str, code: shape.IssueCode, message: str, grouped: bool) -> http.Answered {
     let issue = shape.Issue { path: "", code, message: message.clone() }
     let len = shape.internal.escaped_segment_len(name)
-    if len < shape.Limits.default().max_path_bytes {
+    let limits = shape.Limits {}
+    if len < limits.max_path_bytes {
         if grouped {
             let path = std.bytes.Bytes.with_capacity(len + 1)
             path.push_byte(0x2f)

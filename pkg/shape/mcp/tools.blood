@@ -145,7 +145,7 @@ pub fn shape.mcp.internal.input<T: std.Json + shape.Validate + shape.Describe + 
 }
 
 pub fn shape.mcp.internal.arguments(raw: str) -> std.json.Value fails { ToolError } {
-    let limits = shape.Limits.default()
+    let limits = shape.Limits {}
     if raw.len() > limits.max_input_bytes {
         fail refuse(shape.Error.single("", .LimitExceeded, "Input must contain at most ${limits.max_input_bytes} bytes"))
     }

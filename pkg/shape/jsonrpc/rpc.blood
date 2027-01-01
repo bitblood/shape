@@ -162,7 +162,7 @@ priv fn invalid_params(bad: shape.Error) -> jsonrpc.RpcError {
 
 priv fn parse_json_value(raw: str) -> std.json.Value fails { jsonrpc.RpcError } {
     std.json.Value.parse(raw) catch {
-        bad => fail invalid_params(shape.Error.from_json_bad(bad, shape.Limits.default().max_path_bytes))
+        bad => fail invalid_params(shape.Error.from_json_bad(bad, shape.Limits {}.max_path_bytes))
     }
 }
 
@@ -183,7 +183,7 @@ pub fn shape.jsonrpc.internal.no_params(params: Option<str>) fails { jsonrpc.Rpc
     if parsed.is_null() { return }
     if parsed is .Object { keys, .. } {
         if keys.len() == 0 { return }
-        let ctx = shape.Context.new(shape.Limits.default()) catch { err => fail invalid_params(err) }
+        let ctx = shape.Context.new(shape.Limits {}) catch { err => fail invalid_params(err) }
         if ctx.push_key(keys[0]) {
             ctx.record(.Decode, "Unexpected parameter")
             ctx.pop_segment()

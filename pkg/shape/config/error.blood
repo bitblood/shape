@@ -8,8 +8,7 @@ pub struct ValidationIssue {
     pub origin: Option<config.Origin> = .None
 }
 
-/// Failure returned by `shape.config.load`, `shape.config.load_with`, `shape.config.decode`,
-/// and `shape.config.decode_with`.
+/// Failure returned by `shape.config.load` and `shape.config.decode`.
 ///
 /// - `Config`: a source I/O, syntax, missing-key, or type-decoding error from `config`.
 /// - `Validation`: one or more semantic validation failures from `shape`, each enriched with
@@ -20,16 +19,6 @@ pub struct ValidationIssue {
 pub enum Error {
     Config { error: config.Error }
     Validation { issues: Vec<ValidationIssue>, truncated: bool }
-}
-
-/// Whether `err` originated in `config` (source I/O, syntax, missing key, or type decode).
-pub fn Error.is_config(err: Error) -> bool {
-    err is .Config { .. }
-}
-
-/// Whether `err` originated in `shape` semantic validation.
-pub fn Error.is_validation(err: Error) -> bool {
-    err is .Validation { .. }
 }
 
 /// Number of issues recorded in `err`.

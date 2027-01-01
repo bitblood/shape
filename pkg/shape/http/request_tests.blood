@@ -445,7 +445,7 @@ test "OpenAPI shows float defaults as numbers and a format only for f32" {
 
 test "HTTP JSON bodies respect the same byte limit as shape.parse before calling the handler" {
     let json = r#"{"name":"Ab","price":1,"tags":["ab"]}"#
-    let limit = shape.Limits.default().max_input_bytes
+    let limit = shape.Limits {}.max_input_bytes
     let body = std.text.repeat(" ", limit - json.len())
     body.push(json)
     let config = http.Config { max_body: limit + 1 }
