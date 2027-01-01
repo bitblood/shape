@@ -39,7 +39,7 @@ pub struct FieldSnapshot {
     pub ty: shape.TypeRef
     pub presence: shape.Presence
     pub omit_empty: bool = false
-    pub default_value: shape.DefaultValue = .None
+    pub default_value: shape.DefaultValue = .Absent
     pub historical_default: shape.HistoricalDefault = .Unknown
     pub constraints: shape.Constraints = shape.Constraints {}
     pub normalizations: Vec<NormStep> = []
@@ -86,6 +86,7 @@ pub struct TypeSnapshot {
 }
 
 /// Durable, versioned format history snapshot for a Shape model.
+@sealed
 @derive(Eq)
 pub struct Snapshot {
     pub snapshot_format_version: u32 = SNAPSHOT_FORMAT_VERSION
@@ -107,7 +108,7 @@ priv fn field_snapshot_from(
     variant_name: Option<str>,
     f: shape.FieldSchema,
 ) -> FieldSnapshot {
-    let hist = match d.variant_historical_default(type_id, variant_name, f.name) {
+    let hist = match d.historical_default(type_id, f.name, variant_name) {
         .Some(explicit) => explicit,
         .None => match f.missing_value {
             .Some(mv) => if f.presence == .Defaulted && !(f.default_value is .Literal { .. }) {
@@ -490,7 +491,7 @@ priv fn fp_presence(mut h: std.hash.Blake3, p: shape.Presence) {
 
 priv fn fp_default(mut h: std.hash.Blake3, d: shape.DefaultValue) {
     match d {
-        .None => fp_u32(mut h, 0),
+        .Absent => fp_u32(mut h, 0),
         .Literal { value } => {
             fp_u32(mut h, 1)
             fp_tag(mut h, std.json.encode(value))

@@ -186,7 +186,7 @@ priv fn pack_v1_records(items: [VaultV1]) -> Vec<u8> fails { shape.WireError, sh
     for item in items {
         frames.push(shape.encode(item)?)
     }
-    shape.migrate.pack_staged_frames(frames.view_of(), shape.migrate.Limits.default())?
+    shape.migrate.pack_staged_frames(frames.view_of(), shape.migrate.Limits {})?
 }
 
 priv fn convert_vault_v1(v1: VaultV1) -> Result<shape.migrate.Converted<VaultV3>, shape.migrate.Error> {
@@ -207,7 +207,7 @@ priv fn migrate_and_stage_from_payload(
     raw_payload: [u8],
 ) -> (shape.migrate.StagedOutput, Vec<VaultV3>) fails { shape.migrate.Error } {
     let route = vault_route()?
-    let opts = shape.migrate.Options.default()
+    let opts = shape.migrate.Options {}
     let frames = shape.migrate.unpack_staged_frames(raw_payload, opts.limits)?
     let inputs: Vec<shape.migrate.Input<Vec<u8>>> = []
     for i in 0..frames.len() {
@@ -253,7 +253,7 @@ priv fn verify_vault_staged(
     move staged: shape.migrate.StagedOutput,
     expected: [VaultV3],
 ) -> shape.migrate.StagedOutput fails { shape.migrate.Error } {
-    let opts = shape.migrate.Options.default()
+    let opts = shape.migrate.Options {}
     shape.migrate.verify_staged_output(
         store,
         move staged,
@@ -338,7 +338,7 @@ test "F4: interruption before publication keeps original R1 recoverable and unpu
     // Original R1 is 100% recoverable and unpublished output is invisible to active readers.
     let .Some(active_bytes) = store.read_active_payload() else { assert false; return }
     assert active_bytes == r1_payload
-    let active_frames = shape.migrate.unpack_staged_frames(active_bytes.view_of(), shape.migrate.Limits.default())?
+    let active_frames = shape.migrate.unpack_staged_frames(active_bytes.view_of(), shape.migrate.Limits {})?
     assert active_frames.len() == 2
     assert shape.decode<VaultV1>(active_frames[0])? == orig_records[0]
     assert shape.decode<VaultV1>(active_frames[1])? == orig_records[1]
@@ -466,7 +466,7 @@ test "F5: competing writer commits R2 while publisher paused after verify -> Sou
     assert store.active_output_id == .Some("out-mig-r2")
 
     let .Some(r3_bytes) = store.read_active_payload() else { assert false; return }
-    let r3_frames = shape.migrate.unpack_staged_frames(r3_bytes.view_of(), shape.migrate.Limits.default())?
+    let r3_frames = shape.migrate.unpack_staged_frames(r3_bytes.view_of(), shape.migrate.Limits {})?
     assert r3_frames.len() == 3
     assert shape.decode<VaultV3>(r3_frames[2])? == VaultV3 {
         id: "u3",
@@ -482,7 +482,7 @@ priv fn stage_migrated_manifest(
     target_prefix: str,
 ) -> (shape.migrate.StagedOutput, shape.migrate.FileSetManifest) fails { shape.migrate.Error, shape.WireError } {
     let route = vault_route()?
-    let opts = shape.migrate.Options.default()
+    let opts = shape.migrate.Options {}
     let new_entries: Vec<shape.migrate.ManifestEntry> = []
     for entry in source_manifest.entries {
         let .Some(raw_file) = store.physical_files.lookup(entry.path) else {

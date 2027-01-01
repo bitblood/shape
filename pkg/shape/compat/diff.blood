@@ -31,7 +31,7 @@ pub enum Direction {
     Backward,
     Forward,
     Both,
-    None,
+    Neither,
 }
 
 /// Outcome of an individual compatibility check.
@@ -216,7 +216,8 @@ priv fn diff_type_snapshots(
 
     match (base.kind, cand.kind) {
         (.Record { fields: bf, deny_unknown_fields: bd }, .Record { fields: cf, deny_unknown_fields: cd }) => {
-            diff_record_fields(bf, cf, bd, cd, base.reserved_ids, order_sensitive, ver, mut out)
+            let flags = RecordDiffFlags { base_deny_unknown: bd, cand_deny_unknown: cd, order_sensitive }
+            diff_record_fields(bf, cf, flags, base.reserved_ids, ver, mut out)
         }
         (.Value { inner: bi, format: bfmt, constraints: bc }, .Value { inner: ci, format: cfmt, constraints: cc }) => {
             if bi != ci || bfmt != cfmt {
@@ -231,7 +232,8 @@ priv fn diff_type_snapshots(
             if bt != ct {
                 out.push(mk_finding(.TagChanged, .Read, .Both, ver, "", .None, .Fail, "enum tag key changed"))
             }
-            diff_variants(bv, cv, bd, cd, order_sensitive, ver, mut out)
+            let flags = RecordDiffFlags { base_deny_unknown: bd, cand_deny_unknown: cd, order_sensitive }
+            diff_variants(bv, cv, flags, ver, mut out)
         }
         _ => out.push(mk_finding(.TypeChanged, .Read, .Both, ver, "", .None, .Fail, "root type kind changed")),
     }
@@ -240,9 +242,7 @@ priv fn diff_type_snapshots(
 priv fn diff_variants(
     base: [VariantSnapshot],
     cand: [VariantSnapshot],
-    base_deny: bool,
-    cand_deny: bool,
-    order_sensitive: bool,
+    flags: RecordDiffFlags,
     ver: DiffVersions,
     mut out: Vec<Finding>,
 ) {
@@ -260,7 +260,7 @@ priv fn diff_variants(
                 out.push(mk_finding(.TypeChanged, .Read, .Both, ver, path, new.id, .Fail, "enum payload shape changed"))
             }
             let start = out.len()
-            diff_record_fields(old.fields, new.fields, base_deny, cand_deny, [], order_sensitive, ver, mut out)
+            diff_record_fields(old.fields, new.fields, flags, [], ver, mut out)
             for i in start..out.len() {
                 out[i].path = "$path${out[i].path}"
             }

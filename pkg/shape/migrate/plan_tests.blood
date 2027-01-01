@@ -28,8 +28,8 @@ test "F1: resolves a two-step route 1 -> 2 -> 3 and identity route 2 -> 2" {
 
     // Custom revisions on lossless and lossy steps propagate into converter_revision and loss_notes.
     let rev_plan = shape.migrate.Plan.new("directory.contact")
-        .step_rev(1, 2, "split_name", 2)
-        .lossy_step_rev(2, 3, "convert_timestamp", 3, "truncates sub-microsecond precision")
+        .step(1, 2, "split_name", 2)
+        .lossy_step(2, 3, "convert_timestamp", "truncates sub-microsecond precision", 3)
     let rev_route = rev_plan.resolve(1, 3)?
     assert rev_route.converter_revision == "split_name@r2;convert_timestamp@r3"
     assert rev_route.is_lossy
@@ -95,7 +95,7 @@ test "F1: rejects wrong family, unknown version, missing step, duplicate edge, a
     let right_snap = shape.compat.Snapshot.from_description(
         shape.Model.record("directory.contact").version(2).field(shape.Field.str("name")).build()?,
     )
-    assert (try plan.resolve_snapshots(other_snap, right_snap, .None, .Strict, shape.migrate.Limits.default()))
+    assert (try plan.resolve_snapshots(other_snap, right_snap, .None, .Strict, shape.migrate.Limits {}))
         is .Err(.WrongFamily { .. })
 
     let bad_hdr = shape.WireHeader {
@@ -160,13 +160,13 @@ test "F1: separates downgrades from upgrades and enforces LossPolicy" {
     assert down.loss_notes.len() == 2
 
     // Strict policy refuses lossy downgrade and lossy upgrade; AllowDocumentedLoss permits them
-    let strict_down = try with_down.resolve_checked(3, 1, .None, .Strict, shape.migrate.Limits.default())
+    let strict_down = try with_down.resolve_checked(3, 1, .None, .Strict, shape.migrate.Limits {})
     assert strict_down is .Err(.UnsupportedDowngrade { .. })
 
-    let strict_up = try with_down.resolve_checked(1, 3, .None, .Strict, shape.migrate.Limits.default())
+    let strict_up = try with_down.resolve_checked(1, 3, .None, .Strict, shape.migrate.Limits {})
     assert strict_up is .Err(.ConversionFailed { code: "lossy_route", .. })
 
-    let allowed_down = with_down.resolve_checked(3, 1, .None, .AllowDocumentedLoss, shape.migrate.Limits.default())?
+    let allowed_down = with_down.resolve_checked(3, 1, .None, .AllowDocumentedLoss, shape.migrate.Limits {})?
     assert allowed_down.is_lossy
     assert allowed_down.step_count() == 2
 }
@@ -200,8 +200,8 @@ test "F1: enforces max_steps limit and bounds error diagnostics" {
         long_msg.push("x")
     }
     let err = shape.migrate.Error.conversion_failed(long_msg, "custom_err", long_msg)
-    assert err.message().len() <= shape.migrate.DEFAULT_MESSAGE_BYTES
-    assert err.path().len() <= shape.migrate.DEFAULT_PATH_BYTES
+    assert err.message().len() <= shape.migrate.Limits {}.max_message_bytes
+    assert err.path().len() <= shape.migrate.Limits {}.max_path_bytes
     assert err.error_code() == "custom_err"
 }
 
@@ -234,7 +234,7 @@ test "snapshot plan distinguishes unknown, disconnected and wrong-family version
     assert (try plan.resolve(1, 3)) is .Err(.UnknownVersion { version: 3, .. })
 
     let connected = plan.step(1, 2, "copy").step(2, 3, "update").lossy_step(1, 3, "shortcut", "drops label")
-    let limits = shape.migrate.Limits.default()
+    let limits = shape.migrate.Limits {}
     let route = connected.resolve_for_with("accounts.user", 1, 3, .PreferStepwise, .Strict, limits)?
     route.check_family("accounts.user")?
     assert route.step_count() == 2 && !route.is_lossy

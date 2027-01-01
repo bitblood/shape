@@ -15,6 +15,7 @@ pub struct Step {
 }
 
 /// Resolved, validated sequence of migration steps between `from_version` and `to_version`.
+@sealed
 @derive(Eq, Show)
 pub struct Route {
     pub model_name: str
@@ -31,6 +32,7 @@ pub struct Route {
 /// Explicit, local migration graph for a single model family.
 /// Upgrade steps and downgrade steps are maintained in separate graphs so downgrades
 /// are never invented from upgrade paths.
+@sealed
 pub struct Plan {
     pub model_name: str
     priv known_versions: Vec<u32> = []
@@ -138,29 +140,19 @@ priv fn push_upgrade_step(
     p
 }
 
-/// Register a lossless upgrade step `from -> to` with name `name` at converter revision 1.
-pub fn Plan.step(move p: Plan, from: u32, to: u32, name: str) -> Plan {
-    push_upgrade_step(move p, from, to, name, 1, false, .None)
-}
-
-/// Register a lossless upgrade step `from -> to` with name `name` and custom converter `revision`.
-pub fn Plan.step_rev(move p: Plan, from: u32, to: u32, name: str, revision: u32) -> Plan {
+/// Register a lossless upgrade step `from -> to` with name `name` and optional converter `revision` (defaults to 1).
+pub fn Plan.step(move p: Plan, from: u32, to: u32, name: str, revision: u32 = 1) -> Plan {
     push_upgrade_step(move p, from, to, name, revision, false, .None)
 }
 
-/// Register a lossy upgrade step `from -> to` with name `name` and documented `loss_note`.
-pub fn Plan.lossy_step(move p: Plan, from: u32, to: u32, name: str, loss_note: str) -> Plan {
-    p.lossy_step_rev(from, to, name, 1, loss_note)
-}
-
-/// Register a lossy upgrade step `from -> to` with custom converter `revision` and documented `loss_note`.
-pub fn Plan.lossy_step_rev(
+/// Register a lossy upgrade step `from -> to` with name `name`, documented `loss_note`, and optional converter `revision` (defaults to 1).
+pub fn Plan.lossy_step(
     move p: Plan,
     from: u32,
     to: u32,
     name: str,
-    revision: u32,
     loss_note: str,
+    revision: u32 = 1,
 ) -> Plan {
     let note = if loss_note.is_empty() {
         "documented lossy step '$name'"
@@ -170,7 +162,7 @@ pub fn Plan.lossy_step_rev(
     push_upgrade_step(move p, from, to, name, revision, true, .Some(note))
 }
 
-/// Register an explicit downgrade step `from -> to` with a required loss description.
+/// Register an explicit downgrade step `from -> to` with a required loss description and optional converter `revision` (defaults to 1).
 /// Downgrades live in a separate graph and are never traversed during upgrades.
 pub fn Plan.downgrade(
     move p: Plan,
@@ -178,18 +170,7 @@ pub fn Plan.downgrade(
     to: u32,
     name: str,
     loss_note: str,
-) -> Plan {
-    p.downgrade_rev(from, to, name, 1, loss_note)
-}
-
-/// Register an explicit downgrade step with a custom converter `revision` and `loss_note`.
-pub fn Plan.downgrade_rev(
-    move p: Plan,
-    from: u32,
-    to: u32,
-    name: str,
-    revision: u32,
-    loss_note: str,
+    revision: u32 = 1,
 ) -> Plan {
     add_known_version(mut p.known_versions, from)
     add_known_version(mut p.known_versions, to)
@@ -213,8 +194,7 @@ priv fn check_duplicate_edges(model: str, steps: [Step]) fails { Error } {
     for i in 0..steps.len() {
         let a = steps[i]
         if a.from_version == 0 || a.to_version == 0 {
-            let bad = if a.from_version == 0 { 0 } else { a.to_version }
-            fail Error.unknown_version(model, bad, "migration step version must be >= 1")
+            fail Error.unknown_version(model, 0, "migration step version must be >= 1")
         }
         for j in (i + 1)..steps.len() {
             let b = steps[j]
@@ -440,7 +420,7 @@ priv fn build_route(
 /// Resolve a unique route from `from` to `to` under default limits.
 /// Fails with `AmbiguousRoute` if multiple routes exist without an explicit `RoutePreference`.
 pub fn Plan.resolve(p: Plan, from: u32, to: u32) -> Route fails { Error } {
-    p.resolve_checked(from, to, .None, .AllowDocumentedLoss, Limits.default())?
+    p.resolve_checked(from, to, .None, .AllowDocumentedLoss, Limits {})?
 }
 
 /// Resolve a route from `from` to `to` using an explicit `RoutePreference` under default limits.
@@ -450,7 +430,7 @@ pub fn Plan.resolve_with(
     to: u32,
     preference: RoutePreference,
 ) -> Route fails { Error } {
-    p.resolve_checked(from, to, .Some(preference), .AllowDocumentedLoss, Limits.default())?
+    p.resolve_checked(from, to, .Some(preference), .AllowDocumentedLoss, Limits {})?
 }
 
 /// Resolve and policy-check a route from `from` to `to` under explicit preference, loss policy, and limits.
@@ -506,6 +486,16 @@ pub fn Plan.resolve_checked(
     route
 }
 
+priv fn check_plan_family(p: Plan, actual: str, label: str) fails { Error } {
+    if actual != p.model_name {
+        fail Error.wrong_family(
+            p.model_name,
+            actual,
+            "$label '$actual' does not match plan '${p.model_name}'",
+        )
+    }
+}
+
 /// Resolve a route after verifying `source_model` belongs to `p.model_name`.
 pub fn Plan.resolve_for(
     p: Plan,
@@ -513,13 +503,7 @@ pub fn Plan.resolve_for(
     from: u32,
     to: u32,
 ) -> Route fails { Error } {
-    if source_model != p.model_name {
-        fail Error.wrong_family(
-            p.model_name,
-            source_model,
-            "source model family '$source_model' does not match plan '${p.model_name}'",
-        )
-    }
+    check_plan_family(p, source_model, "source model family")?
     p.resolve(from, to)?
 }
 
@@ -533,13 +517,7 @@ pub fn Plan.resolve_for_with(
     policy: LossPolicy,
     limits: Limits,
 ) -> Route fails { Error } {
-    if source_model != p.model_name {
-        fail Error.wrong_family(
-            p.model_name,
-            source_model,
-            "source model family '$source_model' does not match plan '${p.model_name}'",
-        )
-    }
+    check_plan_family(p, source_model, "source model family")?
     p.resolve_checked(from, to, .Some(preference), policy, limits)?
 }
 
@@ -552,20 +530,8 @@ pub fn Plan.resolve_snapshots(
     policy: LossPolicy,
     limits: Limits,
 ) -> Route fails { Error } {
-    if source.model_name != p.model_name {
-        fail Error.wrong_family(
-            p.model_name,
-            source.model_name,
-            "source snapshot family '${source.model_name}' does not match plan '${p.model_name}'",
-        )
-    }
-    if target.model_name != p.model_name {
-        fail Error.wrong_family(
-            p.model_name,
-            target.model_name,
-            "target snapshot family '${target.model_name}' does not match plan '${p.model_name}'",
-        )
-    }
+    check_plan_family(p, source.model_name, "source snapshot family")?
+    check_plan_family(p, target.model_name, "target snapshot family")?
     p.resolve_checked(source.model_version, target.model_version, preference, policy, limits)?
 }
 
@@ -576,12 +542,6 @@ pub fn Plan.resolve_wire_header(
     to: u32,
     preference: Option<RoutePreference>,
 ) -> Route fails { Error } {
-    if hdr.schema_name != p.model_name {
-        fail Error.wrong_family(
-            p.model_name,
-            hdr.schema_name,
-            "wire header schema '${hdr.schema_name}' does not match plan '${p.model_name}'",
-        )
-    }
-    p.resolve_checked(hdr.schema_version, to, preference, .AllowDocumentedLoss, Limits.default())?
+    check_plan_family(p, hdr.schema_name, "wire header schema")?
+    p.resolve_checked(hdr.schema_version, to, preference, .AllowDocumentedLoss, Limits {})?
 }

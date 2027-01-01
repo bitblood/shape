@@ -35,8 +35,8 @@ pub struct StagedRecord<T> {
 @derive(Eq, Show)
 pub struct Options {
     pub policy: LossPolicy = .Strict
-    pub limits: Limits = Limits.default()
-    pub validation_limits: shape.Limits = shape.Limits.default()
+    pub limits: Limits = Limits {}
+    pub validation_limits: shape.Limits = shape.Limits {}
     /// When `true`, `preview` inspects at most one bounded batch and sets
     /// `is_complete = false` if additional records remain.
     pub sample_only: bool = false
@@ -153,10 +153,6 @@ pub fn Input.from_bytes(position: u64, move bytes: Vec<u8>) -> Input<Vec<u8>> {
     }
 }
 
-pub fn Options.default() -> Options {
-    Options {}
-}
-
 /// Return `true` iff `r` scanned the full input with zero blocking failures under `r.policy`.
 pub fn PreviewReport.can_publish(r: PreviewReport) -> bool {
     if !r.is_complete || r.failed > 0 {
@@ -201,9 +197,6 @@ pub fn Checkpoint.initial(binding: Binding) -> Checkpoint {
         route_id: binding.route_id.clone(),
         converter_revision: binding.converter_revision.clone(),
         output_id: binding.output_id.clone(),
-        last_position: 0,
-        written_count: 0,
-        lossy_count: 0,
     }
 }
 
@@ -250,15 +243,10 @@ pub fn Checkpoint.advance(
     batch_lossy: u64,
 ) -> Checkpoint {
     Checkpoint {
-        model_name: cp.model_name.clone(),
-        source_snapshot_id: cp.source_snapshot_id.clone(),
-        target_version: cp.target_version,
-        route_id: cp.route_id.clone(),
-        converter_revision: cp.converter_revision.clone(),
-        output_id: cp.output_id.clone(),
         last_position: next_position,
         written_count: cp.written_count + batch_written,
         lossy_count: cp.lossy_count + batch_lossy,
+        ..cp.clone()
     }
 }
 
@@ -377,7 +365,7 @@ pub fn verify_reopened_wire<T: shape.WireCodec + shape.Validate + Eq>(
         max_input_bytes: options.limits.max_batch_bytes,
         max_path_bytes: options.limits.max_path_bytes,
     }
-    let reopened = match try shape.decode_with<T>(bytes, wire_limits) {
+    let reopened = match try shape.decode<T>(bytes, shape.WireOptions { limits: wire_limits }) {
         .Ok(v) => v,
         .Err(e) => {
             let me = Error.from_wire_error(e, options.limits)

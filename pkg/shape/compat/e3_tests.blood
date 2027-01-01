@@ -400,7 +400,7 @@ test "A6: /// and description edits change Description while leaving Wire bytes,
         assert has_code_at(rep.findings.view_of(), .DocChanged, "/name")
         assert has_code_at(rep.findings.view_of(), .DocChanged, "/age")
         for f in rep.findings {
-            assert f.code == .DocChanged && f.status == .Pass && f.operation == .Describe && f.direction == .None
+            assert f.code == .DocChanged && f.status == .Pass && f.operation == .Describe && f.direction == .Neither
         }
     }
 

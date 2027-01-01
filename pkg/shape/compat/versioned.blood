@@ -16,7 +16,7 @@ pub struct VersionedField {
     pub ty: shape.TypeRef
     pub presence: shape.Presence = .Required
     pub omit_empty: bool = false
-    pub default_value: shape.DefaultValue = .None
+    pub default_value: shape.DefaultValue = .Absent
     pub historical_default: Option<shape.HistoricalDefault> = .None
     pub constraints: shape.Constraints = shape.Constraints {}
     pub normalizations: Vec<NormStep> = []
@@ -163,9 +163,7 @@ pub fn VersionedModel.version_check(
 }
 
 priv fn effective_field_rev(f: VersionedField) -> u32 {
-    if f.field_version is .Some(v) { return v }
-    if f.since is .Some(s) { return s }
-    1
+    f.field_version ?? f.since ?? 1
 }
 
 /// Validate all declarations in `m`:
@@ -332,7 +330,7 @@ pub fn VersionedModel.validate_json(m: VersionedModel, selected_version: u32, ra
     let d = m.describe_version(selected_version)?
     d.validate_json(raw)?
     let val = std.json.Value.parse(raw) catch {
-        bad => fail shape.Error.from_json_bad(bad, shape.Limits.default().max_path_bytes)
+        bad => fail shape.Error.from_json_bad(bad, shape.Limits {}.max_path_bytes)
     }
     for hook in m.checks {
         if hook.version == selected_version {
@@ -359,18 +357,16 @@ pub fn VersionedModel.parse_json_value(
     m.validate_json(selected_version, raw)?
     let active = m.resolve_fields(selected_version)?
     let val = std.json.Value.parse(raw) catch {
-        bad => fail shape.Error.from_json_bad(bad, shape.Limits.default().max_path_bytes)
+        bad => fail shape.Error.from_json_bad(bad, shape.Limits {}.max_path_bytes)
     }
     let out = std.json.object()
     for f in active {
-        if val.get_view(f.wire_name) is .Some(v) {
+        let found = val.get_view(f.wire_name)
+        if found.is_none() && f.alias is .Some(al) {
+            found = val.get_view(al)
+        }
+        if found is .Some(v) {
             out.push(f.wire_name, v.to_owned())
-        } else if f.alias is .Some(al) {
-            if val.get_view(al) is .Some(v) {
-                out.push(f.wire_name, v.to_owned())
-            } else if f.default_value is .Literal { value } {
-                out.push(f.wire_name, value)
-            }
         } else if f.default_value is .Literal { value } {
             out.push(f.wire_name, value)
         }

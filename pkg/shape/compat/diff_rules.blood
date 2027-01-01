@@ -8,6 +8,19 @@ priv struct DiffVersions {
     pub dst: u32
 }
 
+@derive(Copy)
+priv struct RecordDiffFlags {
+    pub base_deny_unknown: bool
+    pub cand_deny_unknown: bool
+    pub order_sensitive: bool
+}
+
+@derive(Copy)
+priv struct BoolRulePair {
+    pub base: bool
+    pub cand: bool
+}
+
 priv fn mk_finding(
     code: FindingCode,
     operation: Operation,
@@ -46,7 +59,7 @@ priv fn diff_metadata(
         out.push(mk_finding(
             .DocChanged,
             .Describe,
-            .None,
+            .Neither,
             ver,
             path,
             field_id,
@@ -58,7 +71,7 @@ priv fn diff_metadata(
         out.push(mk_finding(
             .DeprecatedChanged,
             .Describe,
-            .None,
+            .Neither,
             ver,
             path,
             field_id,
@@ -159,16 +172,15 @@ priv fn diff_u64_bound(
 }
 
 priv fn diff_bool_rule(
-    base: bool,
-    cand: bool,
+    pair: BoolRulePair,
     label: str,
     ver: DiffVersions,
     path: str,
     field_id: Option<u32>,
     mut out: Vec<Finding>,
 ) {
-    if base == cand { return }
-    if cand {
+    if pair.base == pair.cand { return }
+    if pair.cand {
         emit_rule_change(true, ver, path, field_id, "constraint `$label` added", mut out)
     } else {
         emit_rule_change(false, ver, path, field_id, "constraint `$label` removed", mut out)
@@ -214,12 +226,12 @@ priv fn diff_constraints(
     diff_str_rule(base.starts_with, cand.starts_with, "starts_with", ver, path, field_id, mut out)
     diff_str_rule(base.ends_with, cand.ends_with, "ends_with", ver, path, field_id, mut out)
     diff_str_rule(base.contains, cand.contains, "contains", ver, path, field_id, mut out)
-    diff_bool_rule(base.not_blank, cand.not_blank, "not_blank", ver, path, field_id, mut out)
-    diff_bool_rule(base.ascii, cand.ascii, "ascii", ver, path, field_id, mut out)
-    diff_bool_rule(base.alphanumeric, cand.alphanumeric, "alphanumeric", ver, path, field_id, mut out)
-    diff_bool_rule(base.lowercase, cand.lowercase, "lowercase", ver, path, field_id, mut out)
-    diff_bool_rule(base.uppercase, cand.uppercase, "uppercase", ver, path, field_id, mut out)
-    diff_bool_rule(base.unique_items, cand.unique_items, "unique_items", ver, path, field_id, mut out)
+    diff_bool_rule(BoolRulePair { base: base.not_blank, cand: cand.not_blank }, "not_blank", ver, path, field_id, mut out)
+    diff_bool_rule(BoolRulePair { base: base.ascii, cand: cand.ascii }, "ascii", ver, path, field_id, mut out)
+    diff_bool_rule(BoolRulePair { base: base.alphanumeric, cand: cand.alphanumeric }, "alphanumeric", ver, path, field_id, mut out)
+    diff_bool_rule(BoolRulePair { base: base.lowercase, cand: cand.lowercase }, "lowercase", ver, path, field_id, mut out)
+    diff_bool_rule(BoolRulePair { base: base.uppercase, cand: cand.uppercase }, "uppercase", ver, path, field_id, mut out)
+    diff_bool_rule(BoolRulePair { base: base.unique_items, cand: cand.unique_items }, "unique_items", ver, path, field_id, mut out)
     diff_u64_bound(base.min_items, cand.min_items, true, "min_items", ver, path, field_id, mut out)
     diff_u64_bound(base.max_items, cand.max_items, false, "max_items", ver, path, field_id, mut out)
     match (base.items, cand.items) {
@@ -535,10 +547,8 @@ priv fn diff_removed_field(
 priv fn diff_record_fields(
     base_fields: [FieldSnapshot],
     cand_fields: [FieldSnapshot],
-    base_deny_unknown: bool,
-    cand_deny_unknown: bool,
+    flags: RecordDiffFlags,
     base_reserved_ids: [u32],
-    order_sensitive: bool,
     ver: DiffVersions,
     mut out: Vec<Finding>,
 ) {
@@ -551,13 +561,13 @@ priv fn diff_record_fields(
                 matched_base_order.push(bi)
                 compat_diff_matched_field(base_fields[bi], cf, ver, mut out)
             }
-            .None => diff_added_field(cf, base_deny_unknown, base_reserved_ids, ver, mut out),
+            .None => diff_added_field(cf, flags.base_deny_unknown, base_reserved_ids, ver, mut out),
         }
     }
     for i in 0..base_fields.len() {
         if !used[i] {
             diff_removed_field(base_fields[i], ver, mut out)
-            if cand_deny_unknown {
+            if flags.cand_deny_unknown {
                 out.push(mk_finding(
                     .FieldRemoved,
                     .Read,
@@ -571,7 +581,7 @@ priv fn diff_record_fields(
             }
         }
     }
-    if order_sensitive && matched_base_order.len() > 1 {
+    if flags.order_sensitive && matched_base_order.len() > 1 {
         for i in 1..matched_base_order.len() {
             if matched_base_order[i] < matched_base_order[i - 1] {
                 out.push(mk_finding(

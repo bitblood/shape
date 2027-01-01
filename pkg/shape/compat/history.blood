@@ -77,24 +77,13 @@ pub fn History.versions(h: History, model_name: str) -> Vec<Snapshot> {
             out.push(entry.snapshot.clone())
         }
     }
-    out.sort_by { a, b =>
-        if a.model_version < b.model_version {
-            .Less
-        } else if a.model_version > b.model_version {
-            .Greater
-        } else {
-            .Equal
-        }
-    }
+    out.sort_by_key { s => s.model_version }
     out
 }
 
 /// Return `true` if `h` contains any snapshot for `model_name`.
 pub fn History.has_model(h: History, model_name: str) -> bool {
-    for entry in h.entries {
-        if entry.snapshot.model_name == model_name { return true }
-    }
-    false
+    h.entries.any { entry => entry.snapshot.model_name == model_name }
 }
 
 priv fn root_record_fields(s: Snapshot) -> Vec<FieldSnapshot> {
@@ -111,16 +100,11 @@ priv fn root_reserved_ids(s: Snapshot) -> Vec<u32> {
 }
 
 priv fn snapshot_has_field_id(s: Snapshot, id: u32) -> bool {
-    for f in root_record_fields(s) {
-        if f.id == .Some(id) { return true }
-    }
-    false
+    root_record_fields(s).any { f => f.id == .Some(id) }
 }
 
 priv fn push_retired_unique(mut out: Vec<RetiredId>, item: RetiredId) {
-    for prev in out {
-        if prev.id == item.id { return }
-    }
+    if out.any({ prev => prev.id == item.id }) { return }
     out.push(item.clone())
 }
 
