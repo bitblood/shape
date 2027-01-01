@@ -40,6 +40,7 @@ pub struct PreservedList {
 /// Unknown-field-preserving wrapper around a decoded value `T`.
 /// Retains envelope identity, format/schema versions, required features,
 /// original field presence, and unknown field bytes at every nesting level.
+@sealed
 @derive(Eq, Show)
 pub struct Record<T> {
     pub value: T
@@ -69,22 +70,10 @@ pub fn PreservedStruct.has_any_unknowns(p: PreservedStruct) -> bool {
 }
 
 priv fn has_retained_fields(p: PreservedStruct, include_absent: bool) -> bool {
-    if !p.unknown_fields.is_empty() || (include_absent && p.absent_hashes.len() > 0) {
-        return true
-    }
-    let nested_vals = p.nested.values_view()
-    for child in nested_vals {
-        if has_retained_fields(child, include_absent) {
-            return true
-        }
-    }
-    let list_vals = p.lists.values_view()
-    for list in list_vals {
-        if has_retained_elements(list, include_absent) {
-            return true
-        }
-    }
-    false
+    !p.unknown_fields.is_empty()
+        || (include_absent && p.absent_hashes.len() > 0)
+        || p.nested.values_view().any { child => has_retained_fields(child, include_absent) }
+        || p.lists.values_view().any { list => has_retained_elements(list, include_absent) }
 }
 
 pub fn PreservedList.empty() -> PreservedList {
@@ -96,12 +85,7 @@ pub fn PreservedList.has_any_unknowns(l: PreservedList) -> bool {
 }
 
 priv fn has_retained_elements(l: PreservedList, include_absent: bool) -> bool {
-    for elem in l.elements {
-        if has_retained_fields(elem, include_absent) {
-            return true
-        }
-    }
-    false
+    l.elements.any { elem => has_retained_fields(elem, include_absent) }
 }
 
 /// Deterministic 64-bit FNV-1a hash of encoded known bytes, used to detect

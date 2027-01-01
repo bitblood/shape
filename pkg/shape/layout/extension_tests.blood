@@ -108,7 +108,7 @@ impl InvariantCheck for NonZeroSizeInvariant {
 
 test "d5 extension codec roundtrip and failure modes" {
     let rec = CustomRecord { kind: 7, payload_id: 987654321 }
-    let limits = ExtensionLimits.default()
+    let limits = ExtensionLimits {}
 
     // Round-trip on version 1
     let encoded = ext_encode<CustomRecord>(rec, 1, limits)?
@@ -173,7 +173,7 @@ test "d5 readonly inspector inspects compares and refuses rewrite" {
     let fixture = make_objshelf_fixture(make_blob_id(1), 4096)
 
     // Inspect fixture
-    let report = inspect_fixture(inspector, fixture, ExtensionLimits.default())?
+    let report = inspect_fixture(inspector, fixture, ExtensionLimits {})?
     assert(report.adapter == "objshelf.readonly_inspector")
     assert(report.byte_len == 48)
     assert(report.fields.len() == 3)
@@ -222,8 +222,8 @@ test "extension metadata advertises the version and byte order used on the wire"
     assert meta.has_feature("big_endian_v1")
     assert !meta.has_feature("little_endian_v1")
     let rec = CustomRecord { kind: 0x1234, payload_id: 0x0102030405060708 }
-    let bytes = ext_encode(rec, 2, ExtensionLimits.default())?
+    let bytes = ext_encode(rec, 2, ExtensionLimits {})?
     assert bytes == [0, 2, 0x12, 0x34, 1, 2, 3, 4, 5, 6, 7, 8]
-    let mismatch = try ext_decode<CustomRecord>(bytes, 1, ExtensionLimits.default())
+    let mismatch = try ext_decode<CustomRecord>(bytes, 1, ExtensionLimits {})
     assert mismatch is .Err(.UnsupportedFeature { feature: "acme.custom_record@v2", .. })
 }

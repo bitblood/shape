@@ -50,18 +50,8 @@ pub trait WireCodec {
 
 // --- Top-level public API ---
 
-/// Encode `value` into deterministic Shape Wire v1 tagged binary bytes under default limits.
-pub fn encode<T: WireCodec>(value: T) -> Vec<u8> fails { WireError } {
-    encode_options(value, WireOptions.default())?
-}
-
-/// Encode `value` into deterministic Shape Wire v1 tagged binary bytes under explicit limits.
-pub fn encode_with<T: WireCodec>(value: T, limits: WireLimits) -> Vec<u8> fails { WireError } {
-    encode_options(value, WireOptions { limits })?
-}
-
-/// Encode `value` into deterministic Shape Wire v1 tagged binary bytes with full `WireOptions`.
-pub fn encode_options<T: WireCodec>(value: T, options: WireOptions) -> Vec<u8> fails { WireError } {
+/// Encode `value` into deterministic Shape Wire v1 tagged binary bytes.
+pub fn encode<T: WireCodec>(value: T, options: WireOptions = WireOptions {}) -> Vec<u8> fails { WireError } {
     let w = WireWriter.new(options)?
     let hdr = WireHeader {
         format_version: WIRE_FORMAT_VERSION,
@@ -85,21 +75,9 @@ priv fn check_header_schema<T: WireCodec>(hdr: WireHeader, r: WireReader) fails 
     }
 }
 
-/// Decode one complete `T` from Shape Wire v1 tagged binary bytes under default limits.
+/// Decode one complete `T` from Shape Wire v1 tagged binary bytes.
 /// Accepts `Vec<u8>`, `std.bytes.Bytes`, fixed arrays `[u8; N]`, or `[u8]` slices directly via auto-borrow.
-pub fn decode<T: WireCodec>(bytes: [u8]) -> T fails { WireError } {
-    decode_options<T>(bytes, WireOptions.default())?
-}
-
-/// Decode one complete `T` from Shape Wire v1 tagged binary bytes under explicit limits.
-/// Accepts `Vec<u8>`, `std.bytes.Bytes`, fixed arrays `[u8; N]`, or `[u8]` slices directly via auto-borrow.
-pub fn decode_with<T: WireCodec>(bytes: [u8], limits: WireLimits) -> T fails { WireError } {
-    decode_options<T>(bytes, WireOptions { limits })?
-}
-
-/// Decode one complete `T` from Shape Wire v1 tagged binary bytes with full `WireOptions`.
-/// Accepts `Vec<u8>`, `std.bytes.Bytes`, fixed arrays `[u8; N]`, or `[u8]` slices directly via auto-borrow.
-pub fn decode_options<T: WireCodec>(bytes: [u8], options: WireOptions) -> T fails { WireError } {
+pub fn decode<T: WireCodec>(bytes: [u8], options: WireOptions = WireOptions {}) -> T fails { WireError } {
     let r = WireReader.new(bytes, options)?
     let hdr = r.read_header()?
     check_header_schema<T>(hdr, r)?
@@ -110,19 +88,7 @@ pub fn decode_options<T: WireCodec>(bytes: [u8], options: WireOptions) -> T fail
 
 /// Decode `T` wrapped in `Record<T>`, retaining header identity, presence, and unknown fields.
 /// Accepts `Vec<u8>`, `std.bytes.Bytes`, fixed arrays `[u8; N]`, or `[u8]` slices directly via auto-borrow.
-pub fn decode_record<T: WireCodec>(bytes: [u8]) -> Record<T> fails { WireError } {
-    decode_record_options<T>(bytes, WireOptions.default())?
-}
-
-/// Decode `Record<T>` under explicit `WireLimits`.
-/// Accepts `Vec<u8>`, `std.bytes.Bytes`, fixed arrays `[u8; N]`, or `[u8]` slices directly via auto-borrow.
-pub fn decode_record_with<T: WireCodec>(bytes: [u8], limits: WireLimits) -> Record<T> fails { WireError } {
-    decode_record_options<T>(bytes, WireOptions { limits })?
-}
-
-/// Decode `Record<T>` with full `WireOptions`.
-/// Accepts `Vec<u8>`, `std.bytes.Bytes`, fixed arrays `[u8; N]`, or `[u8]` slices directly via auto-borrow.
-pub fn decode_record_options<T: WireCodec>(bytes: [u8], options: WireOptions) -> Record<T> fails { WireError } {
+pub fn decode_record<T: WireCodec>(bytes: [u8], options: WireOptions = WireOptions {}) -> Record<T> fails { WireError } {
     let r = WireReader.new(bytes, options)?
     let hdr = r.read_header()?
     check_header_schema<T>(hdr, r)?
@@ -140,17 +106,7 @@ pub fn decode_record_options<T: WireCodec>(bytes: [u8], options: WireOptions) ->
 }
 
 /// Re-encode a `Record<T>`, preserving source versions, presence, and unknown fields.
-pub fn encode_record<T: WireCodec>(record: Record<T>) -> Vec<u8> fails { WireError } {
-    encode_record_options(record, WireOptions.default())?
-}
-
-/// Re-encode a `Record<T>` under explicit `WireLimits`.
-pub fn encode_record_with<T: WireCodec>(record: Record<T>, limits: WireLimits) -> Vec<u8> fails { WireError } {
-    encode_record_options(record, WireOptions { limits })?
-}
-
-/// Re-encode a `Record<T>` with full `WireOptions`.
-pub fn encode_record_options<T: WireCodec>(record: Record<T>, options: WireOptions) -> Vec<u8> fails { WireError } {
+pub fn encode_record<T: WireCodec>(record: Record<T>, options: WireOptions = WireOptions {}) -> Vec<u8> fails { WireError } {
     let w = WireWriter.new(options)?
     let hdr = WireHeader {
         format_version: record.format_version,

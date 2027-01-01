@@ -185,6 +185,7 @@ pub enum LayoutError {
 }
 
 /// Validated physical binary layout descriptor.
+@sealed
 @derive(Eq, Show)
 pub struct LayoutSpec {
     pub name: str
@@ -309,15 +310,8 @@ priv fn validate_field_basics(f: LayoutField, total_size: u64) -> ByteSpan fails
 }
 
 priv fn sort_spans(mut spans: Vec<IndexedSpan>) {
-    let n = spans.len()
-    for i in 1..n {
-        let key = spans[i]
-        let j = i
-        while j > 0 && (spans[j - 1].start > key.start || (spans[j - 1].start == key.start && spans[j - 1].end > key.end)) {
-            spans[j] = spans[j - 1]
-            j -= 1
-        }
-        spans[j] = key
+    spans.sort_by { a, b =>
+        if a.start != b.start { a.start.cmp(b.start) } else { a.end.cmp(b.end) }
     }
 }
 
@@ -411,13 +405,11 @@ priv fn check_magic_bytes(bytes: [u8], field: str, offset: u64, expected: Vec<u8
     }
     for i in 0..len {
         if bytes[offset + i] != expected[i] {
-            let actual: Vec<u8> = []
-            for j in 0..len { actual.push(bytes[offset + j]) }
             fail .MagicMismatch {
                 field: field.clone(),
                 offset,
                 expected: expected.clone(),
-                actual,
+                actual: bytes[offset..end].to_vec(),
             }
         }
     }

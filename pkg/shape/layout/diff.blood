@@ -45,10 +45,7 @@ pub fn LayoutDiff.is_identical(d: LayoutDiff) -> bool {
 
 /// Return `true` when at least one breaking physical layout change is present.
 pub fn LayoutDiff.has_breaking(d: LayoutDiff) -> bool {
-    for c in d.changes {
-        if c.breaking { return true }
-    }
-    false
+    d.changes.any { c => c.breaking }
 }
 
 /// Return the deduplicated list of affected field names in order of appearance.
@@ -147,16 +144,9 @@ priv fn diff_matched_field(bf: LayoutField, cf: LayoutField, mut changes: Vec<La
     }
 }
 
-priv fn find_checksum(xs: Vec<ChecksumRange>, name: str) -> Option<ChecksumRange> {
-    for c in xs {
-        if c.name == name { return .Some(c.clone()) }
-    }
-    .None
-}
-
 priv fn diff_checksums(baseline: Vec<ChecksumRange>, candidate: Vec<ChecksumRange>, mut changes: Vec<LayoutChange>) {
     for bc in baseline {
-        match find_checksum(candidate, bc.name) {
+        match candidate.find({ c => c.name == bc.name }) {
             .None => changes.push(LayoutChange {
                 field: bc.name.clone(),
                 breaking: true,
@@ -180,7 +170,7 @@ priv fn diff_checksums(baseline: Vec<ChecksumRange>, candidate: Vec<ChecksumRang
         }
     }
     for cc in candidate {
-        if find_checksum(baseline, cc.name).is_none() {
+        if baseline.find({ c => c.name == cc.name }).is_none() {
             changes.push(LayoutChange {
                 field: cc.name.clone(),
                 breaking: true,

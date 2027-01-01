@@ -22,7 +22,8 @@ pub struct CompactDescriptor {
 }
 
 pub fn CompactDescriptor.verify(actual: CompactDescriptor, expected: CompactDescriptor) fails { WireError } {
-    verify_compact(actual, expected, WireLimits.default().max_path_bytes)?
+    let limits = WireLimits {}
+    verify_compact(actual, expected, limits.max_path_bytes)?
 }
 
 priv fn verify_compact(actual: CompactDescriptor, expected: CompactDescriptor, path_limit: u64) fails { WireError } {
@@ -86,36 +87,25 @@ pub fn compact_descriptor<T: WireCodec>() -> CompactDescriptor {
     WireCodec.wire_compact_descriptor<T>()
 }
 
-/// Encode `value` in compact positional binary form under default limits.
-pub fn encode_compact<T: WireCodec>(value: T) -> Vec<u8> fails { WireError } {
-    encode_compact_with(value, WireLimits.default())?
-}
-
-/// Encode `value` in compact positional binary form under explicit limits.
-pub fn encode_compact_with<T: WireCodec>(value: T, limits: WireLimits) -> Vec<u8> fails { WireError } {
+/// Encode `value` in compact positional binary form.
+pub fn encode_compact<T: WireCodec>(value: T, limits: WireLimits = WireLimits {}) -> Vec<u8> fails { WireError } {
     let opts = WireOptions { limits }
     let w = WireWriter.new(opts)?
     WireCodec.wire_encode_compact(value, mut w)?
     w.into_bytes()
 }
 
-/// Decode `T` from compact positional bytes after verifying `T`'s descriptor matches `expected`.
+/// Decode `T` from compact positional bytes after verifying `T`'s descriptor matches `writer`.
 /// Accepts `Vec<u8>`, `std.bytes.Bytes`, fixed arrays `[u8; N]`, or `[u8]` slices directly via auto-borrow.
 /// Rejects swapped or altered layouts with `WireError.IncompatibleSchema` before reading bytes
 /// or constructing a value.
-pub fn decode_compact<T: WireCodec>(bytes: [u8], expected: CompactDescriptor) -> T fails { WireError } {
-    decode_compact_with<T>(bytes, expected, WireLimits.default())?
-}
-
-/// Decode `T` from compact positional bytes with descriptor verification and explicit limits.
-/// Accepts `Vec<u8>`, `std.bytes.Bytes`, fixed arrays `[u8; N]`, or `[u8]` slices directly via auto-borrow.
-pub fn decode_compact_with<T: WireCodec>(
+pub fn decode_compact<T: WireCodec>(
     bytes: [u8],
-    expected: CompactDescriptor,
-    limits: WireLimits,
+    writer: CompactDescriptor,
+    limits: WireLimits = WireLimits {},
 ) -> T fails { WireError } {
     let actual = WireCodec.wire_compact_descriptor<T>()
-    verify_compact(actual, expected, limits.max_path_bytes)?
+    verify_compact(actual, writer, limits.max_path_bytes)?
     let opts = WireOptions { limits }
     let r = WireReader.new(bytes, opts)?
     let value = WireCodec.wire_decode_compact<T>(mut r)?
@@ -128,7 +118,7 @@ pub fn decode_compact_with<T: WireCodec>(
 /// Provided as the explicit C1 negative control demonstrating that unverified positional decoding
 /// silently swaps same-typed fields.
 pub fn decode_compact_unchecked<T: WireCodec>(bytes: [u8]) -> T fails { WireError } {
-    let r = WireReader.new(bytes, WireOptions.default())?
+    let r = WireReader.new(bytes, WireOptions {})?
     let value = WireCodec.wire_decode_compact<T>(mut r)?
     r.expect_end()?
     value

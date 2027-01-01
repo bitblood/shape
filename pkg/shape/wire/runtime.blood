@@ -61,14 +61,7 @@ pub fn shape.internal.wire_resolve_tags(
     path: str,
 ) -> Vec<WireTag> fails { WireError } {
     let eff_options = if type_numeric_only && !options.numeric_only {
-        WireOptions {
-            limits: options.limits,
-            numeric_only: true,
-            field_ids: options.field_ids.clone(),
-            required_features: options.required_features,
-            supported_features: options.supported_features,
-            deny_unknown_fields: options.deny_unknown_fields,
-        }
+        WireOptions { numeric_only: true, ..options.clone() }
     } else {
         options
     }
@@ -88,14 +81,8 @@ pub fn shape.internal.wire_field_spec<T: shape.field>(
     default_wire_name: str,
 ) -> shape.internal.WireFieldSpec {
     let meta = shape.field.field_meta<T>(slot)
-    let wire_name = match meta.name {
-        .Some(n) => n,
-        .None => default_wire_name.clone(),
-    }
-    let alias_name = match meta.alias {
-        .Some(a) => a,
-        .None => "",
-    }
+    let wire_name = meta.name ?? default_wire_name.clone()
+    let alias_name = meta.alias ?? ""
     shape.internal.WireFieldSpec {
         wire_name,
         alias_name,
@@ -383,11 +370,8 @@ pub fn shape.internal.wire_require_field<V>(
 }
 
 /// Unwrap an optional decoded field or return `.None` for `Option<T>` fields.
-pub fn shape.internal.wire_unwrap_opt<V>(move val: Option<Option<V>>) -> Option<V> {
-    match move val {
-        .Some(inner) => inner,
-        .None => .None,
-    }
+pub fn shape.internal.wire_unwrap_option<V>(move val: Option<Option<V>>) -> Option<V> {
+    val ?? .None
 }
 
 /// Build a `CompactFieldDesc` from a `WireFieldSpec` and field wire type code.
@@ -440,10 +424,7 @@ pub fn shape.internal.wire_variant_name<T: shape.variant>(index: u64, default_na
 
 /// Return `true` iff `matched` is `.Some(slot)`.
 pub fn shape.internal.wire_is_slot(matched: Option<u64>, slot: u64) -> bool {
-    match matched {
-        .Some(s) => s == slot,
-        .None => false,
-    }
+    matched == .Some(slot)
 }
 
 /// Use the same key for aliases and their canonical tag for duplicate detection

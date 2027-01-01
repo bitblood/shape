@@ -385,22 +385,18 @@ pub fn WireReader.read_u16_le(mut r: WireReader) -> u16 fails { WireError } {
     if r.remaining() < 2 {
         fail WireError.malformed(r.path(), .Some(r.pos), "unexpected end of input reading u16")
     }
-    let lo = r.data[r.pos].to_u16()
-    let hi = r.data[r.pos + 1].to_u16()
+    let v = std.bytes.load_u16_le(r.data, r.pos)
     r.pos += 2
-    lo | (hi << 8)
+    v
 }
 
 pub fn WireReader.read_u32_le(mut r: WireReader) -> u32 fails { WireError } {
     if r.remaining() < 4 {
         fail WireError.malformed(r.path(), .Some(r.pos), "unexpected end of input reading u32")
     }
-    let b0 = r.data[r.pos].to_u32()
-    let b1 = r.data[r.pos + 1].to_u32()
-    let b2 = r.data[r.pos + 2].to_u32()
-    let b3 = r.data[r.pos + 3].to_u32()
+    let v = std.bytes.load_u32_le(r.data, r.pos)
     r.pos += 4
-    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    v
 }
 
 pub fn WireReader.read_u64_le(mut r: WireReader) -> u64 fails { WireError } {

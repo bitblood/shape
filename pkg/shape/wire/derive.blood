@@ -6,8 +6,8 @@ namespace shape
 pub struct CodecOptions {
     pub name: str = ""
     pub version: i64 = 0
-    pub field_case: FieldCase = .None
-    pub case: FieldCase = .None
+    pub field_case: FieldCase = .Keep
+    pub case: FieldCase = .Keep
     pub deny_unknown_fields: bool = false
     pub numeric_only: bool = false
     /// Field name providing a stable element key for list unknown-field preservation in `Record<T>`.
@@ -15,6 +15,7 @@ pub struct CodecOptions {
 }
 
 /// Binary wire codec derive bundle. Generates `shape.WireCodec`, `shape.field`, and `shape.variant`.
+@sealed
 @deriver(
     expand_derives: [shape.CodecCore, shape.field, shape.variant],
     attrs: shape.CodecOptions
@@ -66,7 +67,7 @@ pub trait Codec {}
         // 30..44: vec/unwrap/compact/key/misc helpers
         shape.internal.wire_get_vec_field_preserving,
         shape.internal.wire_require_field,
-        shape.internal.wire_unwrap_opt,
+        shape.internal.wire_unwrap_option,
         shape.internal.wire_set_if_sent,
         shape.internal.wire_compact_field,
         shape.internal.wire_new_preserved,
@@ -119,7 +120,7 @@ priv struct CodecUses {
     pub get_field_pres: std.meta.Def
     pub get_vec_pres: std.meta.Def
     pub require_field: std.meta.Def
-    pub unwrap_opt: std.meta.Def
+    pub unwrap_option: std.meta.Def
     pub set_if_sent: std.meta.Def
     pub compact_field: std.meta.Def
     pub new_preserved: std.meta.Def
@@ -171,7 +172,7 @@ priv fn codec_uses_from(uses: Vec<std.meta.Def>) -> CodecUses {
         get_field_pres: uses[29],
         get_vec_pres: uses[30],
         require_field: uses[31],
-        unwrap_opt: uses[32],
+        unwrap_option: uses[32],
         set_if_sent: uses[33],
         compact_field: uses[34],
         new_preserved: uses[35],
@@ -255,7 +256,7 @@ priv fn codec_is_str_ty(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
 }
 
 priv fn codec_apply_case(name: str, case_name: str) -> str fails { std.meta.Refused } {
-    if case_name.is_empty() || case_name == "None" {
+    if case_name.is_empty() || case_name == "Keep" {
         return name.clone()
     }
     apply_field_case(name, case_name)?
@@ -470,7 +471,7 @@ priv fn mk_field_unwrap_expr(
     let val_loc = std.meta.local(mut b, std.meta.numbered("_wc_v_", index))
     let mv_val = std.meta.CallArg { convention: .Move, value: val_loc }
     if f.is_option {
-        mk_call_typed(mut b, u.unwrap_opt, [f.inner_ty], [mv_val])
+        mk_call_typed(mut b, u.unwrap_option, [f.inner_ty], [mv_val])
     } else {
         mk_prop(mut b, mk_call_typed(mut b, u.require_field, [f.ty], [
             mv_val,

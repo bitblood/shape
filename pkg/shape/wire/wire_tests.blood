@@ -86,26 +86,26 @@ test "C1: named model without IDs, format-provided mapping, conflicts, and missi
     mapping.insert("authorName", 10)
     mapping.insert("bodyText", 20)
     let opts = shape.WireOptions { numeric_only: true, field_ids: mapping }
-    let mapped_bytes = shape.encode_options(note, opts)?
-    let decoded_mapped = shape.decode_options<NamedNote>(mapped_bytes, opts)?
+    let mapped_bytes = shape.encode(note, opts)?
+    let decoded_mapped = shape.decode<NamedNote>(mapped_bytes, opts)?
     assert decoded_mapped == note
 
     // Missing required numeric tag when numeric_only is set without mapping
-    let missing_res = try shape.encode_options(note, shape.WireOptions { numeric_only: true })
+    let missing_res = try shape.encode(note, shape.WireOptions { numeric_only: true })
     assert missing_res is .Err(.MissingTag { .. })
 
     // Duplicate mapping IDs rejected
     let dup_map: Map<str, u32> = Map.new()
     dup_map.insert("authorName", 10)
     dup_map.insert("bodyText", 10)
-    let dup_res = try shape.encode_options(note, shape.WireOptions { numeric_only: true, field_ids: dup_map })
+    let dup_res = try shape.encode(note, shape.WireOptions { numeric_only: true, field_ids: dup_map })
     assert dup_res is .Err(.DuplicateTag { .. })
 
     // Conflicting explicit tag vs format-provided mapping rejected
     let scan = Scan { partition: 7, limit: 1000 }
     let conflict_map: Map<str, u32> = Map.new()
     conflict_map.insert("partition", 99)
-    let conflict_res = try shape.encode_options(scan, shape.WireOptions { field_ids: conflict_map })
+    let conflict_res = try shape.encode(scan, shape.WireOptions { field_ids: conflict_map })
     assert conflict_res is .Err(.IncompatibleSchema { .. })
 
     // Dual @derive(shape.Schema, shape.Codec) and standalone @derive(shape.Codec) work without @shape.Codec(...)
@@ -305,10 +305,10 @@ test "C3: bidirectional V1/V2 evolution, absent vs explicit defaults, features, 
 
     // Unknown required feature rejected unless supported
     let feat_opts = shape.WireOptions { required_features: 0b100 }
-    let feat_bytes = shape.encode_options(AccountV1 { name: "Ada" }, feat_opts)?
+    let feat_bytes = shape.encode(AccountV1 { name: "Ada" }, feat_opts)?
     let rej = try shape.decode<AccountV1>(feat_bytes)
     assert rej is .Err(.UnknownRequiredFeature { .. })
-    let ok = shape.decode_options<AccountV1>(feat_bytes, shape.WireOptions { supported_features: 0b100 })?
+    let ok = shape.decode<AccountV1>(feat_bytes, shape.WireOptions { supported_features: 0b100 })?
     assert ok.name == "Ada"
 
     // Verify Vec<u8> is encoded as raw binary WT_BYTES (0x07), not WT_LIST (0x08)
@@ -343,25 +343,25 @@ test "C4: cumulative resource limits enforced at/above bounds" {
 
     // max_output_bytes: exact fits, 1 less fails
     let exact_out = shape.WireLimits { max_output_bytes: bytes.len() }
-    assert shape.encode_with(scan, exact_out)? == bytes
+    assert shape.encode(scan, shape.WireOptions { limits: exact_out })? == bytes
     let tight_out = shape.WireLimits { max_output_bytes: bytes.len() - 1 }
-    assert (try shape.encode_with(scan, tight_out)) is .Err(.LimitExceeded { .. })
+    assert (try shape.encode(scan, shape.WireOptions { limits: tight_out })) is .Err(.LimitExceeded { .. })
 
     // max_input_bytes: exact fits, 1 less fails
     let exact_in = shape.WireLimits { max_input_bytes: bytes.len() }
-    assert shape.decode_with<Scan>(bytes, exact_in)? == scan
+    assert shape.decode<Scan>(bytes, shape.WireOptions { limits: exact_in })? == scan
     let tight_in = shape.WireLimits { max_input_bytes: bytes.len() - 1 }
-    assert (try shape.decode_with<Scan>(bytes, tight_in)) is .Err(.LimitExceeded { .. })
+    assert (try shape.decode<Scan>(bytes, shape.WireOptions { limits: tight_in })) is .Err(.LimitExceeded { .. })
 
     // max_items: struct (1 field) + 3 list items = 4 items
     let lb = ListBox { items: [1, 2, 3] }
     let lb_bytes = shape.encode(lb)?
-    assert (try shape.decode_with<ListBox>(lb_bytes, shape.WireLimits { max_items: 3 })) is .Err(.LimitExceeded { .. })
-    assert shape.decode_with<ListBox>(lb_bytes, shape.WireLimits { max_items: 4 })? == lb
+    assert (try shape.decode<ListBox>(lb_bytes, shape.WireOptions { limits: shape.WireLimits { max_items: 3 } })) is .Err(.LimitExceeded { .. })
+    assert shape.decode<ListBox>(lb_bytes, shape.WireOptions { limits: shape.WireLimits { max_items: 4 } })? == lb
 
     // max_depth: struct (depth 1) + list (depth 2)
-    assert (try shape.decode_with<ListBox>(lb_bytes, shape.WireLimits { max_depth: 1 })) is .Err(.LimitExceeded { .. })
-    assert shape.decode_with<ListBox>(lb_bytes, shape.WireLimits { max_depth: 2 })? == lb
+    assert (try shape.decode<ListBox>(lb_bytes, shape.WireOptions { limits: shape.WireLimits { max_depth: 1 } })) is .Err(.LimitExceeded { .. })
+    assert shape.decode<ListBox>(lb_bytes, shape.WireOptions { limits: shape.WireLimits { max_depth: 2 } })? == lb
 }
 
 test "C4: rejects trailing bytes, truncation, bad version, duplicate tags, invalid UTF-8, bad discriminant" {
@@ -476,7 +476,7 @@ test "wire nested strictness does not leak to a permissive sibling" {
     let source = PairWriter { first: AccountV1 { name: "Ada" }, second: AccountV2 { name: "Grace" } }
     let bytes = shape.encode(source)?
     let strict = shape.WireOptions { deny_unknown_fields: true }
-    assert (try shape.decode_options<PairReader>(bytes, strict)) is .Err(.IncompatibleSchema { .. })
+    assert (try shape.decode<PairReader>(bytes, strict)) is .Err(.IncompatibleSchema { .. })
     assert shape.decode<PairReader>(bytes)?.second.name == "Grace"
     assert shape.encode_record(shape.decode_record<PairReader>(bytes)?)? == bytes
 }
@@ -505,7 +505,7 @@ test "wire diagnostics honor short path bounds and omit input names" {
     let limits = shape.WireLimits { max_path_bytes: 3 }
     let note = NamedNote { author_name: "Ada", body_text: "content" }
     let opts = shape.WireOptions { numeric_only: true, limits }
-    let err = try shape.encode_options(note, opts)
+    let err = try shape.encode(note, opts)
     assert err is .Err(.MissingTag { path: "aut", .. })
     let bytes = shape.encode(note)?
     let wrong = try shape.decode<Scan>(bytes)

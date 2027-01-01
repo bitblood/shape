@@ -47,18 +47,13 @@ pub fn ReservedCodes.new(namespace_name: str) -> ReservedCodes {
 
 /// Mark `code` as reserved/retired in this namespace with an explanation.
 pub fn ReservedCodes.reserve(mut r: ReservedCodes, code: u64, reason: str) {
-    for e in r.entries {
-        if e.code == code { return }
-    }
+    if r.is_reserved(code) { return }
     r.entries.push(ReservedCodeEntry { code, reason: reason.clone() })
 }
 
 /// Return `true` if `code` is reserved in this namespace.
 pub fn ReservedCodes.is_reserved(r: ReservedCodes, code: u64) -> bool {
-    for e in r.entries {
-        if e.code == code { return true }
-    }
-    false
+    r.entries.any { e => e.code == code }
 }
 
 /// Fail with `LayoutError.ReservedCode` if `code` is reserved in this namespace.
