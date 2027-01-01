@@ -5,7 +5,7 @@ description: Check data in Blood with the shape package. Use when code imports s
 
 # Use shape
 
-Targets Blood `0.0.28` and Shape (`@shape.str`, `@shape.num`, `@shape.dec`, `@shape.list`, binary wire codecs, physical layouts, compatibility checks, staged migrations, and all six adapters). Migrating from `v0.4.0`? Rename `@shape.number` → `@shape.num` and `@shape.decimal` → `@shape.dec`.
+Targets Blood `0.0.29` and Shape (`@shape.str`, `@shape.num`, `@shape.dec`, `@shape.list`, binary wire codecs, physical layouts, compatibility checks, staged migrations, and all six adapters). Migrating from `v0.4.0`? Rename `@shape.number` → `@shape.num` and `@shape.decimal` → `@shape.dec`.
 
 Put rules on the struct. Use `shape.parse` to decode, normalize and validate incoming JSON.
 
@@ -40,7 +40,7 @@ Read the matching guide before guessing an API or capability grant:
 
 ## Look it up, do not guess
 
-- With tag `v0.4.1`, read `https://raw.githubusercontent.com/bitblood/shape/v0.4.1/README.md`. All six adapters (including `shape.mcp`) target Blood `0.0.28`.
+- With tag `v0.4.1`, read `https://raw.githubusercontent.com/bitblood/shape/v0.4.1/README.md`. All six adapters (including `shape.mcp`) target Blood `0.0.29`.
 - In the checkout, start with [README](../../README.md) ([GitHub](https://github.com/bitblood/shape/blob/main/README.md)). Run `mise run test-docs` to compile and run the README and guide examples against the local source.
 - **Exact names:** `blood map --sig 'shape.*'` and `blood show --docs shape.parse`.
 - **Permissions.** `shape` (`pkg/shape`) and `shape.jsonrpc` (`pkg/shape/jsonrpc`) need none (`caps: []`). Install `shape.cli` (`pkg/shape/cli`) with `--caps Env,Stdio`, `shape.config` (`pkg/shape/config`, plus `config`) with `--caps Env,Fs`, `shape.mcp` (`pkg/shape/mcp`) with `--caps Stdio`, and `shape.http` (`pkg/shape/http`) / `shape.grpc` (`pkg/shape/grpc`) with `--caps Clock,Fs,Net,Process,Random,Scheduler` and the grants shown in [Protocol & app adapters](../../docs/adapters.md). Keep all Shape packages on the same revision.
@@ -56,7 +56,7 @@ Read the matching guide before guessing an API or capability grant:
 | `@derive(shape.Layout)` | Fixed-offset physical binary layouts and `shape.layout_spec<T>()` | [Physical layouts](../../docs/physical-layouts.md) |
 | `@derive(shape.Versioned)` | Single-struct multi-version models (`{T}.V1`..`{T}.V3`) | [Compatibility and versioning](../../docs/compatibility-and-versioning.md#single-struct-versioned-models-deriveshapeversioned) |
 
-Combine narrow derives freely (`@derive(shape.Validator, shape.Descriptor)`) or pair them with `@derive(shape.Codec)`.
+Combine narrow derives freely (`@derive(shape.Validator, shape.Descriptor)`) or pair them with `@derive(shape.Codec)`. Derive marker traits and validated invariant structs (such as `shape.Record<T>` and `shape.LayoutSpec`) are `@sealed` — use `@derive(...)` and Shape's constructors/builders rather than hand-implementing or constructing them directly. Construct limits and options structs directly with field defaults (`shape.Limits {}`, `shape.WireLimits {}`, `shape.WireOptions {}`, `shape.ExtensionLimits {}`, `shape.migrate.Limits {}`, `shape.migrate.Options {}`) instead of `.default()`.
 
 ## String rules, format types, and historical defaults
 
@@ -97,7 +97,7 @@ test "normalize before checking" {
 ```
 
 - For each field, Shape normalizes children, trims text, changes ASCII case, normalizes Unicode NFC and runs the field transform. The model transform runs after the fields and before validation.
-- `shape.parse`, `shape.parse_with`, `shape.config.load` / `decode`, `shape.grpc.clean` / `handle_unary` / `dispatch_unary`, and generated HTTP, MCP, CLI and JSON-RPC handlers normalize automatically. In memory, `value.validate()` and `shape.is_valid(value)` only check. Use `shape.normalize(mut value)` to mutate in place.
+- `shape.parse`, `shape.config.load` / `decode`, `shape.grpc.clean` / `handle_unary` / `dispatch_unary`, and generated HTTP, MCP, CLI and JSON-RPC handlers normalize automatically. In memory, `value.validate()` and `shape.is_valid(value)` only check. Use `shape.normalize(mut value)` to mutate in place.
 - `Description.validate_json` checks the supplied JSON without transforms. JSON Schema omits transforms, custom checks and text predicates such as `contains`.
 - `alphanumeric` accepts ASCII letters and digits. Case rules reject the opposite ASCII case. Use `not_blank` to reject empty or whitespace-only text.
 
@@ -105,8 +105,8 @@ test "normalize before checking" {
 
 Full reference: [Wire codec](../../docs/wire-codec.md) ([GitHub](https://github.com/bitblood/shape/blob/main/docs/wire-codec.md)).
 
-- **Tagged binary wire (`@derive(shape.Codec)`):** annotate types with `@shape.Codec(name:, version:, field_case:, numeric_only:, key:)` and optional `@shape.field(id: 1)`. Encode/decode with `shape.encode(val)?` / `shape.decode<T>(bytes)?`, or `encode_with` / `decode_with` (`shape.WireLimits`: 8 MiB input/output, depth 64, 65,536 items, 1 MiB unknown bytes, 512 B path) and `encode_options` / `decode_options` (`shape.WireOptions`).
-- **Unknown fields (`shape.Record<T>`):** use `shape.decode_record<T>(bytes)?` and `shape.encode_record(rec)?` (or `*_with` / `*_options`) to edit messages written by newer versions without dropping unknown fields. For editable `Vec<Item>` fields use `@shape.Codec(key: "id")` on `Item` and keep the key unique and stable. Ambiguous changes and unknown data in unsupported positions (such as map values or enum payloads) produce `WireError.RewriteRefused` — keep the original bytes, because plain decode and re-encode loses data.
+- **Tagged binary wire (`@derive(shape.Codec)`):** annotate types with `@shape.Codec(name:, version:, field_case:, numeric_only:, key:)` and optional `@shape.field(id: 1)`. Encode/decode with `shape.encode(val)?` / `shape.decode<T>(bytes)?`, passing an optional `shape.WireOptions {}` (whose `limits` defaults to `shape.WireLimits {}`: 8 MiB input/output, depth 64, 65,536 items, 1 MiB unknown bytes, 512 B path).
+- **Unknown fields (`shape.Record<T>`):** use `shape.decode_record<T>(bytes)?` and `shape.encode_record(rec)?` (each accepting an optional `shape.WireOptions {}`) to edit messages written by newer versions without dropping unknown fields. For editable `Vec<Item>` fields use `@shape.Codec(key: "id")` on `Item` and keep the key unique and stable. Ambiguous changes and unknown data in unsupported positions (such as map values or enum payloads) produce `WireError.RewriteRefused` — keep the original bytes, because plain decode and re-encode loses data.
 - **Verified compact mode:** pair `shape.encode_compact(val)?` with the writer's `shape.compact_descriptor<T>()`. Pass that descriptor to `shape.decode_compact<Reader>(bytes, writer)?` to check field order, names, IDs, wire types and nested layouts. Generating both descriptors from `Reader` hides schema drift.
 
 ## Physical binary layouts
@@ -130,7 +130,7 @@ Full reference: [Compatibility and versioning](../../docs/compatibility-and-vers
 
 Full reference: [Explicit staged migrations](../../docs/migrations.md) ([GitHub](https://github.com/bitblood/shape/blob/main/docs/migrations.md)).
 
-- **Plans & routes (`shape.migrate.Plan`):** declare edges with `step`, `lossy_step`, and `downgrade`. `resolve(from, to)` requires a unique route; `resolve_with(from, to, preference)` chooses via `.Shortest`, `.PreferDirect`, or `.PreferStepwise`; `resolve_checked(from, to, preference, policy, limits)` enforces `limits.max_steps` and `.Strict` vs `.AllowDocumentedLoss`. Preview and staging default to `.Strict`.
+- **Plans & routes (`shape.migrate.Plan`):** declare edges with `step`, `lossy_step`, and `downgrade`. `resolve(from, to)` requires a unique route; `resolve_with(from, to, preference)` chooses via `.Shortest`, `.PreferDirect`, or `.PreferStepwise`; `resolve_checked(from, to, preference, policy, limits)` enforces `limits.max_steps` (e.g. `shape.migrate.Limits {}`) and `.Strict` vs `.AllowDocumentedLoss`. Preview and staging default to `.Strict` (`shape.migrate.Options {}`).
 - **Conversion, preview & checkpointed staging:** `convert_one`, `preview`, and `stage` run the same sequence: decode -> historical defaults -> convert (`Converted.exact` / `Converted.lossy`) -> normalize once -> validate. Bind a batch job with `shape.migrate.Binding.from_route(route, source_rev, output_id)`. Commit each batch with its `Checkpoint`; resume by passing `.Some(checkpoint)` with the full original ordered input.
 - **Verification & atomic `Host` publication:** implement `shape.migrate.Host` (`current_revision`, `inspect_published`, `stage_write`, `reopen_verify`, `publish_if_current`, `discard_staged`). Pack frames with `pack_staged_frames`, stage with `stage_output`, reopen with `verify_staged_output` or `verify_staged_manifest` (using a decoder that skips normalization), then publish atomically with `publish_staged`. Start fresh on `SourceChanged`, retry `publish_staged` with the same `PublishUncertain` handle after `PublishFailed`, and call `abort_staged` on cancel.
 

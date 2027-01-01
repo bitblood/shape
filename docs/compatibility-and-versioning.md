@@ -102,7 +102,7 @@ Read `passed` for the selected policy and `backward`, `forward`, `rewrite_safe`,
 
 ## Finding codes (`shape.compat.FindingCode`)
 
-Each `shape.compat.Finding` carries `code`, `operation` (`Read`, `Write`, `Validate`, `Rewrite`, `Describe`), `direction` (`Backward`, `Forward`, `Both`, `None`), `source_version`, `target_version`, `path`, optional `field_id`, `status` (`Pass`, `Fail`, `Conditional`, `Unknown`), and a bounded `message` (never raw user payloads):
+Each `shape.compat.Finding` carries `code`, `operation` (`Read`, `Write`, `Validate`, `Rewrite`, `Describe`), `direction` (`Backward`, `Forward`, `Both`, `Neither`), `source_version`, `target_version`, `path`, optional `field_id`, `status` (`Pass`, `Fail`, `Conditional`, `Unknown`), and a bounded `message` (never raw user payloads):
 
 | Category | `FindingCode` variants |
 |---|---|

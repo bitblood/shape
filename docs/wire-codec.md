@@ -87,13 +87,13 @@ For an editable `Vec<Item>` field, put `@shape.Codec(key: "id")` on `Item` and k
 
 ## Limits and wire options
 
-Pass explicit `shape.WireLimits` to `shape.encode_with` / `shape.decode_with` (or `shape.decode_record_with` / `shape.encode_record_with`), or pass `shape.WireOptions` to `shape.encode_options` / `shape.decode_options` (and `decode_record_options` / `encode_record_options`).
+Pass an optional `shape.WireOptions` (including custom `shape.WireLimits`) to `shape.encode` / `shape.decode` (or `shape.decode_record` / `shape.encode_record`).
 
 ```blood
 test "guide: refuse an oversized input before decoding" {
     let bytes = shape.encode(Scan { partition: 7, limit: 1000 })?
     let limits = shape.WireLimits { max_input_bytes: bytes.len() - 1 }
-    assert (try shape.decode_with<Scan>(bytes, limits)) is .Err(.LimitExceeded { .. })
+    assert (try shape.decode<Scan>(bytes, shape.WireOptions { limits })) is .Err(.LimitExceeded { .. })
 }
 ```
 
@@ -112,7 +112,7 @@ test "guide: refuse an oversized input before decoding" {
 
 | Field | Default | Meaning |
 |---|---|---|
-| `limits` | `WireLimits.default()` | Limits on encoded bytes, collection items, depth and retained data. Temporary allocations can require additional memory. |
+| `limits` | `WireLimits {}` | Limits on encoded bytes, collection items, depth and retained data. Temporary allocations can require additional memory. |
 | `numeric_only` | `false` | Require numeric tags on every struct field; refuse untagged fields with `MissingTag` |
 | `field_ids` | `Map.new()` | External mapping from canonical wire field name to numeric field ID |
 | `required_features` | `0` | Required feature bitmask emitted in the message header |

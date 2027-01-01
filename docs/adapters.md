@@ -15,7 +15,7 @@ Each adapter is a separate package. Start with one transport. A typed request is
 
 **Run the examples from source.** [Create the example workspace](../README.md#run-the-guides-from-a-checkout) and stay in `pkg/example`. Use a fresh example for each adapter because several declare a service named `Users`. Unless a section says otherwise, put its Blood examples in `guide_tests.blood` in order. Run `blood test -k "guide:"` to check them locally. These tests need no live services. Let Blood choose the test engine. The in-memory HTTP test needs native execution.
 
-**Using a release?** The expandable install instructions are for standalone apps with the published `v0.4.0` packages on Blood `0.0.28`. Match all Shape packages to one revision.
+**Using a release?** The expandable install instructions are for standalone apps with the published packages on Blood `0.0.29`. Match all Shape packages to one revision.
 
 ## Contents
 
@@ -203,7 +203,7 @@ blood pkg add ../shape/mcp --caps Stdio
 ```
 
 <details>
-<summary>Install the released MCP adapter (Blood 0.0.28)</summary>
+<summary>Install the released MCP adapter (Blood 0.0.29)</summary>
 
 Put this in `package.blood` and run `blood pkg lock`:
 
@@ -604,7 +604,7 @@ test "guide: show which setting failed" {
 
 Missing keys or parse failures return `shape.config.Error.Config`. Rule failures return `shape.config.Error.Validation`, where each entry's `origin` is `.None` if the value came from a struct default.
 
-Already have a snapshot? Call `shape.config.decode<Settings>(snapshot)`. Pass `shape.Limits` to `load_with` or `decode_with` for custom limits. Use `shape.config.Text<shape.Url>` for formatted strings, `shape.config.Json<T>` for JSON values, and `shape.config.Secret` for secrets that display and serialize as `<REDACTED>`.
+Already have a snapshot? Call `shape.config.decode<Settings>(snapshot)`. Pass an optional `shape.Limits` as the second argument to `load` or `decode` for custom limits. Use `shape.config.Text<shape.Url>` for formatted strings, `shape.config.Json<T>` for JSON values, and `shape.config.Secret` for secrets that display and serialize as `<REDACTED>`.
 
 ---
 

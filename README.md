@@ -6,7 +6,7 @@ Shape checks Blood values against rules on your structs and enums. A single mode
 
 ## Quick start
 
-With Blood `0.0.28` and Clang 16 or newer, run these commands from a new folder. In an existing app, run just the last command next to `package.blood`. The core package has no external dependencies and needs no permissions (`caps: []`).
+With Blood `0.0.29` and Clang 16 or newer, run these commands from a new folder. In an existing app, run just the last command next to `package.blood`. The core package has no external dependencies and needs no permissions (`caps: []`).
 
 ```sh
 blood new example
@@ -49,7 +49,7 @@ Change `"ada"` to `"ada@example.com"` and run it again. It prints `Looks good`. 
 
 ## Documentation
 
-All guides below match Shape on Blood `0.0.28` (`@shape.str`, `@shape.num`, `@shape.dec`, `@shape.list`, binary wire codecs, physical layouts, compatibility checks, staged migrations, and all six adapters). Keep all Shape packages on the same revision.
+All guides below match Shape on Blood `0.0.29` (`@shape.str`, `@shape.num`, `@shape.dec`, `@shape.list`, binary wire codecs, physical layouts, compatibility checks, staged migrations, and all six adapters). Keep all Shape packages on the same revision.
 
 | I want to… | Start here |
 |---|---|
