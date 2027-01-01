@@ -63,10 +63,6 @@ pub struct Limits {
     pub max_unique_comparisons: u64 = 1_000_000
 }
 
-pub fn Limits.default() -> Limits {
-    Limits {}
-}
-
 pub fn Limits.validate(l: Limits) fails { Error } {
     if l.max_input_bytes == 0 {
         fail Error.single("", .InvalidLimits, "max_input_bytes must be greater than zero")

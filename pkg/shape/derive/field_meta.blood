@@ -180,7 +180,11 @@ priv fn parse_one_field_attr(
             reason: "`default` is not supported on fixed array fields",
         }
     }
-    refuse_default_conflicts(loc, carrier, target_kind, has_default, has_init, omit_empty)?
+    refuse_default_conflicts(loc, carrier, target_kind, FieldDefaultFlags {
+        has_default_attr: has_default,
+        has_init,
+        omit_empty,
+    })?
 
     let title = attr_str(f.attrs, "title", loc)? ?? ""
     let description = parse_nonempty_opt_str(f.attrs, "description", loc)? ?? ""

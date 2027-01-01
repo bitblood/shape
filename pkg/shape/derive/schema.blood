@@ -665,7 +665,7 @@ pub fn shape.internal.desc_examples(json_list: str) -> Vec<std.json.Value> {
     if json_list == "" { return [] }
     parse_examples(json_list) ?? []
 }
-pub fn shape.internal.desc_default_none() -> DefaultValue { .None }
+pub fn shape.internal.desc_default_none() -> DefaultValue { .Absent }
 pub fn shape.internal.desc_default_computed() -> DefaultValue { .Computed }
 pub fn shape.internal.desc_default_bool(v: bool) -> DefaultValue { .Literal { value: .Bool { value: v } } }
 pub fn shape.internal.desc_default_num(text: str) -> DefaultValue { .Literal { value: .Number { value: std.json.Number { text: text.clone() } } } }

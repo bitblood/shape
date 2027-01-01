@@ -117,7 +117,7 @@ pub fn HistoricalDefault.from_field(f: FieldSchema) -> HistoricalDefault {
         },
         .Defaulted => match f.default_value {
             .Literal { value } => HistoricalDefault.from_json_value(value),
-            .Computed | .None => .Unknown,
+            .Computed | .Absent => .Unknown,
         },
         .Required => .Unknown,
     }
@@ -185,17 +185,12 @@ priv fn merge_historical_default(mut g: GraphBuilder, move next: HistoricalDefau
     g.historical_defaults.push(move next)
 }
 
-/// Look up an explicitly declared historical default for a record field.
-pub fn Description.historical_default(d: Description, type_id: str, field_name: str) -> Option<HistoricalDefault> {
-    d.variant_historical_default(type_id, .None, field_name)
-}
-
 /// Look up an explicitly declared historical default for a record or enum variant field.
-pub fn Description.variant_historical_default(
+pub fn Description.historical_default(
     d: Description,
     type_id: str,
-    variant_name: Option<str>,
     field_name: str,
+    variant_name: Option<str> = .None,
 ) -> Option<HistoricalDefault> {
     for entry in d.historical_defaults {
         if entry.type_id == type_id && entry.variant_name == variant_name && entry.field_name == field_name {

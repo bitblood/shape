@@ -122,7 +122,7 @@ test "float_special_values_and_exact_divisibility" {
         mul: shape.internal.FloatBound { set: true, lo: 1, exp: -1 },
     }
     // 0.3 passes multiple_of 0.1
-    let c_ok = Context.new(Limits.default()) catch {
+    let c_ok = Context.new(Limits {}) catch {
         Error { .. } => {
             assert(false)
             return
@@ -132,7 +132,7 @@ test "float_special_values_and_exact_divisibility" {
     assert((try c_ok.finish()).is_ok())
 
     // -0.0 equals +0.0 and passes min: 0 and multiple_of: 0.1
-    let c_neg0 = Context.new(Limits.default()) catch {
+    let c_neg0 = Context.new(Limits {}) catch {
         Error { .. } => {
             assert(false)
             return
@@ -147,7 +147,7 @@ test "float_special_values_and_exact_divisibility" {
     let ninf_val: f64 = -1.0 / 0.0
     let specials: Vec<f64> = [nan_val, inf_val, ninf_val]
     for i in 0..specials.len() {
-        let c = Context.new(Limits.default()) catch {
+        let c = Context.new(Limits {}) catch {
             Error { .. } => {
                 assert(false)
                 return
@@ -164,7 +164,7 @@ test "float_special_values_and_exact_divisibility" {
     }
 
     // f32 0.3 passes multiple_of 0.1
-    let c32 = Context.new(Limits.default()) catch {
+    let c32 = Context.new(Limits {}) catch {
         Error { .. } => {
             assert(false)
             return
@@ -182,7 +182,7 @@ test "tape_decimal_oracle_integer_bounds_and_multiples" (seed: u64, mut t: std.T
     let hi = t.int_span(lo, 1000)
     let div = t.uint_span(1, 25)
     let b = shape.internal.IntRange { has_min: true, min: lo, has_max: true, max: hi, has_mul: true, mul: div }
-    let ctx = Context.new(Limits.default()) catch {
+    let ctx = Context.new(Limits {}) catch {
         Error { .. } => {
             assert(false)
             return
@@ -230,7 +230,7 @@ test "tape_decimal_oracle_scaled_tenths" (seed: u64, mut t: std.Tape) {
 
 @budget(max_heap_allocs: 0)
 priv fn run_zero_alloc_numeric_checks() -> bool {
-    let ctx = Context.new(Limits.default()) catch {
+    let ctx = Context.new(Limits {}) catch {
         Error { .. } => return false
     }
     shape.internal.check_i64_spec(42, shape.internal.IntRange { has_min: true, min: 0, has_max: true, max: 100, has_mul: true, mul: 7 }, mut ctx)

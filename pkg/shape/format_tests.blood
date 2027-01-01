@@ -100,7 +100,7 @@ test "format_types_json_traits_unique_and_describe" {
 
     // unique_items on Vec<Email>
     let list: Vec<Email> = [e1, e2, e3]
-    let ctx = Context.new(Limits.default()) catch {
+    let ctx = Context.new(Limits {}) catch {
         Error { .. } => {
             assert(false)
             return

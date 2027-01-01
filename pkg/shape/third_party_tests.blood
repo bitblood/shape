@@ -16,7 +16,7 @@ priv fn agree<T: std.Json + shape.Validate + shape.Describe + std.Storable>(
 ) needs { std.r#test.Asserts } fails { shape.Error, std.json.Bad } {
     std.r#test.assert_eq("typed $raw", found(try { let _value = shape.parse<T>(raw)? }), want)
     let value = std.json.decode<T>(raw)?
-    std.r#test.assert_eq("validated $raw", found(try { shape.validate_with(value, shape.Limits.default())? }), want)
+    std.r#test.assert_eq("validated $raw", found(try { shape.validate_with(value, shape.Limits {})? }), want)
     let desc = shape.describe<T>()?
     std.r#test.assert_eq("described $raw", found(try { let _json = desc.validate_json(raw)? }), want)
 }
@@ -105,15 +105,15 @@ test "payloads and nested models keep the options of two packages apart" {
 
 test "limits stop inside third-party items, exactly at the limit" {
     let raw = r#"{"list":[9,9,9],"ruled":[1],"map":{}}"#
-    let fits = try shape.parse_with<Carriers>(raw, shape.Limits { max_issues: 3 })
+    let fits = try shape.parse<Carriers>(raw, shape.Limits { max_issues: 3 })
     let .Err(shape.Error { issues: three, truncated: cut }) = fits else { assert false; return }
     assert three.len() == 3 && !cut
-    let .Err(few) = try shape.parse_with<Carriers>(raw, shape.Limits { max_issues: 2 }) else { assert false; return }
+    let .Err(few) = try shape.parse<Carriers>(raw, shape.Limits { max_issues: 2 }) else { assert false; return }
     assert few.issues.len() == 2 && few.truncated
     // "/ruled/0" is 8 bytes long, and the longest path in this value.
     let good = r#"{"list":[1],"ruled":[1],"map":{}}"#
-    assert (try shape.parse_with<Carriers>(good, shape.Limits { max_path_bytes: 10 })).is_ok()
-    assert found(try { let _v = shape.parse_with<Carriers>(good, shape.Limits { max_path_bytes: 7 })? }) == "/ruled limit_exceeded"
-    assert (try shape.parse_with<Carriers>(good, shape.Limits { max_depth: 2 })).is_ok()
-    assert found(try { let _v = shape.parse_with<Carriers>(good, shape.Limits { max_depth: 1 })? }) == "/list limit_exceeded"
+    assert (try shape.parse<Carriers>(good, shape.Limits { max_path_bytes: 10 })).is_ok()
+    assert found(try { let _v = shape.parse<Carriers>(good, shape.Limits { max_path_bytes: 7 })? }) == "/ruled limit_exceeded"
+    assert (try shape.parse<Carriers>(good, shape.Limits { max_depth: 2 })).is_ok()
+    assert found(try { let _v = shape.parse<Carriers>(good, shape.Limits { max_depth: 1 })? }) == "/list limit_exceeded"
 }

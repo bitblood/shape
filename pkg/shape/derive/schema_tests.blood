@@ -250,7 +250,7 @@ impl Validate for ManualPin {
         }
     }
     fn validate(x: ManualPin) fails { Error } {
-        validate_with(x, Limits.default())?
+        validate_with(x, Limits {})?
     }
     fn check(x: ManualPin) -> bool {
         x.code.len() == 4

@@ -264,7 +264,7 @@ test "import_distinct_scalar_items_fit_default_comparison_budget" {
     let schema = r#"{"type":"array","items":{"type":"integer"},"uniqueItems":true}"#
     let desc = Description.from_json_schema(schema)?
     assert desc.is_valid_json(std.json.encode(values))
-    match (try desc.validate_json_with("[0,1,2]", Limits { max_unique_comparisons: 1 })) {
+    match (try desc.validate_json("[0,1,2]", Limits { max_unique_comparisons: 1 })) {
         .Ok(_) => assert(false),
         .Err(err) => {
             assert err.truncated
@@ -324,8 +324,8 @@ test "import_recursive_containers_count_depth_without_counting_refs" {
     let schema = r##"{"type":"object","properties":{"children":{"type":"array","items":{"$ref":"#"}}}}"##
     let desc = Description.from_json_schema(schema)?
     let input = r#"{"children":[{}]}"#
-    assert (try desc.validate_json_with(input, Limits { max_depth: 3 })).is_ok()
-    match (try desc.validate_json_with(input, Limits { max_depth: 2 })) {
+    assert (try desc.validate_json(input, Limits { max_depth: 3 })).is_ok()
+    match (try desc.validate_json(input, Limits { max_depth: 2 })) {
         .Ok(_) => assert(false),
         .Err(err) => {
             assert err.truncated
@@ -411,8 +411,8 @@ test "import_unique_items_reports_full_pointer_at_depth_limit" {
     let schema = r#"{"type":"array","uniqueItems":true,"items":{"type":"object"}}"#
     let desc = Description.from_json_schema(schema)?
     let input = r#"[{"nested":[[]]},{}]"#
-    assert (try desc.validate_json_with(input, Limits { max_depth: 4 })).is_ok()
-    match (try desc.validate_json_with(input, Limits { max_depth: 3 })) {
+    assert (try desc.validate_json(input, Limits { max_depth: 4 })).is_ok()
+    match (try desc.validate_json(input, Limits { max_depth: 3 })) {
         .Ok(_) => assert(false),
         .Err(err) => {
             assert err.truncated

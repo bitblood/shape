@@ -17,7 +17,7 @@ test "unicode_scalar_count_and_string_rules" {
     assert(comb.len() == 3)
     assert(std.text.char_count(comb) == 2)
 
-    let c1 = Context.new(Limits.default()) catch {
+    let c1 = Context.new(Limits {}) catch {
         Error { .. } => {
             assert(false)
             return
@@ -38,7 +38,7 @@ test "unicode_scalar_count_and_string_rules" {
         }
     }
 
-    let c2 = Context.new(Limits.default()) catch {
+    let c2 = Context.new(Limits {}) catch {
         Error { .. } => {
             assert(false)
             return
@@ -57,7 +57,7 @@ test "unicode_scalar_count_and_string_rules" {
 
 @budget(max_heap_allocs: 0)
 priv fn run_zero_alloc_string_and_items() -> bool {
-    let ctx = Context.new(Limits.default()) catch {
+    let ctx = Context.new(Limits {}) catch {
         Error { .. } => return false
     }
     shape.internal.check_str_min_len("alice", 3, mut ctx)
@@ -98,7 +98,7 @@ priv fn brute_force_dup_indices_u64(xs: [u64]) -> Vec<u64> {
 
 test "unique_items_exact_duplicate_order_and_eq_only" {
     let xs: Vec<u64> = [1, 2, 1, 1, 2]
-    let c1 = Context.new(Limits.default()) catch {
+    let c1 = Context.new(Limits {}) catch {
         Error { .. } => {
             assert(false)
             return
@@ -122,7 +122,7 @@ test "unique_items_exact_duplicate_order_and_eq_only" {
         EqOnlyTag { id: 1, label: "a" },
         EqOnlyTag { id: 2, label: "b" },
     ]
-    let c2 = Context.new(Limits.default()) catch {
+    let c2 = Context.new(Limits {}) catch {
         Error { .. } => {
             assert(false)
             return
@@ -147,7 +147,7 @@ test "tape_unique_items_matches_brute_force_oracle" (seed: u64, mut t: std.Tape)
     }
     let want = brute_force_dup_indices_u64(xs.view_of())
 
-    let c_ord = Context.new(Limits.default()) catch {
+    let c_ord = Context.new(Limits {}) catch {
         Error { .. } => {
             assert(false)
             return
@@ -165,7 +165,7 @@ test "tape_unique_items_matches_brute_force_oracle" (seed: u64, mut t: std.Tape)
         }
     }
 
-    let c_eq = Context.new(Limits.default()) catch {
+    let c_eq = Context.new(Limits {}) catch {
         Error { .. } => {
             assert(false)
             return
@@ -217,7 +217,7 @@ test "unique_items_budget_boundaries_and_scaling" {
     for i in 0..2000 {
         big.push("item-${i}")
     }
-    let c_big = Context.new(Limits.default()) catch {
+    let c_big = Context.new(Limits {}) catch {
         Error { .. } => {
             assert(false)
             return
@@ -272,13 +272,13 @@ test "unique lists use inline indices and allocate only once past capacity" {
 }
 
 test "check_str_contains_passes_fails_quotes_and_stops" {
-    let ok = Context.new(Limits.default())?
+    let ok = Context.new(Limits {})?
     shape.internal.check_str_contains("hello world", "world", mut ok)
     shape.internal.check_str_contains("hello", "", mut ok)
     shape.internal.check_str_contains("", "", mut ok)
     assert (try ok.finish()).is_ok()
 
-    let bad = Context.new(Limits.default())?
+    let bad = Context.new(Limits {})?
     shape.internal.check_str_contains("hello", "WORLD", mut bad)
     shape.internal.check_str_contains("", "a", mut bad)
     shape.internal.check_str_contains("abc", "a\"b\nc", mut bad)
@@ -306,14 +306,14 @@ test "check_str_contains_passes_fails_quotes_and_stops" {
 }
 
 test "check_str_not_blank_ascii_and_unicode_whitespace" {
-    let ok = Context.new(Limits.default())?
+    let ok = Context.new(Limits {})?
     shape.internal.check_str_not_blank("a", mut ok)
     shape.internal.check_str_not_blank("  a  ", mut ok)
     shape.internal.check_str_not_blank("\t\n\r x", mut ok)
     shape.internal.check_str_not_blank("\u{00a0}é\u{3000}", mut ok)
     assert (try ok.finish()).is_ok()
 
-    let bad = Context.new(Limits.default())?
+    let bad = Context.new(Limits {})?
     shape.internal.check_str_not_blank("", mut bad)
     shape.internal.check_str_not_blank("   ", mut bad)
     shape.internal.check_str_not_blank("\t\r\n\u{000b}\u{000c}", mut bad)
@@ -336,12 +336,12 @@ test "check_str_not_blank_ascii_and_unicode_whitespace" {
 }
 
 test "check_str_ascii_boundaries_and_non_ascii" {
-    let ok = Context.new(Limits.default())?
+    let ok = Context.new(Limits {})?
     shape.internal.check_str_ascii("", mut ok)
     shape.internal.check_str_ascii("abcXYZ0129!@# \t\n\u{007f}", mut ok)
     assert (try ok.finish()).is_ok()
 
-    let bad = Context.new(Limits.default())?
+    let bad = Context.new(Limits {})?
     shape.internal.check_str_ascii("café", mut bad)
     shape.internal.check_str_ascii("€", mut bad)
     shape.internal.check_str_ascii("a\u{0080}b", mut bad)
@@ -363,13 +363,13 @@ test "check_str_ascii_boundaries_and_non_ascii" {
 }
 
 test "check_str_alphanumeric_boundaries_and_rejections" {
-    let ok = Context.new(Limits.default())?
+    let ok = Context.new(Limits {})?
     shape.internal.check_str_alphanumeric("", mut ok)
     shape.internal.check_str_alphanumeric("09AZaz", mut ok)
     shape.internal.check_str_alphanumeric("User42Name", mut ok)
     assert (try ok.finish()).is_ok()
 
-    let bad = Context.new(Limits.default())?
+    let bad = Context.new(Limits {})?
     for sample in ["abc-123", "abc 123", "abc_123", "café", "/", ":", "@", "[", "`", "{"] {
         shape.internal.check_str_alphanumeric(sample, mut bad)
     }
@@ -391,7 +391,7 @@ test "check_str_alphanumeric_boundaries_and_rejections" {
 }
 
 test "check_str_lowercase_and_uppercase_rules" {
-    let ok = Context.new(Limits.default())?
+    let ok = Context.new(Limits {})?
     shape.internal.check_str_lowercase("", mut ok)
     shape.internal.check_str_lowercase("abc123-_!@#", mut ok)
     shape.internal.check_str_lowercase("café", mut ok)
@@ -400,7 +400,7 @@ test "check_str_lowercase_and_uppercase_rules" {
     shape.internal.check_str_uppercase("CAFÉ", mut ok)
     assert (try ok.finish()).is_ok()
 
-    let bad = Context.new(Limits.default())?
+    let bad = Context.new(Limits {})?
     shape.internal.check_str_lowercase("Abc", mut bad)
     shape.internal.check_str_lowercase("abZ", mut bad)
     shape.internal.check_str_uppercase("aBC", mut bad)

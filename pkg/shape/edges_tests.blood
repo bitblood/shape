@@ -12,11 +12,11 @@ priv fn found(r: Result<(), shape.Error>) -> str {
 priv fn agree<T: std.Json + shape.Validate + shape.Describe + std.Storable>(
     raw: str,
     want: str,
-    limits: shape.Limits = shape.Limits.default(),
+    limits: shape.Limits = shape.Limits {},
 ) needs { std.r#test.Asserts } fails { shape.Error } {
-    std.r#test.assert_eq("typed $raw", found(try { let _value = shape.parse_with<T>(raw, limits)? }), want)
+    std.r#test.assert_eq("typed $raw", found(try { let _value = shape.parse<T>(raw, limits)? }), want)
     let desc = shape.describe<T>()?
-    std.r#test.assert_eq("described $raw", found(try { let _json = desc.validate_json_with(raw, limits)? }), want)
+    std.r#test.assert_eq("described $raw", found(try { let _json = desc.validate_json(raw, limits)? }), want)
 }
 
 // --- Every annotation in every carrier ---

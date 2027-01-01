@@ -55,7 +55,7 @@ pub enum Presence {
 
 @derive(Eq)
 pub enum DefaultValue {
-    None,
+    Absent,
     Literal { value: std.json.Value },
     Computed,
 }
@@ -84,7 +84,7 @@ pub struct FieldSchema {
     pub has_field_check: bool = false
     pub has_id: bool = false
     pub id_value: u32 = 0
-    pub default_value: DefaultValue = .None
+    pub default_value: DefaultValue = .Absent
     pub constraints: Constraints = Constraints {}
     pub metadata: Metadata = Metadata {}
     /// What a typed model holds after this key was missing, if `default_value` does not say.
@@ -131,6 +131,7 @@ pub fn TypeSchema.version(t: TypeSchema) -> Option<u32> {
 /// A finished model with everything it refers to. It is always valid: every reference resolves,
 /// and every rule fits its type. Other packages can read it with `root()` and `defs()`, but not change it.
 /// Use `shape.GraphBuilder` to make a changed copy.
+@sealed
 @derive(Eq)
 pub struct Description {
     priv root: TypeRef

@@ -18,7 +18,7 @@ impl Validate for PlainPair {
         ctx.leave_container()
     }
     fn validate(x: PlainPair) fails { Error } {
-        validate_with(x, Limits.default())?
+        validate_with(x, Limits {})?
     }
     fn check(x: PlainPair) -> bool {
         (try Validate.validate(x)).is_ok()
@@ -27,7 +27,7 @@ impl Validate for PlainPair {
 
 test "parse_enforces_limits_and_maps_missing_vs_decode" {
     // Invalid limits fail before decode
-    match (try parse_with<PlainPair>("{bad", Limits { max_depth: 0 })) {
+    match (try parse<PlainPair>("{bad", Limits { max_depth: 0 })) {
         .Ok(_v) => assert(false),
         .Err(err) => {
             assert(err.issues.len() == 1)
@@ -37,7 +37,7 @@ test "parse_enforces_limits_and_maps_missing_vs_decode" {
     }
 
     // max_input_bytes checked before decode
-    match (try parse_with<PlainPair>("{\"name\":\"ada\",\"email\":\"a@b.co\"}", Limits { max_input_bytes: 5 })) {
+    match (try parse<PlainPair>("{\"name\":\"ada\",\"email\":\"a@b.co\"}", Limits { max_input_bytes: 5 })) {
         .Ok(_v) => assert(false),
         .Err(err) => {
             assert(err.issues.len() == 1)
@@ -113,7 +113,7 @@ test "container_validate_paths_and_field_patch" {
 
 @budget(max_heap_allocs: 0)
 priv fn run_zero_alloc_scalar_validate() -> bool {
-    let ctx = Context.new(Limits.default()) catch {
+    let ctx = Context.new(Limits {}) catch {
         Error { .. } => return false
     }
     Validate.validate_into(true, mut ctx)

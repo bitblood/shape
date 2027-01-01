@@ -455,22 +455,26 @@ priv fn unwrap_decoded_field(
     }
 }
 
+priv struct DecodeObjectSpec {
+    self_ty: std.meta.Ty
+    fields: Vec<ParsedField>
+    deny_unknown: bool
+    skip_tag: Option<str> = .None
+    expect_open_brace: bool = true
+    bytes_p: std.meta.Expr
+    dat_p: std.meta.Expr
+    depth_p: std.meta.Expr
+    build_result: std.meta.Expr
+    fast_mode: bool = false
+}
+
 priv fn decode_fields_object(
     mut b: std.meta.Builder,
     u: JsonGenUses,
-    self_ty: std.meta.Ty,
-    fields: Vec<ParsedField>,
-    deny_unknown: bool,
-    skip_tag: Option<str>,
-    expect_open_brace: bool,
-    bytes_p: std.meta.Expr,
-    dat_p: std.meta.Expr,
-    depth_p: std.meta.Expr,
-    build_result: std.meta.Expr,
-    fast_mode: bool,
+    spec: DecodeObjectSpec,
 ) -> std.meta.Expr {
-    let dispatch = unknown_key_stmt(deny_unknown, mut b, u, bytes_p, dat_p, depth_p)
-    if skip_tag is .Some(tag_key) {
+    let dispatch = unknown_key_stmt(spec.deny_unknown, mut b, u, spec.bytes_p, spec.dat_p, spec.depth_p)
+    if spec.skip_tag is .Some(tag_key) {
         let key_loc = std.meta.local(mut b, "_jp_key")
         let state_loc = std.meta.local(mut b, "_jp_state")
         let is_tag = std.meta.fn_call(mut b, u.raw_key_eq, [
@@ -479,30 +483,30 @@ priv fn decode_fields_object(
             std.meta.read_arg(std.meta.str_lit(mut b, tag_key)),
         ])
         let skip_v = mk_prop(mut b, std.meta.fn_call(mut b, u.skip_value_at, [
-            std.meta.read_arg(bytes_p),
-            std.meta.inout_arg(dat_p),
-            std.meta.read_arg(std.meta.bin(mut b, .Add, depth_p, mk_u64_lit(mut b, 1))),
+            std.meta.read_arg(spec.bytes_p),
+            std.meta.inout_arg(spec.dat_p),
+            std.meta.read_arg(std.meta.bin(mut b, .Add, spec.depth_p, mk_u64_lit(mut b, 1))),
         ]))
         dispatch = std.meta.if_expr(mut b, is_tag, skip_v, dispatch)
     }
-    let i = fields.len()
+    let i = spec.fields.len()
     while i > 0 {
         i -= 1
-        dispatch = decode_key_arm(mut b, u, self_ty, fields[i], i, bytes_p, dat_p, depth_p, dispatch, fast_mode)
+        dispatch = decode_key_arm(mut b, u, spec.self_ty, spec.fields[i], i, spec.bytes_p, spec.dat_p, spec.depth_p, dispatch, spec.fast_mode)
     }
-    let loop_e = decode_key_loop(mut b, u, bytes_p, dat_p, dispatch)
+    let loop_e = decode_key_loop(mut b, u, spec.bytes_p, spec.dat_p, dispatch)
     let stmts: Vec<std.meta.Expr> = []
-    if expect_open_brace {
+    if spec.expect_open_brace {
         stmts.push(mk_prop(mut b, std.meta.fn_call(mut b, u.expect_open, [
-            std.meta.read_arg(bytes_p),
-            std.meta.inout_arg(dat_p),
-            std.meta.read_arg(depth_p),
+            std.meta.read_arg(spec.bytes_p),
+            std.meta.inout_arg(spec.dat_p),
+            std.meta.read_arg(spec.depth_p),
         ])))
     }
     stmts.push(loop_e)
-    let body = std.meta.block_tail(mut b, stmts, build_result)
+    let body = std.meta.block_tail(mut b, stmts, spec.build_result)
     let u64_ty = std.meta.u64_ty(mut b)
-    std.meta.let_expr(mut b, "_jp_state", u64_ty, mk_u64_lit(mut b, 0), with_field_locals_for(fields, mut b, u, body))
+    std.meta.let_expr(mut b, "_jp_state", u64_ty, mk_u64_lit(mut b, 0), with_field_locals_for(spec.fields, mut b, u, body))
 }
 
 priv fn mk_from_json_delegate(mut b: std.meta.Builder, u: JsonGenUses, self_ty: std.meta.Ty) -> std.meta.Expr {
@@ -696,13 +700,26 @@ priv fn build_struct_json_fns(
 
     let has_ovr_dec = call_field_bool_method(mut b, u.field_trait, "has_json_overrides", self_ty)
     let built_slow = build_struct_built(s, parsed, mut b, u, self_ty, dat_p, false)
-    let dec_slow = decode_fields_object(
-        mut b, u, self_ty, parsed.fields, parsed.header.deny_unknown_fields, .None, true, bytes_p, dat_p, depth_p, built_slow, false,
-    )
+    let dec_slow = decode_fields_object(mut b, u, DecodeObjectSpec {
+        self_ty,
+        fields: parsed.fields.clone(),
+        deny_unknown: parsed.header.deny_unknown_fields,
+        bytes_p,
+        dat_p,
+        depth_p,
+        build_result: built_slow,
+    })
     let built_fast = build_struct_built(s, parsed, mut b, u, self_ty, dat_p, true)
-    let dec_fast_loop = decode_fields_object(
-        mut b, u, self_ty, parsed.fields, parsed.header.deny_unknown_fields, .None, true, bytes_p, dat_p, depth_p, built_fast, true,
-    )
+    let dec_fast_loop = decode_fields_object(mut b, u, DecodeObjectSpec {
+        self_ty,
+        fields: parsed.fields.clone(),
+        deny_unknown: parsed.header.deny_unknown_fields,
+        bytes_p,
+        dat_p,
+        depth_p,
+        build_result: built_fast,
+        fast_mode: true,
+    })
     let req_count = ordered_prefix_count(parsed.fields)
     let dec_fast = if req_count > 0 {
         build_ordered_struct_decode(s, parsed.fields, req_count, mut b, u, bytes_p, dat_p, depth_p, dec_fast_loop)
@@ -927,9 +944,17 @@ priv fn build_enum_decode_body(
                 let v = parsed.variants[vi]
                 let cond = mk_variant_name_cond(mut b, u, self_ty, vi, v.default_wire_name, vname_loc)
                 let built = mk_variant_init(s, mut b, u, self_ty, v, dat_p)
-                let arm_body = decode_fields_object(
-                    mut b, u, self_ty, v.fields, parsed.header.deny_unknown_fields, .Some(tag_key.clone()), false, bytes_p, dat_p, depth_p, built, false,
-                )
+                let arm_body = decode_fields_object(mut b, u, DecodeObjectSpec {
+                    self_ty,
+                    fields: v.fields.clone(),
+                    deny_unknown: parsed.header.deny_unknown_fields,
+                    skip_tag: .Some(tag_key.clone()),
+                    expect_open_brace: false,
+                    bytes_p,
+                    dat_p,
+                    depth_p,
+                    build_result: built,
+                })
                 chain = std.meta.if_expr(mut b, cond, arm_body, chain)
             }
             let open_e = mk_prop(mut b, std.meta.fn_call(mut b, u.expect_open, [
@@ -958,9 +983,15 @@ priv fn build_enum_decode_body(
                     let init_u = std.meta.push_expr(mut b, .EnumInit { ty: s.target, type_args: [], variant: v.name.clone(), fields: [] })
                     unit_chain = std.meta.if_expr(mut b, cond, init_u, unit_chain)
                     let d_plus_1 = std.meta.bin(mut b, .Add, depth_p, mk_u64_lit(mut b, 1))
-                    let dec_empty = decode_fields_object(
-                        mut b, u, self_ty, [], parsed.header.deny_unknown_fields, .None, true, bytes_p, dat_p, d_plus_1, init_u, false,
-                    )
+                    let dec_empty = decode_fields_object(mut b, u, DecodeObjectSpec {
+                        self_ty,
+                        fields: [],
+                        deny_unknown: parsed.header.deny_unknown_fields,
+                        bytes_p,
+                        dat_p,
+                        depth_p: d_plus_1,
+                        build_result: init_u,
+                    })
                     let close_outer = mk_prop(mut b, std.meta.fn_call(mut b, u.enum_ext_expect_close, [
                         std.meta.read_arg(bytes_p),
                         std.meta.inout_arg(dat_p),
@@ -975,9 +1006,15 @@ priv fn build_enum_decode_body(
                     let unit_built = with_field_locals_for(v.fields, mut b, u, built)
                     unit_chain = std.meta.if_expr(mut b, cond, unit_built, unit_chain)
                     let d_plus_1 = std.meta.bin(mut b, .Add, depth_p, mk_u64_lit(mut b, 1))
-                    let dec_inner = decode_fields_object(
-                        mut b, u, self_ty, v.fields, parsed.header.deny_unknown_fields, .None, true, bytes_p, dat_p, d_plus_1, built, false,
-                    )
+                    let dec_inner = decode_fields_object(mut b, u, DecodeObjectSpec {
+                        self_ty,
+                        fields: v.fields.clone(),
+                        deny_unknown: parsed.header.deny_unknown_fields,
+                        bytes_p,
+                        dat_p,
+                        depth_p: d_plus_1,
+                        build_result: built,
+                    })
                     let close_outer = mk_prop(mut b, std.meta.fn_call(mut b, u.enum_ext_expect_close, [
                         std.meta.read_arg(bytes_p),
                         std.meta.inout_arg(dat_p),

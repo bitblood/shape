@@ -121,8 +121,8 @@ pub struct Group {
 
 test "uniqueness spends its budget once and map elements retain their constraints" {
     let raw = r#"{"tags":["a","b"],"members":{"main":"@bob"}}"#
-    let _ = shape.parse_with<Group>(raw, shape.Limits { max_unique_comparisons: 2 })?
-    let .Err(limited) = try shape.parse_with<Group>(raw, shape.Limits { max_unique_comparisons: 1 }) else {
+    let _ = shape.parse<Group>(raw, shape.Limits { max_unique_comparisons: 2 })?
+    let .Err(limited) = try shape.parse<Group>(raw, shape.Limits { max_unique_comparisons: 1 }) else {
         assert(false)
         return
     }

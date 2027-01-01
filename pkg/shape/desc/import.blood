@@ -104,7 +104,7 @@ priv fn import_fields_from_object(
             // Draft defaults are annotations, unlike populated Blood defaults.
             let def_val: DefaultValue = match import_default(prop) {
                 .Some(value) => .Literal { value },
-                .None => .None,
+                .None => .Absent,
             }
             let (ty, constraints, labels) = import_schema_node(mut ic, prop, .None, depth + 1)?
             let meta = match labels { .Some(m) => m, .None => import_metadata(prop)? }
